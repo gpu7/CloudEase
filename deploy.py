@@ -14,6 +14,16 @@ from botocore.exceptions import ClientError, NoCredentialsError
 
 STATE_NAME = ".cloudease.json"
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+# Price Class 100 list prices. The first 1 TB and 10 million requests each
+# month are free. S3 to CloudFront transfer is free and is not included.
+ASSUMED_TRANSFER_GB = 10
+ASSUMED_REQUESTS = 1_000_000
+ASSUMED_STORAGE_GB = 1
+FREE_TRANSFER_GB = 1024
+FREE_REQUESTS = 10_000_000
+TRANSFER_USD_PER_GB = 0.085
+HTTPS_USD_PER_10K = 0.012
+STORAGE_USD_PER_GB = 0.023
 POLL_SECONDS = 15
 DEPLOY_TIMEOUT_SECONDS = 30 * 60
 SKIP_DIR_NAMES = {".git", "__pycache__"}
@@ -352,6 +362,29 @@ def deploy(folder: Path, session: boto3.Session | None = None, sleep=time.sleep)
     return f"https://{domain}"
 
 
+def monthly_cost_usd(
+    transfer_gb: float = ASSUMED_TRANSFER_GB,
+    requests: int = ASSUMED_REQUESTS,
+    storage_gb: float = ASSUMED_STORAGE_GB,
+) -> float:
+    billable_gb = max(0.0, transfer_gb - FREE_TRANSFER_GB)
+    billable_requests = max(0, requests - FREE_REQUESTS)
+    return (
+        billable_gb * TRANSFER_USD_PER_GB
+        + (billable_requests / 10_000) * HTTPS_USD_PER_10K
+        + storage_gb * STORAGE_USD_PER_GB
+    )
+
+
+def monthly_cost_line() -> str:
+    cost = monthly_cost_usd()
+    return (
+        f"Estimated monthly cost: ~${cost:.2f} "
+        f"({ASSUMED_TRANSFER_GB:g} GB transfer + {ASSUMED_REQUESTS / 1_000_000:g}M requests, "
+        "CloudFront free tier, plus 1 GB S3 storage)"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 1:
@@ -374,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 1
     print(url)
+    print(monthly_cost_line())
     return 0
 
 

@@ -242,6 +242,16 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
     assert state["region"] == "us-east-1"
 
 
+def test_monthly_cost_estimate() -> None:
+    assert (
+        deploy.monthly_cost_usd(transfer_gb=10, requests=1_000_000, storage_gb=0) == 0
+    )
+    assert deploy.monthly_cost_line() == (
+        "Estimated monthly cost: ~$0.02 "
+        "(10 GB transfer + 1M requests, CloudFront free tier, plus 1 GB S3 storage)"
+    )
+
+
 def test_main_prints_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -252,7 +262,10 @@ def test_main_prints_url(
     monkeypatch.setattr(deploy, "deploy", lambda _folder: "https://d111.cloudfront.net")
 
     assert deploy.main([str(site)]) == 0
-    assert capsys.readouterr().out.strip() == "https://d111.cloudfront.net"
+    assert capsys.readouterr().out.splitlines() == [
+        "https://d111.cloudfront.net",
+        deploy.monthly_cost_line(),
+    ]
 
 
 def test_second_deploy_reuses_bucket_and_invalidates(tmp_path: Path) -> None:

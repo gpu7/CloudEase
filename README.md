@@ -10,7 +10,7 @@ pip install boto3
 python deploy.py /path/to/folder
 ```
 
-The command prints the HTTPS URL when the distribution is deployed. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
+The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 
 The site root URL serves `index.html`. A second run of the same folder reuses the bucket and distribution, uploads the files again, and invalidates `/*`. Reuse state is stored in `.cloudease.json` inside that folder and is not uploaded. If the saved bucket or distribution is gone, delete `.cloudease.json` before deploying again.
 
