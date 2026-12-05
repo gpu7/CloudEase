@@ -29,6 +29,7 @@ from accounts import (
     PLAN_OVERRIDE_DENIED,
     AccountError,
     AccountStore,
+    DeployRecord,
     SavedRole,
     account_page,
     clear_cookie_header,
@@ -45,6 +46,8 @@ from accounts import (
 STATE_NAME = ".cloudease.json"
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
 MANAGED_RULE_GROUP = "AWSManagedRulesCommonRuleSet"
+TAG_KEY = "cloudease"
+TAG_VALUE = "true"
 # Price Class 100 list prices. The first 1 TB and 10 million requests each
 # month are free. S3 to CloudFront transfer is free and is not included.
 ASSUMED_TRANSFER_GB = 10
@@ -224,6 +227,10 @@ def ensure_bucket(s3, bucket: str | None, region: str) -> str:
                 "RestrictPublicBuckets": True,
             },
         )
+        s3.put_bucket_tagging(
+            Bucket=name,
+            Tagging={"TagSet": [{"Key": TAG_KEY, "Value": TAG_VALUE}]},
+        )
         return name
     raise DeployError("Could not allocate a unique S3 bucket name.")
 
@@ -259,7 +266,8 @@ def prune_stale_objects(s3, bucket: str, keep: set[str]) -> None:
             break
     for start in range(0, len(stale), 1000):
         batch = [{"Key": key} for key in stale[start : start + 1000]]
-        s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
+        result = s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
+        _raise_on_delete_errors(bucket, result)
         for item in batch:
             print(f"deleted {item['Key']}", file=sys.stderr)
 
@@ -360,12 +368,15 @@ def ensure_certificate(acm, state: dict[str, str], domain: str) -> str:
         return certificate_arn
     found = _find_certificate(acm, domain)
     if found:
+        state.pop("certificate_requested", None)
         return found
     created = acm.request_certificate(
         DomainName=domain,
         ValidationMethod="DNS",
         IdempotencyToken=hashlib.sha256(domain.encode()).hexdigest()[:32],
+        Tags=[{"Key": TAG_KEY, "Value": TAG_VALUE}],
     )
+    state["certificate_requested"] = "true"
     return str(created["CertificateArn"])
 
 
@@ -471,6 +482,7 @@ def ensure_web_acl(waf, state: dict[str, str]) -> dict[str, str]:
             }
         ],
         VisibilityConfig=_waf_visibility("cloudeaseWebAcl"),
+        Tags=[{"Key": TAG_KEY, "Value": TAG_VALUE}],
     )
     summary = created["Summary"]
     return {
@@ -603,7 +615,10 @@ def ensure_distribution(
     config["CustomErrorResponses"] = _spa_error_responses()
     if web_acl_arn:
         config["WebACLId"] = web_acl_arn
-    created = cloudfront.create_distribution(DistributionConfig=config)
+    created = cloudfront.create_distribution(
+        DistributionConfig=config,
+        Tags={"Items": [{"Key": TAG_KEY, "Value": TAG_VALUE}]},
+    )
     distribution = created["Distribution"]
     return distribution["Id"], distribution["DomainName"], False
 
@@ -902,26 +917,74 @@ def _delete_oac(cloudfront, oac_id: str) -> None:
         raise
 
 
-def _delete_bucket(s3, bucket: str) -> None:
-    token: str | None = None
+def _cloudease_bucket(bucket: str) -> None:
+    if bucket.startswith("cloudease-"):
+        return
+    raise DeployError(
+        f"Refusing to delete S3 bucket {bucket}. "
+        "CloudEase only deletes buckets whose names start with cloudease-."
+    )
+
+
+def _raise_on_delete_errors(bucket: str, result: dict) -> None:
+    errors = result.get("Errors") or []
+    if not errors:
+        return
+    first = errors[0]
+    key = first.get("Key", "")
+    code = first.get("Code", "")
+    raise DeployError(
+        f"Could not delete {len(errors)} object(s) in {bucket}. "
+        f"First error: {key} {code}."
+    )
+
+
+def _version_targets(page: dict) -> list[dict[str, str]]:
+    targets: list[dict[str, str]] = []
+    for item in list(page.get("Versions") or []) + list(
+        page.get("DeleteMarkers") or []
+    ):
+        entry = {"Key": str(item["Key"])}
+        version_id = item.get("VersionId")
+        if version_id:
+            entry["VersionId"] = str(version_id)
+        targets.append(entry)
+    return targets
+
+
+def _list_objects_to_delete(s3, bucket: str) -> list[dict[str, str]]:
+    objects: list[dict[str, str]] = []
+    key_marker: str | None = None
+    version_marker: str | None = None
     while True:
         kwargs: dict[str, str] = {"Bucket": bucket}
-        if token:
-            kwargs["ContinuationToken"] = token
+        if key_marker:
+            kwargs["KeyMarker"] = key_marker
+        if version_marker:
+            kwargs["VersionIdMarker"] = version_marker
         try:
-            page = s3.list_objects_v2(**kwargs)
+            page = s3.list_object_versions(**kwargs)
         except ClientError as exc:
             if _already_gone(exc):
-                return
+                return []
             raise
-        objects = [{"Key": str(item["Key"])} for item in page.get("Contents") or []]
-        if objects:
-            s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
+        objects.extend(_version_targets(page))
         if not page.get("IsTruncated"):
             break
-        token = page.get("NextContinuationToken")
-        if not token:
+        key_marker = page.get("NextKeyMarker")
+        version_marker = page.get("NextVersionIdMarker")
+        if not key_marker:
             break
+    return objects
+
+
+def _delete_bucket(s3, bucket: str) -> None:
+    _cloudease_bucket(bucket)
+    objects = _list_objects_to_delete(s3, bucket)
+    for start in range(0, len(objects), 1000):
+        batch = objects[start : start + 1000]
+        result = s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
+        _raise_on_delete_errors(bucket, result)
     try:
         s3.delete_bucket(Bucket=bucket)
     except ClientError as exc:
@@ -946,6 +1009,9 @@ def destroy(
     if not state_path.is_file():
         raise DeployError(f"No deployment state in {root}.")
     state = load_state(root)
+    bucket = state.get("bucket")
+    if bucket:
+        _cloudease_bucket(bucket)
     session = session or boto3.Session()
     region = session_region(session, state)
     if role_arn:
@@ -964,9 +1030,14 @@ def destroy(
         _delete_web_acl(waf, acl_name, acl_id)
 
     certificate_arn = state.get("certificate_arn")
-    if certificate_arn:
+    if certificate_arn and state.get("certificate_requested") == "true":
         acm = session.client("acm", region_name="us-east-1")
         _delete_certificate(acm, certificate_arn)
+    elif certificate_arn:
+        print(
+            "Left the ACM certificate in place. CloudEase did not request it.",
+            file=sys.stderr,
+        )
 
     oac_id = state.get("oac_id")
     if oac_id:
@@ -1648,6 +1719,30 @@ def redeploy_response(
     )
 
 
+def _destroy_confirm_page(record: DeployRecord, session_token: str) -> str:
+    site = html.escape(record.site_name)
+    folder = html.escape(record.folder)
+    csrf = csrf_input(session_token)
+    deploy_id = html.escape(str(record.id), quote=True)
+    return (
+        "<!DOCTYPE html><html><body>"
+        "<h1>Delete this deployment?</h1>"
+        f'<p id="confirm-site">{site}</p>'
+        f'<p id="confirm-folder">{folder}</p>'
+        "<p>This permanently deletes the CloudFront distribution, web ACL, "
+        "origin access control, and S3 bucket for this site. "
+        "The bucket is deleted only when its name starts with cloudease-. "
+        "A certificate is deleted only when CloudEase requested it. "
+        "Files in the folder stay on this machine.</p>"
+        f'<form method="post" action="/destroy">{csrf}'
+        f'<input type="hidden" name="deploy_id" value="{deploy_id}">'
+        '<input type="hidden" name="confirm" value="yes">'
+        '<button type="submit">Delete this deployment</button></form>'
+        '<p><a href="/account">Cancel</a></p>'
+        "</body></html>"
+    )
+
+
 def destroy_response(
     body: str,
     *,
@@ -1708,6 +1803,8 @@ def destroy_response(
                 role_arn = normalize_role_arn(role_arn)
             except DeployError as exc:
                 return show(str(exc))
+        if _form_field(fields, "confirm") != "yes":
+            return 200, _destroy_confirm_page(record, session_token)
         if not _deploy_lock.acquire(blocking=False):
             return show(_DEPLOY_BUSY, 409)
         try:
@@ -1936,7 +2033,17 @@ def _take_option(
 def parse_cli(
     args: list[str],
 ) -> (
-    tuple[Path | None, bool, str | None, bool, str | None, str | None, bool, bool]
+    tuple[
+        Path | None,
+        bool,
+        str | None,
+        bool,
+        str | None,
+        str | None,
+        bool,
+        bool,
+        bool,
+    ]
     | None
 ):
     waf_flag: bool | None = None
@@ -1944,6 +2051,7 @@ def parse_cli(
     ui = False
     destroy = False
     showing = False
+    confirmed = False
     role_arn: str | None = None
     external_id: str | None = None
     paths: list[str] = []
@@ -1964,6 +2072,10 @@ def parse_cli(
             if showing:
                 return None
             showing = True
+        elif arg == "--yes":
+            if confirmed:
+                return None
+            confirmed = True
         elif arg == "--domain" or arg.startswith("--domain="):
             if domain is not None:
                 return None
@@ -2002,14 +2114,17 @@ def parse_cli(
             or external_id is not None
             or destroy
             or showing
+            or confirmed
         ):
             return None
-        return None, False, None, True, None, None, False, False
+        return None, False, None, True, None, None, False, False, False
     if external_id is not None and role_arn is None:
         return None
     if destroy and (waf_flag is not None or domain is not None or showing):
         return None
     if showing and (waf_flag is not None or domain is not None):
+        return None
+    if confirmed and not destroy:
         return None
     if len(paths) != 1:
         return None
@@ -2023,6 +2138,7 @@ def parse_cli(
         external_id,
         destroy,
         showing,
+        confirmed,
     )
 
 
@@ -2035,13 +2151,15 @@ def main(argv: list[str] | None = None) -> int:
             "[--domain example.com] [--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --status /path/to/folder "
             "[--role-arn ARN [--external-id ID]]\n"
-            "       python deploy.py --destroy /path/to/folder "
+            "       python deploy.py --destroy --yes /path/to/folder "
             "[--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --ui",
             file=sys.stderr,
         )
         return 2
-    folder, waf, domain, ui, role_arn, external_id, removing, showing = parsed
+    folder, waf, domain, ui, role_arn, external_id, removing, showing, confirmed = (
+        parsed
+    )
     if ui:
         try:
             serve_ui()
@@ -2055,6 +2173,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Could not start the form: {exc}{hint}", file=sys.stderr)
             return 1
         return 0
+    if removing and not confirmed:
+        print(
+            "Refusing to destroy without --yes. "
+            "Run python deploy.py --destroy --yes /path/to/folder",
+            file=sys.stderr,
+        )
+        return 2
     if folder is None or not folder.is_dir():
         print(f"Not a directory: {folder}", file=sys.stderr)
         return 2

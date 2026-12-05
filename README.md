@@ -17,8 +17,8 @@ python deploy.py --status /path/to/folder
 python deploy.py --status /path/to/folder \
   --role-arn arn:aws:iam::123456789012:role/CloudEaseDeploy \
   --external-id your-external-id
-python deploy.py --destroy /path/to/folder
-python deploy.py --destroy /path/to/folder \
+python deploy.py --destroy --yes /path/to/folder
+python deploy.py --destroy --yes /path/to/folder \
   --role-arn arn:aws:iam::123456789012:role/CloudEaseDeploy \
   --external-id your-external-id
 python deploy.py --ui
@@ -28,13 +28,13 @@ python deploy.py --ui
 
 `python deploy.py --ui` serves a form at <http://127.0.0.1:8765>. Enter the site folder. Enable WAF starts checked; clear it to leave WAF off. Clearing it on a folder that already has a web ACL detaches that ACL. You can also set a domain, a role ARN, and an external ID. Leave the role ARN blank to use the same AWS credentials as the command line. The role ARN, external ID, and domain fields start empty. The folder must be inside your home directory. If a path is rejected, the page names the path you entered and the path it resolved to. The command-line deploy can still use a folder anywhere on disk. The page stays loading until the deploy finishes, then shows the CloudFront URL, the cost estimate, and the same output as the command. The form listens only on this machine and uses your AWS credentials. Do not forward the port. One deploy runs at a time. If port 8765 is already in use, the command exits so you can stop the other form.
 
-Register and log in from that page to keep roles and deploy history on this machine. Accounts are stored in `~/.cloudease/accounts.sqlite`. The directory is mode `0700` and the file is mode `0600`. Choose a username and a password of at least 8 characters. After you log in, save one or more role ARNs and external IDs, then pick a saved role on the deploy form. The account page lists each site's name, folder, CloudFront URL, last deploy time, and whether WAF is on. Redeploy runs that folder again with the role saved on that site. Destroy removes that deployment. The bucket and distribution are reused until you destroy them. Those records belong to that username. Passwords are stored as scrypt hashes. Role ARNs and external IDs are stored in that file in plaintext, because redeploy has to read the external ID after a restart. Anyone who can read your home directory can read those IDs. Do not copy the file or commit it. The account page does not print a saved external ID in the role list. The command line does not use these accounts, and a saved role is not written into the site folder's `.cloudease.json`.
+Register and log in from that page to keep roles and deploy history on this machine. Accounts are stored in `~/.cloudease/accounts.sqlite`. The directory is mode `0700` and the file is mode `0600`. Choose a username and a password of at least 8 characters. After you log in, save one or more role ARNs and external IDs, then pick a saved role on the deploy form. The account page lists each site's name, folder, CloudFront URL, last deploy time, and whether WAF is on. Redeploy runs that folder again with the role saved on that site. Destroy asks you to confirm, then removes that deployment. The bucket and distribution are reused until you destroy them. Those records belong to that username. Passwords are stored as scrypt hashes. Role ARNs and external IDs are stored in that file in plaintext, because redeploy has to read the external ID after a restart. Anyone who can read your home directory can read those IDs. Do not copy the file or commit it. The account page does not print a saved external ID in the role list. The command line does not use these accounts, and a saved role is not written into the site folder's `.cloudease.json`.
 
 A login lasts 24 hours. Set `CLOUDEASE_SESSION_HOURS` to a whole number from 1 to 168 before starting the form to change that. When the time is up, the form asks you to log in again. Each form post includes a hidden token tied to that login. If the token is missing or stale, reload the page and submit again.
 
 The plan is a local test stub priced at $7/month. It does not charge a card. A new account starts on a 7-day trial. The account page can switch that account to trial or inactive. Trial and active can deploy. Inactive disables Deploy and Redeploy on the form, and the server refuses those posts. Destroy stays available. The Active button is hidden unless you start the form with `CLOUDEASE_PLAN_OVERRIDE=1` or `CLOUDEASE_PLAN_OVERRIDE=true`. That override is a local test switch. It does not charge a card.
 
-`python deploy.py /path/to/folder`, `python deploy.py --status /path/to/folder`, and `python deploy.py --destroy /path/to/folder` never read `accounts.sqlite` and never look at trial, active, or inactive. Anyone who can run the command on this machine can deploy while every account is inactive. That bypass is intentional.
+`python deploy.py /path/to/folder`, `python deploy.py --status /path/to/folder`, and `python deploy.py --destroy --yes /path/to/folder` never read `accounts.sqlite` and never look at trial, active, or inactive. Anyone who can run the command on this machine can deploy while every account is inactive. That bypass is intentional.
 
 The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). When WAF is attached, that line also includes the web ACL, the managed rule group, and request inspection. That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 
@@ -71,12 +71,14 @@ The bucket is created in that region. If no region is set, the bucket is created
 The credentials need permission for:
 
 - `sts:GetCallerIdentity`
-- `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`
+- `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`, `s3:PutBucketTagging`
 - `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
 - `wafv2:CreateWebACL`, `wafv2:GetWebACL` unless you pass `--no-waf`
 - `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
+
+A new bucket, distribution, web ACL, and certificate are tagged `cloudease=true`. Origin access controls are not tagged. The policy does not require the tag yet. Adding `s3:PutBucketTagging` to this file does not change a role you already attached. That role needs the new action before it can create another bucket.
 
 ## How a customer connects their AWS account
 
@@ -116,15 +118,15 @@ There is no `iam:*` permission. Deploy never calls IAM. The only identity call i
 ## Remove a deployment
 
 ```bash
-python deploy.py --destroy /path/to/folder
-python deploy.py --destroy /path/to/folder \
+python deploy.py --destroy --yes /path/to/folder
+python deploy.py --destroy --yes /path/to/folder \
   --role-arn arn:aws:iam::123456789012:role/CloudEaseDeploy \
   --external-id your-external-id
 ```
 
-`--destroy` reads `.cloudease.json` in that folder and deletes the resources it names. It disables the CloudFront distribution, waits until the status is Deployed, and then deletes the distribution. It also deletes the web ACL, the ACM certificate saved in that file, the origin access control, and the S3 bucket and its objects. The wait can take as long as a deploy. The command then deletes `.cloudease.json`. Files in the folder, such as `index.html`, stay on disk. DNS records are left in place.
+`--destroy` does nothing until you also pass `--yes`. It then reads `.cloudease.json` in that folder and deletes the resources it names. It disables the CloudFront distribution, waits until the status is Deployed, and then deletes the distribution. It also deletes the web ACL, the origin access control, and the S3 bucket and its objects, including older versions and delete markers. It refuses to delete a bucket whose name does not start with `cloudease-`. If an object delete reports an error, the bucket and `.cloudease.json` stay. The wait can take as long as a deploy. When every step succeeds, the command deletes `.cloudease.json`. Files in the folder, such as `index.html`, stay on disk. DNS records are left in place.
 
-This cannot be undone. The site stops serving when the distribution is disabled. A certificate named in `.cloudease.json` is deleted even when CloudEase reused an existing certificate for that domain. If the command stops partway, run it again. Resources that are already gone are skipped, and `.cloudease.json` stays until every step succeeds.
+This cannot be undone. The site stops serving when the distribution is disabled. A certificate is deleted only when CloudEase requested it. A certificate that was already in the account, or that was saved before this check, is left in place and the command says so. If the command stops partway, run it again. Resources that are already gone are skipped, and `.cloudease.json` stays until every step succeeds.
 
 The deploy policy cannot delete these resources. To run `--destroy` with `--role-arn`, attach [iam/cloudease-teardown.json](iam/cloudease-teardown.json) as a second inline policy named `CloudEaseTeardown`. Replace `CUSTOMER_ACCOUNT_ID` in that file with the same account id you used in the deploy policy. Keep it separate. Do not paste it into the deploy policy.
 
@@ -135,7 +137,7 @@ aws iam put-role-policy \
   --policy-document file://iam/cloudease-teardown.json
 ```
 
-Without that policy, use credentials that can delete the bucket, distribution, origin access control, web ACL, and certificate. A logged-in user can press Destroy on the account page. That uses the role saved on the site. An inactive plan can still destroy. The command line does not check the plan.
+Without that policy, use credentials that can delete the bucket, distribution, origin access control, web ACL, and certificate. A logged-in user can press Destroy on the account page. That shows a confirmation page before anything is deleted. The confirmed post uses the role saved on the site. An inactive plan can still destroy. The command line does not check the plan.
 
 ## CI
 
