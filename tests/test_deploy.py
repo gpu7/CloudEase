@@ -986,6 +986,8 @@ def test_form_get_shows_fields() -> None:
     assert 'name="waf"' in page
     assert 'type="checkbox"' in page
     assert 'name="domain" value=""' in page
+    assert 'name="role_arn" value=""' in page
+    assert 'name="external_id" value=""' in page
     assert 'autocomplete="off"' in page
     assert "example.com" not in page
     assert "placeholder" not in page
@@ -1008,6 +1010,8 @@ def test_form_post_calls_deploy(
         seen["folder"] = folder
         seen["waf"] = kwargs["waf"]
         seen["domain"] = kwargs["domain"]
+        seen["role_arn"] = kwargs["role_arn"]
+        seen["external_id"] = kwargs["external_id"]
         print("<script>alert(1)</script>")
         return "https://d111.cloudfront.net"
 
@@ -1021,6 +1025,8 @@ def test_form_post_calls_deploy(
     assert seen["folder"] == Path(folder)
     assert seen["waf"] is True
     assert seen["domain"] == "example.com"
+    assert seen["role_arn"] is None
+    assert seen["external_id"] is None
     pre = page.split("<pre>", 1)[1].split("</pre>", 1)[0]
     assert pre.splitlines()[1] == "https://d111.cloudfront.net"
     assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == (
@@ -1034,6 +1040,73 @@ def test_form_post_calls_deploy(
     assert f'value="{site}"' in page
     assert "checked" in page
     assert 'value="example.com"' in page
+
+
+def test_form_post_passes_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    seen: dict[str, object] = {}
+    role = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        seen["folder"] = folder
+        seen["role_arn"] = kwargs["role_arn"]
+        seen["external_id"] = kwargs["external_id"]
+        print("uploaded index.html")
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode(
+            {
+                "folder": str(site),
+                "role_arn": f"  {role}  ",
+                "external_id": "ext<id",
+            }
+        ),
+    )
+    assert status == 200
+    assert seen["folder"] == Path(os.path.realpath(site))
+    assert seen["role_arn"] == role
+    assert seen["external_id"] == "ext<id"
+    assert f'name="role_arn" value="{role}"' in page
+    assert 'name="external_id" value="ext&lt;id"' in page
+    pre = page.split("<pre>", 1)[1].split("</pre>", 1)[0]
+    assert "uploaded index.html" in pre
+    assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == (
+        "https://d111.cloudfront.net"
+    )
+    assert (
+        page.split('id="cost">', 1)[1].split("</p>", 1)[0] == deploy.monthly_cost_line()
+    )
+
+
+def test_form_rejects_bad_role_and_external_id_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode(
+            {"folder": str(site), "role_arn": "not-an-arn", "external_id": "ext"}
+        ),
+    )
+    assert status == 400
+    assert "Role ARN" in page
+    assert 'value="not-an-arn"' in page
+    assert 'value="ext"' in page
+
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site), "external_id": "ext"}),
+    )
+    assert status == 400
+    assert "External ID requires a role ARN." in page
 
 
 def test_form_rejects_folder_outside_home(
