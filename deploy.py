@@ -52,6 +52,8 @@ _HOSTNAME = re.compile(
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
+_ROLE_ARN = re.compile(r"arn:aws:iam::\d{12}:role/\S+")
+ROLE_SESSION_NAME = "cloudease-deploy"
 _CERTIFICATE_FAILURES = frozenset({"FAILED", "VALIDATION_TIMED_OUT", "REVOKED"})
 EXTRA_CONTENT_TYPES = {
     ".css": "text/css",
@@ -113,6 +115,32 @@ def session_region(session: boto3.Session, state: dict[str, str]) -> str:
     if saved:
         return saved
     return session.region_name or "us-east-1"
+
+
+def normalize_role_arn(value: str) -> str:
+    role = value.strip()
+    if _ROLE_ARN.fullmatch(role) is None:
+        raise DeployError(
+            "Role ARN must look like arn:aws:iam::123456789012:role/CloudEaseDeploy."
+        )
+    return role
+
+
+def assume_role(session, role_arn: str, external_id: str | None, region: str):
+    params: dict[str, str] = {
+        "RoleArn": role_arn,
+        "RoleSessionName": ROLE_SESSION_NAME,
+    }
+    if external_id:
+        params["ExternalId"] = external_id
+    assumed = session.client("sts", region_name=region).assume_role(**params)
+    credentials = assumed["Credentials"]
+    return boto3.Session(
+        aws_access_key_id=credentials["AccessKeyId"],
+        aws_secret_access_key=credentials["SecretAccessKey"],
+        aws_session_token=credentials["SessionToken"],
+        region_name=region,
+    )
 
 
 def _error_code(exc: ClientError) -> str:
@@ -604,6 +632,8 @@ def deploy(
     now=time.monotonic,
     waf: bool = False,
     domain: str | None = None,
+    role_arn: str | None = None,
+    external_id: str | None = None,
 ) -> str:
     root = folder.resolve()
     if not root.is_dir():
@@ -623,6 +653,8 @@ def deploy(
             )
     session = session or boto3.Session()
     region = session_region(session, state)
+    if role_arn:
+        session = assume_role(session, role_arn, external_id, region)
     s3 = session.client("s3", region_name=region)
     cloudfront = session.client("cloudfront", region_name="us-east-1")
     sts = session.client("sts", region_name=region)
@@ -940,10 +972,27 @@ def serve_ui(host: str = UI_HOST, port: int = UI_PORT) -> None:
         httpd.server_close()
 
 
-def parse_cli(args: list[str]) -> tuple[Path | None, bool, str | None, bool] | None:
+def _take_option(
+    args: list[str], index: int, arg: str, name: str
+) -> tuple[str, int] | None:
+    if arg == name:
+        if index + 1 >= len(args) or args[index + 1].startswith("-"):
+            return None
+        return args[index + 1], 1
+    value = arg.split("=", 1)[1]
+    if not value:
+        return None
+    return value, 0
+
+
+def parse_cli(
+    args: list[str],
+) -> tuple[Path | None, bool, str | None, bool, str | None, str | None] | None:
     waf = False
     domain: str | None = None
     ui = False
+    role_arn: str | None = None
+    external_id: str | None = None
     paths: list[str] = []
     index = 0
     while index < len(args):
@@ -955,28 +1004,47 @@ def parse_cli(args: list[str]) -> tuple[Path | None, bool, str | None, bool] | N
         elif arg == "--domain" or arg.startswith("--domain="):
             if domain is not None:
                 return None
-            if arg == "--domain":
-                if index + 1 >= len(args) or args[index + 1].startswith("-"):
-                    return None
-                domain = args[index + 1]
-                index += 1
-            else:
-                value = arg.split("=", 1)[1]
-                if not value:
-                    return None
-                domain = value
+            taken = _take_option(args, index, arg, "--domain")
+            if taken is None:
+                return None
+            domain, extra = taken
+            index += extra
+        elif arg == "--role-arn" or arg.startswith("--role-arn="):
+            if role_arn is not None:
+                return None
+            taken = _take_option(args, index, arg, "--role-arn")
+            if taken is None:
+                return None
+            role_arn, extra = taken
+            index += extra
+        elif arg == "--external-id" or arg.startswith("--external-id="):
+            if external_id is not None:
+                return None
+            taken = _take_option(args, index, arg, "--external-id")
+            if taken is None:
+                return None
+            external_id, extra = taken
+            index += extra
         elif arg.startswith("-"):
             return None
         else:
             paths.append(arg)
         index += 1
     if ui:
-        if paths or waf or domain is not None:
+        if (
+            paths
+            or waf
+            or domain is not None
+            or role_arn is not None
+            or external_id is not None
+        ):
             return None
-        return None, False, None, True
+        return None, False, None, True, None, None
+    if external_id is not None and role_arn is None:
+        return None
     if len(paths) != 1:
         return None
-    return Path(paths[0]), waf, domain, False
+    return Path(paths[0]), waf, domain, False, role_arn, external_id
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -984,12 +1052,13 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parse_cli(args)
     if parsed is None:
         print(
-            "Usage: python deploy.py /path/to/folder [--waf] [--domain example.com]\n"
+            "Usage: python deploy.py /path/to/folder [--waf] [--domain example.com] "
+            "[--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --ui",
             file=sys.stderr,
         )
         return 2
-    folder, waf, domain, ui = parsed
+    folder, waf, domain, ui, role_arn, external_id = parsed
     if ui:
         try:
             serve_ui()
@@ -1012,8 +1081,20 @@ def main(argv: list[str] | None = None) -> int:
         except DeployError as exc:
             print(exc, file=sys.stderr)
             return 2
+    if role_arn is not None:
+        try:
+            role_arn = normalize_role_arn(role_arn)
+        except DeployError as exc:
+            print(exc, file=sys.stderr)
+            return 2
     try:
-        url = deploy(folder, waf=waf, domain=domain)
+        url = deploy(
+            folder,
+            waf=waf,
+            domain=domain,
+            role_arn=role_arn,
+            external_id=external_id,
+        )
     except (NoCredentialsError, DeployError, ClientError) as exc:
         _print_failure(exc)
         return 1
