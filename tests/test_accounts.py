@@ -33,6 +33,16 @@ def _cookie(token: str) -> str:
     return f"{accounts.COOKIE_NAME}={token}"
 
 
+def _body(fields: dict[str, str], session: str = "") -> str:
+    payload = dict(fields)
+    payload[accounts.CSRF_FIELD] = accounts.issue_csrf(session)
+    return urlencode(payload)
+
+
+def _csrf_from(page: str) -> str:
+    return page.split('name="csrf" value="', 1)[1].split('"', 1)[0]
+
+
 def _message(page: str) -> str:
     return page.split("<p>", 2)[2].split("</p>", 1)[0]
 
@@ -55,7 +65,7 @@ def test_register_and_login_hide_the_password(tmp_path: Path) -> None:
     status, _page, headers = deploy.ui_request(
         "POST",
         "/login",
-        urlencode({"username": "ADA", "password": PASSWORD}),
+        _body({"username": "ADA", "password": PASSWORD}),
         None,
         store,
     )
@@ -78,7 +88,7 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
-        urlencode({"username": "bea", "password": "short", "confirm": "short"}),
+        _body({"username": "bea", "password": "short", "confirm": "short"}),
         None,
         store,
     )
@@ -88,7 +98,7 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
-        urlencode({"username": "bea", "password": PASSWORD, "confirm": "otherpass"}),
+        _body({"username": "bea", "password": PASSWORD, "confirm": "otherpass"}),
         None,
         store,
     )
@@ -98,7 +108,7 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, _page, headers = deploy.ui_request(
         "POST",
         "/register",
-        urlencode({"username": "Ada", "password": PASSWORD, "confirm": PASSWORD}),
+        _body({"username": "Ada", "password": PASSWORD, "confirm": PASSWORD}),
         None,
         store,
     )
@@ -110,7 +120,7 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
-        urlencode({"username": "ada", "password": PASSWORD, "confirm": PASSWORD}),
+        _body({"username": "ada", "password": PASSWORD, "confirm": PASSWORD}),
         None,
         store,
     )
@@ -118,9 +128,9 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     assert _message(page) == "Could not register that username."
     assert "already" not in _message(page)
 
-    wrong = urlencode({"username": "ada", "password": "wrong-password"})
-    missing = urlencode({"username": "nobody", "password": PASSWORD})
-    bad_name = urlencode({"username": "bad name", "password": PASSWORD})
+    wrong = _body({"username": "ada", "password": "wrong-password"})
+    missing = _body({"username": "nobody", "password": PASSWORD})
+    bad_name = _body({"username": "bad name", "password": PASSWORD})
     messages = []
     for body in (wrong, missing, bad_name):
         status, page, _headers = deploy.ui_request("POST", "/login", body, None, store)
@@ -142,7 +152,7 @@ def test_saved_role_deploys_only_for_its_user(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/account",
-        urlencode({"name": "prod", "role_arn": "nope", "external_id": "ext<id"}),
+        _body({"name": "prod", "role_arn": "nope", "external_id": "ext<id"}, ada),
         _cookie(ada),
         store,
     )
@@ -154,7 +164,9 @@ def test_saved_role_deploys_only_for_its_user(
     status, _page, headers = deploy.ui_request(
         "POST",
         "/account",
-        urlencode({"name": "prod", "role_arn": f"  {ROLE}  ", "external_id": "ext<id"}),
+        _body(
+            {"name": "prod", "role_arn": f"  {ROLE}  ", "external_id": "ext<id"}, ada
+        ),
         _cookie(ada),
         store,
     )
@@ -164,7 +176,8 @@ def test_saved_role_deploys_only_for_its_user(
         "GET", "/account", "", _cookie(ada), store
     )
     roles = page.split('id="roles">', 1)[1].split("</ul>", 1)[0]
-    assert roles.split("<li>", 1)[1].split("</li>", 1)[0] == f"prod {ROLE} ext&lt;id"
+    assert roles.split("<li>", 1)[1].split("</li>", 1)[0] == f"prod {ROLE}"
+    assert "ext&lt;id" not in roles
     status, page, _headers = deploy.ui_request(
         "GET", "/account", "", _cookie(bea), store
     )
@@ -189,17 +202,19 @@ def test_saved_role_deploys_only_for_its_user(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
-        urlencode(
+        _body(
             {
                 "folder": str(site),
                 "saved_role": str(role_id),
                 "role_arn": OTHER,
                 "external_id": "typed",
-            }
+            },
+            ada,
         ),
         user_id=ada_id,
         username=ada_name,
         store=store,
+        session_token=ada,
     )
     assert status == 200
     assert seen["folder"] == Path(os.path.realpath(site))
@@ -229,10 +244,11 @@ def test_saved_role_deploys_only_for_its_user(
     monkeypatch.setattr(deploy, "deploy", rejected)
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site), "saved_role": str(role_id)}),
+        _body({"folder": str(site), "saved_role": str(role_id)}, bea),
         user_id=bea_id,
         username=bea_name,
         store=store,
+        session_token=bea,
     )
     assert status == 400
     assert calls["n"] == 0
@@ -240,10 +256,11 @@ def test_saved_role_deploys_only_for_its_user(
 
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site), "saved_role": "nope"}),
+        _body({"folder": str(site), "saved_role": "nope"}, ada),
         user_id=ada_id,
         username=ada_name,
         store=store,
+        session_token=ada,
     )
     assert status == 400
     assert calls["n"] == 0
@@ -267,7 +284,7 @@ def test_anonymous_deploy_writes_no_account_row(
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
-        "POST", urlencode({"folder": str(site)}), store=store
+        "POST", _body({"folder": str(site)}), store=store
     )
     assert status == 200
     assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == DEPLOY_URL
@@ -280,7 +297,7 @@ def test_anonymous_deploy_writes_no_account_row(
     host, port = server.server_address[:2]
     try:
         conn = http.client.HTTPConnection(host, port, timeout=5)
-        conn.request("POST", "/", urlencode({"folder": str(site)}).encode())
+        conn.request("POST", "/", _body({"folder": str(site)}).encode())
         response = conn.getresponse()
         body = response.read().decode()
         assert response.status == 200
@@ -307,10 +324,11 @@ def test_failed_deploy_is_not_recorded(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site)}),
+        _body({"folder": str(site)}, token),
         user_id=user_id,
         username=username,
         store=store,
+        session_token=token,
     )
     assert status == 400
     assert "AWS said no" in page
@@ -321,7 +339,7 @@ def test_logout_shows_the_login_page(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = store.register("ada", PASSWORD, PASSWORD)
     status, _page, headers = deploy.ui_request(
-        "POST", "/logout", "", _cookie(token), store
+        "POST", "/logout", _body({}, token), _cookie(token), store
     )
     assert status == 303
     header_map = dict(headers)
@@ -382,19 +400,30 @@ def test_redeploy_uses_the_saved_site(
         return urls.pop(0)
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    body = urlencode(
+    body = _body(
         {
             "folder": str(site),
             "saved_role": str(role_id),
             "waf": "1",
-        }
+        },
+        ada,
     )
     status, _page = deploy.form_response(
-        "POST", body, user_id=ada_id, username=ada_name, store=store
+        "POST",
+        body,
+        user_id=ada_id,
+        username=ada_name,
+        store=store,
+        session_token=ada,
     )
     assert status == 200
     status, _page = deploy.form_response(
-        "POST", body, user_id=ada_id, username=ada_name, store=store
+        "POST",
+        body,
+        user_id=ada_id,
+        username=ada_name,
+        store=store,
+        session_token=ada,
     )
     assert status == 200
     assert len(store.list_deploys(ada_id)) == 1
@@ -424,7 +453,7 @@ def test_redeploy_uses_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": deploy_id}),
+        _body({"deploy_id": deploy_id}, ada),
         _cookie(ada),
         store,
     )
@@ -447,7 +476,7 @@ def test_redeploy_uses_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": deploy_id}),
+        _body({"deploy_id": deploy_id}, bea),
         _cookie(bea),
         store,
     )
@@ -457,7 +486,7 @@ def test_redeploy_uses_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": "nope"}),
+        _body({"deploy_id": "nope"}, ada),
         _cookie(ada),
         store,
     )
@@ -465,7 +494,7 @@ def test_redeploy_uses_the_saved_site(
     assert "Site was not found." in page
     assert len(calls) == before
     status, page, _headers = deploy.ui_request(
-        "POST", "/redeploy", urlencode({"deploy_id": deploy_id}), None, store
+        "POST", "/redeploy", _body({"deploy_id": deploy_id}), None, store
     )
     assert status == 200
     assert _message(page) == "Log in to see your account."
@@ -478,7 +507,7 @@ def test_redeploy_uses_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": str(outside_id)}),
+        _body({"deploy_id": str(outside_id)}, ada),
         _cookie(ada),
         store,
     )
@@ -494,7 +523,7 @@ def test_redeploy_uses_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": str(missing_id)}),
+        _body({"deploy_id": str(missing_id)}, ada),
         _cookie(ada),
         store,
     )
@@ -520,10 +549,11 @@ def test_redeploy_keeps_waf_off(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, _page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site)}),
+        _body({"folder": str(site)}, token),
         user_id=user_id,
         username=username,
         store=store,
+        session_token=token,
     )
     assert status == 200
     status, page, _headers = deploy.ui_request(
@@ -535,7 +565,7 @@ def test_redeploy_keeps_waf_off(
     status, _page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": deploy_id}),
+        _body({"deploy_id": deploy_id}, token),
         _cookie(token),
         store,
     )
@@ -604,6 +634,13 @@ def test_anonymous_http_does_not_open_the_account_file(
         conn = http.client.HTTPConnection(host, port, timeout=5)
         conn.request("POST", "/", urlencode({"folder": "  "}).encode())
         response = conn.getresponse()
+        assert response.status == 403
+        denied = response.read().decode()
+        assert accounts.CSRF_EXPIRED in denied
+        conn.close()
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("POST", "/", _body({"folder": "  "}).encode())
+        response = conn.getresponse()
         assert response.status == 400
         response.read()
         conn.close()
@@ -644,7 +681,7 @@ def test_http_register_and_logout(tmp_path: Path) -> None:
         status, _page, set_cookie = request(
             "POST",
             "/register",
-            urlencode(
+            _body(
                 {"username": "ada", "password": PASSWORD, "confirm": PASSWORD}
             ).encode(),
         )
@@ -657,7 +694,12 @@ def test_http_register_and_logout(tmp_path: Path) -> None:
         assert "Logged in as ada." in page
         assert "No saved roles yet." in page
         assert "No sites yet." in page
-        status, _page, set_cookie = request("POST", "/logout", b"", cookie=session)
+        status, _page, set_cookie = request(
+            "POST",
+            "/logout",
+            urlencode({accounts.CSRF_FIELD: _csrf_from(page)}).encode(),
+            cookie=session,
+        )
         assert status == 303
         assert set_cookie is not None
         assert "Max-Age=0" in set_cookie
@@ -696,7 +738,7 @@ def test_new_user_starts_on_a_trial(tmp_path: Path) -> None:
     assert status == 200
     assert _plan_text(page) == accounts.plan_label(plan)
     assert 'name="plan" value="trial"' in page
-    assert 'name="plan" value="active"' in page
+    assert 'name="plan" value="active"' not in page
     assert 'name="plan" value="inactive"' in page
     status, page, _headers = deploy.ui_request("GET", "/", "", _cookie(token), store)
     assert status == 200
@@ -720,16 +762,22 @@ def test_inactive_plan_blocks_deploy_and_redeploy(
         return DEPLOY_URL
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    body = urlencode({"folder": str(site), "waf": "1"})
+    body = _body({"folder": str(site), "waf": "1"}, token)
+    anon = _body({"folder": str(site), "waf": "1"})
     status, _page = deploy.form_response(
-        "POST", body, user_id=user_id, username=username, store=store
+        "POST",
+        body,
+        user_id=user_id,
+        username=username,
+        store=store,
+        session_token=token,
     )
     assert status == 200
     assert len(calls) == 1
     deploy_id = store.list_deploys(user_id)[0].id
 
     status, _page, headers = deploy.ui_request(
-        "POST", "/plan", urlencode({"plan": "inactive"}), _cookie(token), store
+        "POST", "/plan", _body({"plan": "inactive"}, token), _cookie(token), store
     )
     assert status == 303
     assert dict(headers)["Location"] == "/account"
@@ -752,7 +800,12 @@ def test_inactive_plan_blocks_deploy_and_redeploy(
 
     before = len(calls)
     status, page = deploy.form_response(
-        "POST", body, user_id=user_id, username=username, store=store
+        "POST",
+        body,
+        user_id=user_id,
+        username=username,
+        store=store,
+        session_token=token,
     )
     assert status == 400
     assert page.split('id="plan-block">', 1)[1].split("</p>", 1)[0] == (
@@ -762,7 +815,7 @@ def test_inactive_plan_blocks_deploy_and_redeploy(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/redeploy",
-        urlencode({"deploy_id": str(deploy_id)}),
+        _body({"deploy_id": str(deploy_id)}, token),
         _cookie(token),
         store,
     )
@@ -770,12 +823,13 @@ def test_inactive_plan_blocks_deploy_and_redeploy(
     assert page.split("<p>", 3)[3].split("</p>", 1)[0] == accounts.INACTIVE_MESSAGE
     assert len(calls) == before
 
-    status, page = deploy.form_response("POST", body)
+    status, page = deploy.form_response("POST", anon)
     assert status == 200
     assert len(calls) == before + 1
 
+    monkeypatch.setenv("CLOUDEASE_PLAN_OVERRIDE", "1")
     status, _page, headers = deploy.ui_request(
-        "POST", "/plan", urlencode({"plan": "active"}), _cookie(token), store
+        "POST", "/plan", _body({"plan": "active"}, token), _cookie(token), store
     )
     assert status == 303
     assert dict(headers)["Location"] == "/account"
@@ -788,13 +842,18 @@ def test_inactive_plan_blocks_deploy_and_redeploy(
     assert _plan_text(page) == accounts.plan_label(active)
     assert '<button type="submit">Redeploy</button>' in page
     status, _page = deploy.form_response(
-        "POST", body, user_id=user_id, username=username, store=store
+        "POST",
+        body,
+        user_id=user_id,
+        username=username,
+        store=store,
+        session_token=token,
     )
     assert status == 200
     assert len(calls) == before + 2
 
     status, _page, headers = deploy.ui_request(
-        "POST", "/plan", urlencode({"plan": "trial"}), _cookie(token), store
+        "POST", "/plan", _body({"plan": "trial"}, token), _cookie(token), store
     )
     assert status == 303
     assert dict(headers)["Location"] == "/account"
@@ -837,10 +896,11 @@ def test_expired_trial_is_inactive(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site)}),
+        _body({"folder": str(site)}, token),
         user_id=user_id,
         username=username,
         store=store,
+        session_token=token,
     )
     assert status == 400
     assert page.split('id="plan-block">', 1)[1].split("</p>", 1)[0] == (
@@ -854,7 +914,7 @@ def test_plan_choice_must_be_known(tmp_path: Path) -> None:
     user_id, _username = _user(store, token)
     before = store.plan_for(user_id)
     status, page, _headers = deploy.ui_request(
-        "POST", "/plan", urlencode({"plan": "paid"}), _cookie(token), store
+        "POST", "/plan", _body({"plan": "paid"}, token), _cookie(token), store
     )
     assert status == 400
     assert page.split("<p>", 3)[3].split("</p>", 1)[0] == (
@@ -871,7 +931,7 @@ def test_plan_choice_must_be_known(tmp_path: Path) -> None:
 def test_anonymous_plan_post_asks_for_login(tmp_path: Path) -> None:
     store = _store(tmp_path)
     status, page, headers = deploy.ui_request(
-        "POST", "/plan", urlencode({"plan": "active"}), None, store
+        "POST", "/plan", _body({"plan": "active"}), None, store
     )
     assert status == 200
     assert headers == []
@@ -960,7 +1020,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        urlencode({"deploy_id": deploy_id}),
+        _body({"deploy_id": deploy_id}, token),
         _cookie(token),
         store,
     )
@@ -993,7 +1053,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        urlencode({"deploy_id": str(saved_id)}),
+        _body({"deploy_id": str(saved_id)}, token),
         _cookie(token),
         store,
     )
@@ -1004,7 +1064,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        urlencode({"deploy_id": str(saved_id)}),
+        _body({"deploy_id": str(saved_id)}, bea),
         _cookie(bea),
         store,
     )
@@ -1019,7 +1079,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        urlencode({"deploy_id": str(outside_id)}),
+        _body({"deploy_id": str(outside_id)}, token),
         _cookie(token),
         store,
     )
@@ -1037,7 +1097,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        urlencode({"deploy_id": str(saved_id)}),
+        _body({"deploy_id": str(saved_id)}, token),
         _cookie(token),
         store,
     )
@@ -1047,7 +1107,7 @@ def test_destroy_button_removes_the_saved_site(
     assert store.get_deploy(user_id, saved_id) is None
 
     status, page, headers = deploy.ui_request(
-        "POST", "/destroy", urlencode({"deploy_id": "1"}), None, store
+        "POST", "/destroy", _body({"deploy_id": "1"}), None, store
     )
     assert status == 200
     assert headers == []
@@ -1070,7 +1130,7 @@ def test_destroy_button_removes_the_saved_site(
         status, page, _headers = deploy.ui_request(
             "POST",
             "/destroy",
-            urlencode({"deploy_id": str(locked_id)}),
+            _body({"deploy_id": str(locked_id)}, token),
             _cookie(token),
             store,
         )
@@ -1079,3 +1139,130 @@ def test_destroy_button_removes_the_saved_site(
         assert len(calls) == 2
     finally:
         deploy._deploy_lock.release()
+
+
+def test_session_expires_and_cookie_sets_max_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    assert (store.path.stat().st_mode & 0o777) == 0o600
+    assert (store.path.parent.stat().st_mode & 0o777) == 0o700
+    store.register("ada", PASSWORD, PASSWORD)
+    status, _page, headers = deploy.ui_request(
+        "POST",
+        "/login",
+        _body({"username": "ada", "password": PASSWORD}),
+        None,
+        store,
+    )
+    assert status == 303
+    cookie = dict(headers)["Set-Cookie"]
+    assert "Max-Age=86400" in cookie
+    assert "HttpOnly" in cookie
+    assert "SameSite=Lax" in cookie
+    fresh = cookie.split(";", 1)[0].split("=", 1)[1]
+    assert store.user_for_token(fresh) == _user(store, fresh)
+
+    connection = sqlite3.connect(store.path)
+    connection.execute("UPDATE sessions SET expires_at = ''")
+    connection.commit()
+    connection.close()
+    assert store.user_for_token(fresh) is None
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(fresh), store
+    )
+    assert status == 200
+    assert _message(page) == "Log in to see your account."
+
+    monkeypatch.setenv("CLOUDEASE_SESSION_HOURS", "nope")
+    assert accounts.session_hours() == 24
+    assert "Max-Age=86400" in accounts.set_cookie_header("token")
+    monkeypatch.setenv("CLOUDEASE_SESSION_HOURS", "48")
+    assert accounts.session_hours() == 48
+    assert "Max-Age=172800" in accounts.set_cookie_header("token")
+    later = store.login("ada", PASSWORD)
+    connection = sqlite3.connect(store.path)
+    row = connection.execute(
+        "SELECT expires_at FROM sessions WHERE token_hash = ?",
+        (accounts._token_hash(later),),
+    ).fetchone()
+    connection.close()
+    assert row is not None
+    window = _trial_window(str(row[0]))
+    assert timedelta(hours=47) < window < timedelta(hours=48, minutes=1)
+
+
+def test_csrf_blocks_plan_changes_and_logout(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, _username = _user(store, token)
+    before = store.plan_for(user_id)
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/plan",
+        urlencode({"plan": "inactive"}),
+        _cookie(token),
+        store,
+    )
+    assert status == 403
+    assert accounts.CSRF_EXPIRED in page
+    assert store.plan_for(user_id) == before
+    status, _page, _headers = deploy.ui_request(
+        "POST", "/logout", "", _cookie(token), store
+    )
+    assert status == 403
+    assert store.user_for_token(token) is not None
+
+    foreign = accounts.issue_csrf("other-session")
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/plan",
+        urlencode({"plan": "inactive", accounts.CSRF_FIELD: foreign}),
+        _cookie(token),
+        store,
+    )
+    assert status == 403
+    assert store.plan_for(user_id) == before
+    minted = accounts.issue_csrf(token, now=0)
+    assert accounts.csrf_valid(token, minted, now=0)
+    assert not accounts.csrf_valid(token, minted, now=accounts.session_max_age() + 5)
+    assert not accounts.csrf_valid("other-session", minted, now=0)
+
+
+def test_active_plan_requires_the_local_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, _username = _user(store, token)
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/plan",
+        _body({"plan": "active"}, token),
+        _cookie(token),
+        store,
+    )
+    assert status == 403
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == accounts.PLAN_OVERRIDE_DENIED
+    assert store.plan_for(user_id).status == "trial"
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert 'name="plan" value="active"' not in page
+
+    monkeypatch.setenv("CLOUDEASE_PLAN_OVERRIDE", "true")
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert 'name="plan" value="active"' in page
+    assert "Plan override is on. Active does not charge a card." in page
+    status, _page, headers = deploy.ui_request(
+        "POST",
+        "/plan",
+        _body({"plan": "active"}, token),
+        _cookie(token),
+        store,
+    )
+    assert status == 303
+    assert dict(headers)["Location"] == "/account"
+    assert store.plan_for(user_id).status == "active"
