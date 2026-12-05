@@ -2,6 +2,7 @@ import errno
 import http.client
 import os
 import threading
+import tomllib
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -483,6 +484,20 @@ def test_main_rejects_bad_arguments(
 
 
 _ROLE_ARN = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
+
+
+def test_version_comes_from_pyproject(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text())
+    expected = pyproject["project"]["version"]
+    assert isinstance(expected, str)
+    assert deploy.package_version() == expected
+    assert deploy.main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == expected
+    assert pyproject["project"]["scripts"]["cloudease"] == "deploy:main"
+    assert deploy.main(["--version", "site"]) == 2
+    assert "Usage:" in capsys.readouterr().err
 
 
 def test_parse_role_flags() -> None:
