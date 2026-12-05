@@ -159,6 +159,63 @@ class FakeWAF:
         return {"WebACL": summary}
 
 
+class FakeACM:
+    def __init__(self) -> None:
+        self.requested: list[dict] = []
+        self.listed: list[dict] = []
+        self.certs: dict[str, dict] = {}
+        self.next_status = "ISSUED"
+        self._seq = 0
+
+    def request_certificate(self, **kwargs) -> dict:
+        self.requested.append(kwargs)
+        self._seq += 1
+        arn = f"arn:aws:acm:us-east-1:123456789012:certificate/cert-{self._seq}"
+        domain = kwargs["DomainName"]
+        self.certs[arn] = _certificate(arn, domain, self.next_status)
+        return {"CertificateArn": arn}
+
+    def describe_certificate(self, CertificateArn: str) -> dict:
+        certificate = self.certs.get(CertificateArn)
+        if certificate is None:
+            raise _client_error("ResourceNotFoundException", "DescribeCertificate", 400)
+        return {"Certificate": certificate}
+
+    def list_certificates(self, **kwargs) -> dict:
+        self.listed.append(kwargs)
+        statuses = set(kwargs.get("CertificateStatuses") or [])
+        summaries = []
+        for certificate in self.certs.values():
+            if statuses and certificate["Status"] not in statuses:
+                continue
+            summaries.append(
+                {
+                    "CertificateArn": certificate["CertificateArn"],
+                    "DomainName": certificate["DomainName"],
+                    "Status": certificate["Status"],
+                }
+            )
+        return {"CertificateSummaryList": summaries}
+
+
+def _certificate(arn: str, domain: str, status: str) -> dict:
+    return {
+        "CertificateArn": arn,
+        "DomainName": domain,
+        "Status": status,
+        "DomainValidationOptions": [
+            {
+                "DomainName": domain,
+                "ResourceRecord": {
+                    "Name": f"_abc.{domain}.",
+                    "Type": "CNAME",
+                    "Value": "_xyz.acm-validations.aws.",
+                },
+            }
+        ],
+    }
+
+
 class FakeSTS:
     def get_caller_identity(self) -> dict:
         return {"Account": "123456789012"}
@@ -171,6 +228,7 @@ class FakeSession:
         self.cloudfront = FakeCloudFront()
         self.sts = FakeSTS()
         self.waf = FakeWAF()
+        self.acm = FakeACM()
         self.clients: list[tuple[str, str | None]] = []
 
     def client(self, service_name: str, region_name: str | None = None):
@@ -183,6 +241,8 @@ class FakeSession:
             return self.sts
         if service_name == "wafv2":
             return self.waf
+        if service_name == "acm":
+            return self.acm
         raise AssertionError(service_name)
 
 
@@ -246,6 +306,12 @@ def test_main_rejects_bad_arguments(
     assert "Usage:" in capsys.readouterr().err
     assert deploy.main([str(tmp_path / "missing")]) == 2
     assert deploy.main(["--no-waf", str(tmp_path)]) == 2
+    assert deploy.main(["--domain", str(tmp_path)]) == 2
+    assert deploy.main(["--domain", "https://example.com", str(tmp_path)]) == 2
+    assert (
+        deploy.main(["--domain", "a.example", "--domain", "b.example", str(tmp_path)])
+        == 2
+    )
 
 
 def test_empty_folder_stops_before_aws(
@@ -294,9 +360,12 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
     assert behavior["CachePolicyId"] == deploy.CACHE_POLICY_CACHING_OPTIMIZED
     assert behavior["ViewerProtocolPolicy"] == "redirect-to-https"
     assert dist["Config"]["ViewerCertificate"]["CloudFrontDefaultCertificate"] is True
+    assert "Aliases" not in dist["Config"]
     assert dist["Config"]["DefaultRootObject"] == "index.html"
     assert "WebACLId" not in dist["Config"]
-    assert "wafv2" not in {name for name, _region in session.clients}
+    service_names = {name for name, _region in session.clients}
+    assert "wafv2" not in service_names
+    assert "acm" not in service_names
     _bucket, policy = session.s3.policies[0]
     assert f"arn:aws:cloudfront::123456789012:distribution/{dist['Id']}" in policy
     assert session.cloudfront.invalidations == []
@@ -394,7 +463,14 @@ def test_main_prints_waf_confirmation(
     site = _site(tmp_path)
     seen: dict[str, bool] = {}
 
-    def fake_deploy(folder: Path, session=None, sleep=None, waf: bool = False) -> str:
+    def fake_deploy(
+        folder: Path,
+        session=None,
+        sleep=None,
+        now=None,
+        waf: bool = False,
+        domain: str | None = None,
+    ) -> str:
         seen["waf"] = waf
         return "https://d111.cloudfront.net"
 
@@ -466,6 +542,272 @@ def test_saved_bucket_missing_does_not_create_another(tmp_path: Path) -> None:
 
     assert session.s3.created == []
     assert session.cloudfront.distributions == {}
+
+
+def _advancing_clock():
+    clock = {"now": 0.0}
+
+    def now() -> float:
+        return clock["now"]
+
+    def sleep(seconds: float) -> None:
+        clock["now"] += seconds
+
+    return sleep, now
+
+
+def test_normalize_domain() -> None:
+    assert deploy.normalize_domain(" Example.COM. ") == "example.com"
+    for bad in ("https://example.com", "example.com/a", "*.example.com", "example", ""):
+        with pytest.raises(deploy.DeployError):
+            deploy.normalize_domain(bad)
+
+
+def test_domain_requests_certificate_and_sets_alias(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    url = deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+
+    requested = session.acm.requested[0]
+    _assert_api_shape("acm", "RequestCertificate", requested)
+    assert requested["DomainName"] == "example.com"
+    assert requested["ValidationMethod"] == "DNS"
+    assert ("acm", "us-east-1") in session.clients
+    dist = next(iter(session.cloudfront.distributions.values()))
+    viewer = dist["Config"]["ViewerCertificate"]
+    assert viewer["ACMCertificateArn"] == deploy.load_state(site)["certificate_arn"]
+    assert viewer["SSLSupportMethod"] == "sni-only"
+    assert viewer["MinimumProtocolVersion"] == "TLSv1.2_2021"
+    assert "CloudFrontDefaultCertificate" not in viewer
+    assert dist["Config"]["Aliases"] == {"Quantity": 1, "Items": ["example.com"]}
+    assert session.cloudfront.updates == []
+    _assert_api_shape(
+        "cloudfront", "CreateDistribution", {"DistributionConfig": dist["Config"]}
+    )
+    assert url == f"https://{dist['DomainName']}"
+    err = capsys.readouterr().err
+    assert "You must control DNS for example.com." in err
+    assert "CNAME  _abc.example.com.  _xyz.acm-validations.aws." in err
+
+
+def test_domain_reuses_certificate(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+
+    assert len(session.acm.requested) == 1
+    assert session.cloudfront.updates == []
+
+
+def test_domain_reuses_existing_issued_certificate(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    issued = "arn:aws:acm:us-east-1:123456789012:certificate/issued"
+    pending = "arn:aws:acm:us-east-1:123456789012:certificate/pending"
+    session.acm.certs[pending] = _certificate(
+        pending, "example.com", "PENDING_VALIDATION"
+    )
+    session.acm.certs[issued] = _certificate(issued, "example.com", "ISSUED")
+
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+
+    assert session.acm.requested == []
+    assert deploy.load_state(site)["certificate_arn"] == issued
+    _assert_api_shape("acm", "ListCertificates", session.acm.listed[0])
+    dist = next(iter(session.cloudfront.distributions.values()))
+    assert dist["Config"]["ViewerCertificate"]["ACMCertificateArn"] == issued
+
+
+def test_saved_certificate_for_other_domain_is_rejected(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    arn = "arn:aws:acm:us-east-1:123456789012:certificate/other"
+    deploy.save_state(
+        site,
+        {
+            "region": "us-east-1",
+            "domain": "example.com",
+            "certificate_arn": arn,
+        },
+    )
+    session = FakeSession()
+    session.acm.certs[arn] = _certificate(arn, "other.example.com", "ISSUED")
+
+    with pytest.raises(deploy.DeployError, match="other.example.com"):
+        deploy.deploy(
+            site, session=session, sleep=lambda _seconds: None, domain="example.com"
+        )
+
+    assert session.acm.requested == []
+    assert session.cloudfront.distributions == {}
+
+
+def test_deploy_without_domain_leaves_existing_alias(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    dist = next(iter(session.cloudfront.distributions.values()))
+    assert dist["Config"]["Aliases"]["Items"] == ["example.com"]
+    assert session.cloudfront.updates == []
+
+
+def test_domain_updates_existing_distribution(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+
+    assert len(session.cloudfront.updates) == 1
+    dist_id, etag, config = session.cloudfront.updates[0]
+    assert config["Aliases"]["Items"] == ["example.com"]
+    assert "CloudFrontDefaultCertificate" not in config["ViewerCertificate"]
+    _assert_api_shape(
+        "cloudfront",
+        "UpdateDistribution",
+        {"DistributionConfig": config, "Id": dist_id, "IfMatch": etag},
+    )
+
+
+def test_pending_certificate_does_not_attach_alias(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    session.acm.next_status = "PENDING_VALIDATION"
+    sleep, now = _advancing_clock()
+
+    with pytest.raises(deploy.DeployError, match="run the same command again"):
+        deploy.deploy(site, session=session, sleep=sleep, now=now, domain="example.com")
+
+    assert len(session.acm.requested) == 1
+    assert session.cloudfront.distributions == {}
+    assert "certificate_arn" in deploy.load_state(site)
+
+    with pytest.raises(deploy.DeployError, match="run the same command again"):
+        deploy.deploy(site, session=session, sleep=sleep, now=now, domain="example.com")
+
+    assert len(session.acm.requested) == 1
+    assert session.cloudfront.distributions == {}
+
+
+def test_saved_certificate_missing_does_not_request_another(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    deploy.save_state(
+        site,
+        {
+            "region": "us-east-1",
+            "domain": "example.com",
+            "certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/gone",
+        },
+    )
+    session = FakeSession()
+
+    with pytest.raises(deploy.DeployError, match="certificate"):
+        deploy.deploy(
+            site, session=session, sleep=lambda _seconds: None, domain="example.com"
+        )
+
+    assert session.acm.requested == []
+    assert session.cloudfront.distributions == {}
+
+
+def test_different_domain_is_rejected(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    deploy.save_state(site, {"region": "us-east-1", "domain": "example.com"})
+    session = FakeSession()
+
+    with pytest.raises(deploy.DeployError, match="example.com"):
+        deploy.deploy(
+            site,
+            session=session,
+            sleep=lambda _seconds: None,
+            domain="www.example.com",
+        )
+
+    assert session.clients == []
+    assert session.acm.requested == []
+
+
+def test_waf_and_domain_update_distribution_once(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    deploy.deploy(
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        waf=True,
+        domain="example.com",
+    )
+
+    assert len(session.cloudfront.updates) == 1
+    _dist_id, _etag, config = session.cloudfront.updates[0]
+    assert config["WebACLId"]
+    assert config["Aliases"]["Items"] == ["example.com"]
+    assert config["ViewerCertificate"]["SSLSupportMethod"] == "sni-only"
+
+
+def test_main_prints_custom_domain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(
+        folder: Path,
+        session=None,
+        sleep=None,
+        now=None,
+        waf: bool = False,
+        domain: str | None = None,
+    ) -> str:
+        seen["waf"] = waf
+        seen["domain"] = domain
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+
+    assert deploy.main(["--domain=Example.COM.", "--waf", str(site)]) == 0
+    assert seen["domain"] == "example.com"
+    assert seen["waf"] is True
+    assert capsys.readouterr().out.splitlines() == [
+        "https://d111.cloudfront.net",
+        "Custom domain attached: example.com",
+        (
+            "Point example.com at d111.cloudfront.net "
+            "(CNAME, or an ALIAS at the zone apex)."
+        ),
+        "WAF attached: AWSManagedRulesCommonRuleSet",
+        deploy.monthly_cost_line(),
+    ]
 
 
 def test_create_bucket_sets_location_outside_us_east_1(tmp_path: Path) -> None:

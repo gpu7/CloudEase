@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
+import re
 import secrets
 import sys
 import time
@@ -29,6 +31,12 @@ POLL_SECONDS = 15
 DEPLOY_TIMEOUT_SECONDS = 30 * 60
 SKIP_DIR_NAMES = {".git", "__pycache__"}
 SKIP_FILE_NAMES = {STATE_NAME, ".DS_Store"}
+_HOSTNAME = re.compile(
+    r"^(?=.{1,253}$)"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+)
+_CERTIFICATE_FAILURES = frozenset({"FAILED", "VALIDATION_TIMED_OUT", "REVOKED"})
 EXTRA_CONTENT_TYPES = {
     ".css": "text/css",
     ".js": "text/javascript",
@@ -192,6 +200,136 @@ def origin_domain(bucket: str, region: str) -> str:
     return f"{bucket}.s3.{region}.amazonaws.com"
 
 
+def normalize_domain(value: str) -> str:
+    domain = value.strip().lower().rstrip(".")
+    if not _HOSTNAME.fullmatch(domain):
+        raise DeployError(
+            f"Domain must be a hostname such as example.com. Got {value!r}."
+        )
+    return domain
+
+
+def _saved_certificate(acm, certificate_arn: str) -> dict:
+    try:
+        described = acm.describe_certificate(CertificateArn=certificate_arn)
+    except ClientError as exc:
+        if _error_code(exc) in {"ResourceNotFoundException", "404"}:
+            raise DeployError(
+                "Saved certificate was not found. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
+        raise
+    return described["Certificate"]
+
+
+def _find_certificate(acm, domain: str) -> str | None:
+    issued: str | None = None
+    pending: str | None = None
+    token: str | None = None
+    while True:
+        kwargs: dict[str, object] = {
+            "CertificateStatuses": ["ISSUED", "PENDING_VALIDATION"],
+        }
+        if token:
+            kwargs["NextToken"] = token
+        page = acm.list_certificates(**kwargs)
+        for summary in page.get("CertificateSummaryList", []):
+            if summary.get("DomainName") != domain:
+                continue
+            arn = summary.get("CertificateArn")
+            if not isinstance(arn, str):
+                continue
+            status = summary.get("Status")
+            if status == "ISSUED" and issued is None:
+                issued = arn
+            elif status == "PENDING_VALIDATION" and pending is None:
+                pending = arn
+        token = page.get("NextToken")
+        if not token:
+            return issued or pending
+
+
+def ensure_certificate(acm, state: dict[str, str], domain: str) -> str:
+    saved_domain = state.get("domain")
+    if saved_domain and saved_domain != domain:
+        raise DeployError(
+            f"This folder is already deployed for {saved_domain}. "
+            "Delete .cloudease.json in the site folder to use a different domain."
+        )
+    certificate_arn = state.get("certificate_arn")
+    if certificate_arn:
+        certificate = _saved_certificate(acm, certificate_arn)
+        cert_domain = certificate.get("DomainName")
+        if cert_domain != domain:
+            raise DeployError(
+                f"Saved certificate is for {cert_domain}, not {domain}. "
+                "Delete .cloudease.json in the site folder to start over."
+            )
+        return certificate_arn
+    found = _find_certificate(acm, domain)
+    if found:
+        return found
+    created = acm.request_certificate(
+        DomainName=domain,
+        ValidationMethod="DNS",
+        IdempotencyToken=hashlib.sha256(domain.encode()).hexdigest()[:32],
+    )
+    return str(created["CertificateArn"])
+
+
+def _validation_cnames(certificate: dict) -> list[tuple[str, str]]:
+    records: list[tuple[str, str]] = []
+    for option in certificate.get("DomainValidationOptions", []):
+        record = option.get("ResourceRecord") or {}
+        name = record.get("Name")
+        value = record.get("Value")
+        if record.get("Type") == "CNAME" and name and value:
+            records.append((str(name), str(value)))
+    return records
+
+
+def _print_validation_records(domain: str, records: list[tuple[str, str]]) -> None:
+    print(f"You must control DNS for {domain}.", file=sys.stderr)
+    print(
+        "Add this CNAME and leave it in place so ACM can renew the certificate:",
+        file=sys.stderr,
+    )
+    for name, value in records:
+        print(f"CNAME  {name}  {value}", file=sys.stderr)
+
+
+def wait_for_certificate(
+    acm,
+    certificate_arn: str,
+    domain: str,
+    sleep=time.sleep,
+    now=time.monotonic,
+) -> None:
+    deadline = now() + DEPLOY_TIMEOUT_SECONDS
+    printed = False
+    while True:
+        certificate = _saved_certificate(acm, certificate_arn)
+        records = _validation_cnames(certificate)
+        if records and not printed:
+            _print_validation_records(domain, records)
+            printed = True
+        status = str(certificate.get("Status", ""))
+        print(f"certificate {domain} status {status}", file=sys.stderr)
+        if status == "ISSUED":
+            return
+        if status in _CERTIFICATE_FAILURES:
+            raise DeployError(
+                f"Certificate for {domain} is {status}. "
+                "Delete .cloudease.json in the site folder to start over."
+            )
+        if now() >= deadline:
+            raise DeployError(
+                f"Timed out waiting for the certificate for {domain} to be issued. "
+                "Add the validation CNAME, then run the same command again."
+            )
+        sleep(POLL_SECONDS)
+
+
 def _waf_visibility(metric_name: str) -> dict[str, object]:
     return {
         "SampledRequestsEnabled": True,
@@ -250,6 +388,31 @@ def ensure_web_acl(waf, state: dict[str, str]) -> dict[str, str]:
     }
 
 
+def _acm_viewer_certificate(certificate_arn: str) -> dict[str, str]:
+    # CloudFrontDefaultCertificate cannot be combined with an ACM certificate.
+    return {
+        "ACMCertificateArn": certificate_arn,
+        "SSLSupportMethod": "sni-only",
+        "MinimumProtocolVersion": "TLSv1.2_2021",
+    }
+
+
+def _alias_names(config: dict) -> list[str]:
+    aliases = config.get("Aliases") or {}
+    return [str(name) for name in aliases.get("Items") or []]
+
+
+def _uses_certificate(config: dict, alias_domain: str, certificate_arn: str) -> bool:
+    viewer = config.get("ViewerCertificate") or {}
+    return (
+        _alias_names(config) == [alias_domain]
+        and viewer.get("ACMCertificateArn") == certificate_arn
+        and viewer.get("SSLSupportMethod") == "sni-only"
+        and viewer.get("MinimumProtocolVersion") == "TLSv1.2_2021"
+        and not viewer.get("CloudFrontDefaultCertificate")
+    )
+
+
 def ensure_distribution(
     cloudfront,
     distribution_id: str | None,
@@ -257,6 +420,8 @@ def ensure_distribution(
     region: str,
     oac_id: str,
     web_acl_arn: str | None = None,
+    alias_domain: str | None = None,
+    certificate_arn: str | None = None,
 ) -> tuple[str, str, bool]:
     """Return distribution id, domain name, and whether an existing one was reused."""
     if distribution_id:
@@ -301,8 +466,12 @@ def ensure_distribution(
             "Compress": True,
             "CachePolicyId": CACHE_POLICY_CACHING_OPTIMIZED,
         },
-        "ViewerCertificate": {"CloudFrontDefaultCertificate": True},
     }
+    if alias_domain and certificate_arn:
+        config["Aliases"] = {"Quantity": 1, "Items": [alias_domain]}
+        config["ViewerCertificate"] = _acm_viewer_certificate(certificate_arn)
+    else:
+        config["ViewerCertificate"] = {"CloudFrontDefaultCertificate": True}
     if web_acl_arn:
         config["WebACLId"] = web_acl_arn
     created = cloudfront.create_distribution(DistributionConfig=config)
@@ -310,12 +479,32 @@ def ensure_distribution(
     return distribution["Id"], distribution["DomainName"], False
 
 
-def attach_web_acl(cloudfront, distribution_id: str, web_acl_arn: str) -> None:
+def sync_distribution(
+    cloudfront,
+    distribution_id: str,
+    web_acl_arn: str | None = None,
+    alias_domain: str | None = None,
+    certificate_arn: str | None = None,
+) -> None:
+    """Apply a web ACL and alternate domain in one distribution update."""
+    if not web_acl_arn and not alias_domain:
+        return
     current = cloudfront.get_distribution_config(Id=distribution_id)
     config = current["DistributionConfig"]
-    if config.get("WebACLId") == web_acl_arn:
+    changed = False
+    if web_acl_arn and config.get("WebACLId") != web_acl_arn:
+        config["WebACLId"] = web_acl_arn
+        changed = True
+    if (
+        alias_domain
+        and certificate_arn
+        and not _uses_certificate(config, alias_domain, certificate_arn)
+    ):
+        config["Aliases"] = {"Quantity": 1, "Items": [alias_domain]}
+        config["ViewerCertificate"] = _acm_viewer_certificate(certificate_arn)
+        changed = True
+    if not changed:
         return
-    config["WebACLId"] = web_acl_arn
     cloudfront.update_distribution(
         DistributionConfig=config,
         Id=distribution_id,
@@ -396,7 +585,9 @@ def deploy(
     folder: Path,
     session: boto3.Session | None = None,
     sleep=time.sleep,
+    now=time.monotonic,
     waf: bool = False,
+    domain: str | None = None,
 ) -> str:
     root = folder.resolve()
     if not root.is_dir():
@@ -406,6 +597,14 @@ def deploy(
         raise DeployError(f"No files to upload in {root}")
 
     state = load_state(root)
+    if domain is not None:
+        domain = normalize_domain(domain)
+        saved_domain = state.get("domain")
+        if saved_domain and saved_domain != domain:
+            raise DeployError(
+                f"This folder is already deployed for {saved_domain}. "
+                "Delete .cloudease.json in the site folder to use a different domain."
+            )
     session = session or boto3.Session()
     region = session_region(session, state)
     s3 = session.client("s3", region_name=region)
@@ -423,6 +622,16 @@ def deploy(
     state["oac_id"] = oac_id
     save_state(root, state)
 
+    certificate_arn = None
+    if domain:
+        # CloudFront alternate domains require the certificate to live in us-east-1.
+        acm = session.client("acm", region_name="us-east-1")
+        certificate_arn = ensure_certificate(acm, state, domain)
+        state["domain"] = domain
+        state["certificate_arn"] = certificate_arn
+        save_state(root, state)
+        wait_for_certificate(acm, certificate_arn, domain, sleep=sleep, now=now)
+
     web_acl_arn = None
     if waf:
         waf_client = session.client("wafv2", region_name="us-east-1")
@@ -430,25 +639,33 @@ def deploy(
         save_state(root, state)
         web_acl_arn = state["web_acl_arn"]
 
-    distribution_id, domain, reused = ensure_distribution(
+    distribution_id, cf_domain, reused = ensure_distribution(
         cloudfront,
         state.get("distribution_id"),
         bucket,
         region,
         oac_id,
         web_acl_arn,
+        domain,
+        certificate_arn,
     )
     state["distribution_id"] = distribution_id
     save_state(root, state)
 
     account_id = sts.get_caller_identity()["Account"]
     put_bucket_policy(s3, bucket, account_id, distribution_id)
-    if waf and reused and web_acl_arn:
-        attach_web_acl(cloudfront, distribution_id, web_acl_arn)
+    if reused and (waf or domain):
+        sync_distribution(
+            cloudfront,
+            distribution_id,
+            web_acl_arn if waf else None,
+            domain,
+            certificate_arn,
+        )
     wait_until_deployed(cloudfront, distribution_id, sleep=sleep)
     if reused:
         invalidate_and_wait(cloudfront, distribution_id, sleep=sleep)
-    return f"https://{domain}"
+    return f"https://{cf_domain}"
 
 
 def monthly_cost_usd(
@@ -474,33 +691,59 @@ def monthly_cost_line() -> str:
     )
 
 
-def parse_cli(args: list[str]) -> tuple[Path, bool] | None:
+def parse_cli(args: list[str]) -> tuple[Path, bool, str | None] | None:
     waf = False
+    domain: str | None = None
     paths: list[str] = []
-    for arg in args:
+    index = 0
+    while index < len(args):
+        arg = args[index]
         if arg == "--waf":
             waf = True
+        elif arg == "--domain" or arg.startswith("--domain="):
+            if domain is not None:
+                return None
+            if arg == "--domain":
+                if index + 1 >= len(args) or args[index + 1].startswith("-"):
+                    return None
+                domain = args[index + 1]
+                index += 1
+            else:
+                value = arg.split("=", 1)[1]
+                if not value:
+                    return None
+                domain = value
         elif arg.startswith("-"):
             return None
         else:
             paths.append(arg)
+        index += 1
     if len(paths) != 1:
         return None
-    return Path(paths[0]), waf
+    return Path(paths[0]), waf, domain
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     parsed = parse_cli(args)
     if parsed is None:
-        print("Usage: python deploy.py /path/to/folder [--waf]", file=sys.stderr)
+        print(
+            "Usage: python deploy.py /path/to/folder [--waf] [--domain example.com]",
+            file=sys.stderr,
+        )
         return 2
-    folder, waf = parsed
+    folder, waf, domain = parsed
     if not folder.is_dir():
         print(f"Not a directory: {folder}", file=sys.stderr)
         return 2
+    if domain is not None:
+        try:
+            domain = normalize_domain(domain)
+        except DeployError as exc:
+            print(exc, file=sys.stderr)
+            return 2
     try:
-        url = deploy(folder, waf=waf)
+        url = deploy(folder, waf=waf, domain=domain)
     except NoCredentialsError:
         print(
             "No AWS credentials found. Configure them with `aws configure` "
@@ -512,6 +755,13 @@ def main(argv: list[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 1
     print(url)
+    if domain:
+        cloudfront_host = url.removeprefix("https://")
+        print(f"Custom domain attached: {domain}")
+        print(
+            f"Point {domain} at {cloudfront_host} "
+            "(CNAME, or an ALIAS at the zone apex)."
+        )
     if waf:
         print(f"WAF attached: {MANAGED_RULE_GROUP}")
     print(monthly_cost_line())
