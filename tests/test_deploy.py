@@ -1,4 +1,8 @@
+import threading
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import boto3
 import pytest
@@ -312,6 +316,10 @@ def test_main_rejects_bad_arguments(
         deploy.main(["--domain", "a.example", "--domain", "b.example", str(tmp_path)])
         == 2
     )
+    assert deploy.parse_cli(["--ui"]) == (None, False, None, True)
+    assert deploy.main(["--ui", str(tmp_path)]) == 2
+    assert deploy.main(["--ui", "--waf"]) == 2
+    assert deploy.main(["--domain", "example.com", "--ui"]) == 2
 
 
 def test_empty_folder_stops_before_aws(
@@ -821,3 +829,97 @@ def test_create_bucket_sets_location_outside_us_east_1(tmp_path: Path) -> None:
         "LocationConstraint": "eu-west-1"
     }
     assert session.clients[0] == ("s3", "eu-west-1")
+
+
+def test_form_get_shows_fields() -> None:
+    status, page = deploy.form_response("GET", "")
+    assert status == 200
+    assert 'name="folder"' in page
+    assert 'name="waf"' in page
+    assert 'type="checkbox"' in page
+    assert 'name="domain"' in page
+
+
+def test_form_post_calls_main(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, list[str]] = {}
+
+    def fake_main(argv: list[str]) -> int:
+        seen["argv"] = argv
+        print("https://d111.cloudfront.net")
+        print("<script>alert(1)</script>")
+        return 0
+
+    monkeypatch.setattr(deploy, "main", fake_main)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": "/tmp/site", "waf": "1", "domain": "example.com"}),
+    )
+    assert status == 200
+    assert seen["argv"] == ["/tmp/site", "--waf", "--domain", "example.com"]
+    assert "https://d111.cloudfront.net" in page
+    assert "<script>" not in page
+    assert "&lt;script&gt;" in page
+    assert 'value="/tmp/site"' in page
+    assert "checked" in page
+    assert 'value="example.com"' in page
+
+
+def test_form_post_without_folder_does_not_deploy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_main(_argv: list[str]) -> int:
+        raise AssertionError("main should not be called")
+
+    monkeypatch.setattr(deploy, "main", fake_main)
+    status, page = deploy.form_response("POST", urlencode({"folder": "  "}))
+    assert status == 400
+    assert "Folder is required." in page
+
+
+def test_form_rejects_overlapping_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_main(_argv: list[str]) -> int:
+        raise AssertionError("main should not be called")
+
+    monkeypatch.setattr(deploy, "main", fake_main)
+    assert deploy._deploy_lock.acquire(blocking=False)
+    try:
+        status, page = deploy.form_response("POST", urlencode({"folder": "/tmp/site"}))
+    finally:
+        deploy._deploy_lock.release()
+    assert status == 409
+    assert "A deploy is already running." in page
+
+
+def test_form_http_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_main(argv: list[str]) -> int:
+        print(f"ran {argv[0]}")
+        return 0
+
+    monkeypatch.setattr(deploy, "main", fake_main)
+    server = deploy.make_server("127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        with urlopen(f"http://{host}:{port}/") as response:
+            page = response.read().decode()
+            assert response.status == 200
+        assert 'name="folder"' in page
+        data = urlencode({"folder": "/tmp/site", "domain": "example.com"}).encode()
+        with urlopen(f"http://{host}:{port}/", data=data) as response:
+            body = response.read().decode()
+            assert response.status == 200
+        assert "ran /tmp/site" in body
+        assert 'value="example.com"' in body
+        try:
+            urlopen(f"http://{host}:{port}/", data=urlencode({"folder": ""}).encode())
+        except HTTPError as exc:
+            assert exc.code == 400
+        else:
+            raise AssertionError("empty folder should fail")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

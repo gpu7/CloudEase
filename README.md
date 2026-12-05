@@ -10,7 +10,12 @@ pip install boto3
 python deploy.py /path/to/folder
 python deploy.py /path/to/folder --waf
 python deploy.py /path/to/folder --domain example.com
+python deploy.py --ui
 ```
+
+## Local form
+
+`python deploy.py --ui` serves a form at <http://127.0.0.1:8765>. Enter the site folder, and optionally turn on WAF or set a domain. The page stays loading until the deploy finishes, then shows the same output as the command. The form listens only on this machine and uses your AWS credentials. Do not forward the port. One deploy runs at a time.
 
 The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 

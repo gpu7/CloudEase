@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import mimetypes
 import re
 import secrets
 import sys
+import threading
 import time
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
@@ -29,6 +35,9 @@ HTTPS_USD_PER_10K = 0.012
 STORAGE_USD_PER_GB = 0.023
 POLL_SECONDS = 15
 DEPLOY_TIMEOUT_SECONDS = 30 * 60
+UI_HOST = "127.0.0.1"
+UI_PORT = 8765
+_deploy_lock = threading.Lock()
 SKIP_DIR_NAMES = {".git", "__pycache__"}
 SKIP_FILE_NAMES = {STATE_NAME, ".DS_Store"}
 _HOSTNAME = re.compile(
@@ -691,15 +700,119 @@ def monthly_cost_line() -> str:
     )
 
 
-def parse_cli(args: list[str]) -> tuple[Path, bool, str | None] | None:
+def form_page(
+    result: str | None = None,
+    folder: str = "",
+    waf: bool = False,
+    domain: str = "",
+) -> str:
+    checked = " checked" if waf else ""
+    result_html = ""
+    if result is not None:
+        result_html = f"<pre>{html.escape(result)}</pre>"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>CloudEase</title></head>
+<body>
+<h1>CloudEase</h1>
+<form method="post" action="/">
+<p><label>Folder <input name="folder" value="{html.escape(folder, quote=True)}" required></label></p>
+<p><label><input type="checkbox" name="waf" value="1"{checked}> WAF</label></p>
+<p><label>Domain <input name="domain" value="{html.escape(domain, quote=True)}" placeholder="example.com"></label></p>
+<p><button type="submit">Deploy</button></p>
+</form>
+{result_html}
+</body>
+</html>
+"""
+
+
+def _form_field(fields: dict[str, list[str]], name: str) -> str:
+    values = fields.get(name) or [""]
+    return values[0].strip()
+
+
+def _capture_main(argv: list[str]) -> tuple[int, str]:
+    stdout, stderr = StringIO(), StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        code = main(argv)
+    text = f"{stderr.getvalue()}{stdout.getvalue()}".strip()
+    return code, text
+
+
+def form_response(method: str, body: str) -> tuple[int, str]:
+    if method != "POST":
+        return 200, form_page()
+    fields = parse_qs(body, keep_blank_values=True)
+    folder = _form_field(fields, "folder")
+    domain = _form_field(fields, "domain")
+    waf = "waf" in fields
+    if not folder:
+        return 400, form_page("Folder is required.", folder, waf, domain)
+    if not _deploy_lock.acquire(blocking=False):
+        return 409, form_page("A deploy is already running.", folder, waf, domain)
+    try:
+        argv = [folder]
+        if waf:
+            argv.append("--waf")
+        if domain:
+            argv.extend(["--domain", domain])
+        code, text = _capture_main(argv)
+        if not text:
+            text = f"deploy exited {code}"
+        status = 200 if code == 0 else 400
+        return status, form_page(text, folder, waf, domain)
+    finally:
+        _deploy_lock.release()
+
+
+def make_server(host: str = UI_HOST, port: int = UI_PORT) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self._respond(*form_response("GET", ""))
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", "replace")
+            self._respond(*form_response("POST", body))
+
+        def _respond(self, status: int, page: str) -> None:
+            data = page.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, fmt: str, *args) -> None:
+            print(fmt % args, file=sys.stderr)
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def serve_ui(host: str = UI_HOST, port: int = UI_PORT) -> None:
+    httpd = make_server(host, port)
+    print(f"CloudEase form at http://{host}:{port}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        return
+    finally:
+        httpd.server_close()
+
+
+def parse_cli(args: list[str]) -> tuple[Path | None, bool, str | None, bool] | None:
     waf = False
     domain: str | None = None
+    ui = False
     paths: list[str] = []
     index = 0
     while index < len(args):
         arg = args[index]
         if arg == "--waf":
             waf = True
+        elif arg == "--ui":
+            ui = True
         elif arg == "--domain" or arg.startswith("--domain="):
             if domain is not None:
                 return None
@@ -718,9 +831,13 @@ def parse_cli(args: list[str]) -> tuple[Path, bool, str | None] | None:
         else:
             paths.append(arg)
         index += 1
+    if ui:
+        if paths or waf or domain is not None:
+            return None
+        return None, False, None, True
     if len(paths) != 1:
         return None
-    return Path(paths[0]), waf, domain
+    return Path(paths[0]), waf, domain, False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -728,12 +845,20 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parse_cli(args)
     if parsed is None:
         print(
-            "Usage: python deploy.py /path/to/folder [--waf] [--domain example.com]",
+            "Usage: python deploy.py /path/to/folder [--waf] [--domain example.com]\n"
+            "       python deploy.py --ui",
             file=sys.stderr,
         )
         return 2
-    folder, waf, domain = parsed
-    if not folder.is_dir():
+    folder, waf, domain, ui = parsed
+    if ui:
+        try:
+            serve_ui()
+        except OSError as exc:
+            print(f"Could not start the form: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if folder is None or not folder.is_dir():
         print(f"Not a directory: {folder}", file=sys.stderr)
         return 2
     if domain is not None:
