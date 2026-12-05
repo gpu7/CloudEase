@@ -1,4 +1,9 @@
+import os
+import threading
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import boto3
 import pytest
@@ -312,6 +317,10 @@ def test_main_rejects_bad_arguments(
         deploy.main(["--domain", "a.example", "--domain", "b.example", str(tmp_path)])
         == 2
     )
+    assert deploy.parse_cli(["--ui"]) == (None, False, None, True)
+    assert deploy.main(["--ui", str(tmp_path)]) == 2
+    assert deploy.main(["--ui", "--waf"]) == 2
+    assert deploy.main(["--domain", "example.com", "--ui"]) == 2
 
 
 def test_empty_folder_stops_before_aws(
@@ -821,3 +830,133 @@ def test_create_bucket_sets_location_outside_us_east_1(tmp_path: Path) -> None:
         "LocationConstraint": "eu-west-1"
     }
     assert session.clients[0] == ("s3", "eu-west-1")
+
+
+def test_form_get_shows_fields() -> None:
+    status, page = deploy.form_response("GET", "")
+    assert status == 200
+    assert 'name="folder"' in page
+    assert 'name="waf"' in page
+    assert 'type="checkbox"' in page
+    assert 'name="domain"' in page
+
+
+def _form_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    site = tmp_path / "site"
+    site.mkdir()
+    monkeypatch.setattr(deploy.Path, "home", lambda: tmp_path)
+    return site
+
+
+def test_form_post_calls_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        seen["folder"] = folder
+        seen["waf"] = kwargs["waf"]
+        seen["domain"] = kwargs["domain"]
+        print("<script>alert(1)</script>")
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site), "waf": "1", "domain": "example.com"}),
+    )
+    folder = os.path.realpath(site)
+    assert status == 200
+    assert seen["folder"] == Path(folder)
+    assert seen["waf"] is True
+    assert seen["domain"] == "example.com"
+    pre = page.split("<pre>", 1)[1].split("</pre>", 1)[0]
+    assert pre.splitlines()[1] == "https://d111.cloudfront.net"
+    assert "<script>" not in page
+    assert "&lt;script&gt;" in page
+    assert f'value="{folder}"' in page
+    assert "checked" in page
+    assert 'value="example.com"' in page
+
+
+def test_form_rejects_folder_outside_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(deploy.Path, "home", lambda: tmp_path)
+    outside = tmp_path.parent / f"outside-{tmp_path.name}"
+    outside.mkdir()
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", urlencode({"folder": str(outside)}))
+    assert status == 400
+    assert "home directory" in page
+
+
+def test_form_post_without_folder_does_not_deploy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", urlencode({"folder": "  "}))
+    assert status == 400
+    assert "Folder is required." in page
+
+
+def test_form_rejects_overlapping_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    assert deploy._deploy_lock.acquire(blocking=False)
+    try:
+        status, page = deploy.form_response("POST", urlencode({"folder": str(site)}))
+    finally:
+        deploy._deploy_lock.release()
+    assert status == 409
+    assert "A deploy is already running." in page
+
+
+def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    folder = os.path.realpath(site)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        return f"ran {folder}"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    server = deploy.make_server("127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        with urlopen(f"http://{host}:{port}/") as response:
+            page = response.read().decode()
+            assert response.status == 200
+        assert 'name="folder"' in page
+        data = urlencode({"folder": str(site), "domain": "example.com"}).encode()
+        with urlopen(f"http://{host}:{port}/", data=data) as response:
+            body = response.read().decode()
+            assert response.status == 200
+        pre = body.split("<pre>", 1)[1].split("</pre>", 1)[0]
+        assert pre.splitlines()[0] == f"ran {folder}"
+        assert 'value="example.com"' in body
+        try:
+            urlopen(f"http://{host}:{port}/", data=urlencode({"folder": ""}).encode())
+        except HTTPError as exc:
+            assert exc.code == 400
+        else:
+            raise AssertionError("empty folder should fail")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
