@@ -3,10 +3,28 @@ One-click static site deployment to AWS CloudFront — simple, fast, and AWS-nat
 
 Deploy a local folder of static files to a private S3 bucket and a CloudFront distribution. The site is served on the default `*.cloudfront.net` certificate unless you pass `--domain`.
 
+## Install
+
+[pipx](https://pipx.pypa.io/) is the recommended way to install the `cloudease` command. CloudEase is not on PyPI. Install it from GitHub:
+
+```bash
+pipx install git+https://github.com/gpu7/CloudEase.git
+cloudease --version
+cloudease /path/to/folder
+```
+
+From a checkout of this repository:
+
+```bash
+pipx install .
+pip install -e .
+```
+
+Either install also installs boto3. `python deploy.py` still runs the same commands without the `cloudease` command. The examples below use that form. If you run the file directly and have not installed this project, install boto3 first with `pip install boto3`.
+
 ## Usage
 
 ```bash
-pip install boto3
 python deploy.py /path/to/folder
 python deploy.py /path/to/folder --no-waf
 python deploy.py /path/to/folder --domain example.com
@@ -138,6 +156,18 @@ aws iam put-role-policy \
 ```
 
 Without that policy, use credentials that can delete the bucket, distribution, origin access control, web ACL, and certificate. A logged-in user can press Destroy on the account page. That shows a confirmation page before anything is deleted. The confirmed post uses the role saved on the site. An inactive plan can still destroy. The command line does not check the plan.
+
+## Releases
+
+The version is `project.version` in `pyproject.toml`. `cloudease --version` prints that value. To publish a release, commit the version, tag `vX.Y.Z` so the tag matches it, and push the tag. Then create the GitHub release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+gh release create v0.1.0 --repo gpu7/CloudEase --title "v0.1.0" --generate-notes
+```
+
+Do not tag a commit whose `project.version` does not match the tag.
 
 ## CI
 

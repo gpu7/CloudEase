@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import html
+import importlib.metadata
 import json
 import mimetypes
 import os
@@ -13,6 +14,7 @@ import secrets
 import sys
 import threading
 import time
+import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -2142,8 +2144,24 @@ def parse_cli(
     )
 
 
+def package_version() -> str:
+    """Return project.version from the installed package or pyproject.toml."""
+    try:
+        return importlib.metadata.version("cloudease")
+    except importlib.metadata.PackageNotFoundError:
+        path = Path(__file__).resolve().parent / "pyproject.toml"
+        data = tomllib.loads(path.read_text())
+        version = data["project"]["version"]
+        if not isinstance(version, str) or not version:
+            raise DeployError("project.version in pyproject.toml must be a string.")
+        return version
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--version"]:
+        print(package_version())
+        return 0
     parsed = parse_cli(args)
     if parsed is None:
         print(
