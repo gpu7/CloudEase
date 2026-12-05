@@ -1,0 +1,307 @@
+from pathlib import Path
+
+import pytest
+from botocore.exceptions import ClientError
+
+import deploy
+
+
+def _client_error(code: str, operation: str, status: int) -> ClientError:
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },
+        operation,
+    )
+
+
+class FakeS3:
+    def __init__(self) -> None:
+        self.buckets: set[str] = set()
+        self.created: list[dict] = []
+        self.public_access: list[tuple[str, dict]] = []
+        self.uploads: list[tuple[str, str, str, dict]] = []
+        self.policies: list[tuple[str, str]] = []
+
+    def head_bucket(self, Bucket: str) -> None:
+        if Bucket not in self.buckets:
+            raise _client_error("404", "HeadBucket", 404)
+
+    def create_bucket(self, **kwargs) -> None:
+        name = kwargs["Bucket"]
+        self.buckets.add(name)
+        self.created.append(kwargs)
+
+    def put_public_access_block(
+        self, Bucket: str, PublicAccessBlockConfiguration: dict
+    ) -> None:
+        self.public_access.append((Bucket, PublicAccessBlockConfiguration))
+
+    def upload_file(
+        self, Filename: str, Bucket: str, Key: str, ExtraArgs: dict | None = None
+    ) -> None:
+        self.uploads.append((Filename, Bucket, Key, ExtraArgs or {}))
+
+    def put_bucket_policy(self, Bucket: str, Policy: str) -> None:
+        self.policies.append((Bucket, Policy))
+
+
+class FakeCloudFront:
+    def __init__(self) -> None:
+        self.oacs: dict[str, dict] = {}
+        self.distributions: dict[str, dict] = {}
+        self.invalidations: list[tuple[str, dict]] = []
+        self._seq = 0
+
+    def create_origin_access_control(self, OriginAccessControlConfig: dict) -> dict:
+        self._seq += 1
+        oac_id = f"OAC{self._seq}"
+        self.oacs[oac_id] = OriginAccessControlConfig
+        return {"OriginAccessControl": {"Id": oac_id}}
+
+    def get_origin_access_control(self, Id: str) -> dict:
+        if Id not in self.oacs:
+            raise _client_error(
+                "NoSuchOriginAccessControl", "GetOriginAccessControl", 404
+            )
+        return {"OriginAccessControl": {"Id": Id}}
+
+    def create_distribution(self, DistributionConfig: dict) -> dict:
+        self._seq += 1
+        dist_id = f"E{self._seq}"
+        domain = f"d{self._seq}.cloudfront.net"
+        self.distributions[dist_id] = {
+            "Id": dist_id,
+            "DomainName": domain,
+            "Status": "Deployed",
+            "Config": DistributionConfig,
+        }
+        return {
+            "Distribution": {"Id": dist_id, "DomainName": domain, "Status": "Deployed"}
+        }
+
+    def get_distribution(self, Id: str) -> dict:
+        if Id not in self.distributions:
+            raise _client_error("NoSuchDistribution", "GetDistribution", 404)
+        dist = self.distributions[Id]
+        return {
+            "Distribution": {
+                "Id": dist["Id"],
+                "DomainName": dist["DomainName"],
+                "Status": dist["Status"],
+            }
+        }
+
+    def create_invalidation(self, DistributionId: str, InvalidationBatch: dict) -> dict:
+        self.invalidations.append((DistributionId, InvalidationBatch))
+        return {"Invalidation": {"Id": "INV1", "Status": "InProgress"}}
+
+    def get_invalidation(self, DistributionId: str, Id: str) -> dict:
+        return {"Invalidation": {"Id": Id, "Status": "Completed"}}
+
+
+class FakeSTS:
+    def get_caller_identity(self) -> dict:
+        return {"Account": "123456789012"}
+
+
+class FakeSession:
+    def __init__(self, region_name: str | None = "us-east-1") -> None:
+        self.region_name = region_name
+        self.s3 = FakeS3()
+        self.cloudfront = FakeCloudFront()
+        self.sts = FakeSTS()
+        self.clients: list[tuple[str, str | None]] = []
+
+    def client(self, service_name: str, region_name: str | None = None):
+        self.clients.append((service_name, region_name))
+        if service_name == "s3":
+            return self.s3
+        if service_name == "cloudfront":
+            return self.cloudfront
+        if service_name == "sts":
+            return self.sts
+        raise AssertionError(service_name)
+
+
+def _site(tmp_path: Path) -> Path:
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text("<h1>Hi</h1>\n")
+    (site / "assets").mkdir()
+    (site / "assets" / "app.js").write_text("console.log(1)\n")
+    (site / "assets" / "app.css").write_text("body{}\n")
+    (site / ".DS_Store").write_text("nope")
+    (site / ".cloudease.json").write_text("{}\n")
+    git = site / ".git"
+    git.mkdir()
+    (git / "config").write_text("git")
+    cache = site / "__pycache__"
+    cache.mkdir()
+    (cache / "x.pyc").write_bytes(b"pyc")
+    return site
+
+
+def test_wait_until_deployed_polls(capsys: pytest.CaptureFixture[str]) -> None:
+    cloudfront = FakeCloudFront()
+    cloudfront.distributions["E1"] = {
+        "Id": "E1",
+        "DomainName": "d1.cloudfront.net",
+        "Status": "InProgress",
+        "Config": {},
+    }
+    checks = {"count": 0}
+    original = cloudfront.get_distribution
+
+    def get_distribution(Id: str) -> dict:
+        checks["count"] += 1
+        if checks["count"] >= 2:
+            cloudfront.distributions[Id]["Status"] = "Deployed"
+        return original(Id)
+
+    cloudfront.get_distribution = get_distribution
+    deploy.wait_until_deployed(cloudfront, "E1", sleep=lambda _seconds: None)
+    assert checks["count"] == 2
+    assert "Deployed" in capsys.readouterr().err
+
+
+def test_content_types() -> None:
+    assert deploy.content_type(Path("index.html")) == "text/html"
+    assert deploy.content_type(Path("app.css")) == "text/css"
+    assert deploy.content_type(Path("app.js")) == "text/javascript"
+    assert deploy.content_type(Path("file.cloudeasebin")) == "application/octet-stream"
+
+
+def test_iter_files_skips_state_and_junk(tmp_path: Path) -> None:
+    keys = [key for _path, key in deploy.iter_files(_site(tmp_path))]
+    assert keys == ["assets/app.css", "assets/app.js", "index.html"]
+
+
+def test_main_rejects_bad_arguments(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert deploy.main([]) == 2
+    assert "Usage:" in capsys.readouterr().err
+    assert deploy.main([str(tmp_path / "missing")]) == 2
+
+
+def test_empty_folder_stops_before_aws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_session(*_args, **_kwargs):
+        raise AssertionError("boto3.Session should not be called")
+
+    monkeypatch.setattr(deploy.boto3, "Session", fail_session)
+    assert deploy.main([str(tmp_path)]) == 1
+
+
+def test_deploy_creates_stack(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    url = deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    bucket = session.s3.created[0]["Bucket"]
+    assert bucket.startswith("cloudease-")
+    assert "CreateBucketConfiguration" not in session.s3.created[0]
+    blocked = session.s3.public_access[0][1]
+    assert blocked == {
+        "BlockPublicAcls": True,
+        "IgnorePublicAcls": True,
+        "BlockPublicPolicy": True,
+        "RestrictPublicBuckets": True,
+    }
+    uploaded = {
+        key: extra["ContentType"] for _path, _bucket, key, extra in session.s3.uploads
+    }
+    assert uploaded == {
+        "assets/app.css": "text/css",
+        "assets/app.js": "text/javascript",
+        "index.html": "text/html",
+    }
+    dist = next(iter(session.cloudfront.distributions.values()))
+    assert url == f"https://{dist['DomainName']}"
+    assert ("cloudfront", "us-east-1") in session.clients
+    origin = dist["Config"]["Origins"]["Items"][0]
+    assert origin["DomainName"] == f"{bucket}.s3.us-east-1.amazonaws.com"
+    assert origin["S3OriginConfig"]["OriginAccessIdentity"] == ""
+    assert origin["OriginAccessControlId"] in session.cloudfront.oacs
+    behavior = dist["Config"]["DefaultCacheBehavior"]
+    assert behavior["CachePolicyId"] == deploy.CACHE_POLICY_CACHING_OPTIMIZED
+    assert behavior["ViewerProtocolPolicy"] == "redirect-to-https"
+    assert dist["Config"]["ViewerCertificate"]["CloudFrontDefaultCertificate"] is True
+    assert dist["Config"]["DefaultRootObject"] == "index.html"
+    _bucket, policy = session.s3.policies[0]
+    assert f"arn:aws:cloudfront::123456789012:distribution/{dist['Id']}" in policy
+    assert session.cloudfront.invalidations == []
+    state = deploy.load_state(site)
+    assert state["bucket"] == bucket
+    assert state["distribution_id"] == dist["Id"]
+    assert state["region"] == "us-east-1"
+
+
+def test_main_prints_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+
+    monkeypatch.setattr(deploy, "deploy", lambda _folder: "https://d111.cloudfront.net")
+
+    assert deploy.main([str(site)]) == 0
+    assert capsys.readouterr().out.strip() == "https://d111.cloudfront.net"
+
+
+def test_second_deploy_reuses_bucket_and_invalidates(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    first = deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    created_buckets = len(session.s3.created)
+    created_distributions = len(session.cloudfront.distributions)
+
+    second = deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    assert second == first
+    assert len(session.s3.created) == created_buckets
+    assert len(session.cloudfront.distributions) == created_distributions
+    assert len(session.cloudfront.invalidations) == 1
+    dist_id, batch = session.cloudfront.invalidations[0]
+    assert dist_id == deploy.load_state(site)["distribution_id"]
+    assert batch["Paths"]["Items"] == ["/*"]
+
+
+def test_saved_bucket_missing_does_not_create_another(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    deploy.save_state(
+        site,
+        {
+            "bucket": "cloudease-missing",
+            "region": "us-east-1",
+            "oac_id": "OACMISSING",
+            "distribution_id": "EMISSING",
+        },
+    )
+    session = FakeSession()
+
+    with pytest.raises(deploy.DeployError, match="cloudease-missing"):
+        deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    assert session.s3.created == []
+    assert session.cloudfront.distributions == {}
+
+
+def test_create_bucket_sets_location_outside_us_east_1(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession(region_name="eu-west-1")
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    assert session.s3.created[0]["CreateBucketConfiguration"] == {
+        "LocationConstraint": "eu-west-1"
+    }
+    assert session.clients[0] == ("s3", "eu-west-1")
