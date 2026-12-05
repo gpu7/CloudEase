@@ -57,6 +57,33 @@ The credentials need permission for:
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
 
+## How a customer connects their AWS account
+
+A CloudEase control plane deploys by assuming a role in the customer account. Create that role in the account that should own the bucket and the CloudFront distribution. Send CloudEase the role ARN. Do not send access keys.
+
+The policies are [iam/cloudease-trust.json](iam/cloudease-trust.json) and [iam/cloudease-deploy.json](iam/cloudease-deploy.json). Before you create the role, replace `111111111111` with the CloudEase account id and `REPLACE_WITH_CLOUDEASE_EXTERNAL_ID` with the external id CloudEase gives you. The external id stops another CloudEase customer from causing this role to be used.
+
+From the repo root:
+
+```bash
+aws iam create-role \
+  --role-name CloudEaseDeploy \
+  --assume-role-policy-document file://iam/cloudease-trust.json
+
+aws iam put-role-policy \
+  --role-name CloudEaseDeploy \
+  --policy-name CloudEaseDeploy \
+  --policy-document file://iam/cloudease-deploy.json
+```
+
+In the console: open IAM, choose Roles, then Create role. Choose Custom trust policy and paste the trust JSON. Choose Next, skip AWS managed policies, and name the role `CloudEaseDeploy`. After the role exists, add an inline policy named `CloudEaseDeploy` and paste the deploy JSON.
+
+The role can create and update `cloudease-*` buckets, CloudFront distributions, origin access controls, `cloudease-*` web ACLs, and ACM certificates. It cannot delete them. Cleanup stays on the steps in [Remove a deployment](#remove-a-deployment), using an identity that can delete.
+
+There is no `iam:*` permission. Deploy never calls IAM. The only identity call is `sts:GetCallerIdentity`, which supplies the account id for the bucket policy. CloudFront, WAF, and ACM are limited to `us-east-1`, which is where those clients are created. S3 follows the customer's region.
+
+`python deploy.py` does not assume this role yet. The local command still uses `aws configure` or the environment keys in the section above.
+
 ## Remove a deployment
 
 The bucket name and distribution id are in the site folder's `.cloudease.json`.
