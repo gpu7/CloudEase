@@ -783,6 +783,8 @@ def form_page(
     *,
     url: str | None = None,
     cost: str | None = None,
+    role_arn: str = "",
+    external_id: str = "",
 ) -> str:
     checked = " checked" if waf else ""
     summary = ""
@@ -793,6 +795,8 @@ def form_page(
     result_html = ""
     if result is not None:
         result_html = f"<pre>{html.escape(result)}</pre>"
+    role_value = html.escape(role_arn, quote=True)
+    external_value = html.escape(external_id, quote=True)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>CloudEase</title></head>
@@ -800,6 +804,8 @@ def form_page(
 <h1>CloudEase</h1>
 <form method="post" action="/" autocomplete="off">
 <p><label>Folder <input name="folder" value="{html.escape(folder, quote=True)}" required></label></p>
+<p><label>Role ARN <input name="role_arn" value="{role_value}" autocomplete="off"></label></p>
+<p><label>External ID <input name="external_id" value="{external_value}" autocomplete="off"></label></p>
 <p><label><input type="checkbox" name="waf" value="1"{checked}> WAF</label></p>
 <p><label>Domain <input name="domain" value="{html.escape(domain, quote=True)}" autocomplete="off"></label></p>
 <p><button type="submit">Deploy</button></p>
@@ -821,16 +827,33 @@ def form_response(method: str, body: str) -> tuple[int, str]:
     fields = parse_qs(body, keep_blank_values=True)
     raw_folder = _form_field(fields, "folder")
     domain = _form_field(fields, "domain")
+    role_arn = _form_field(fields, "role_arn")
+    external_id = _form_field(fields, "external_id")
     waf = "waf" in fields
-    if not raw_folder:
-        return 400, form_page("Folder is required.", raw_folder, waf, domain)
-    if "\x00" in raw_folder:
-        return 400, form_page(
-            "Folder path is not valid because it contains a null character. "
-            f"Entered: {raw_folder}",
+
+    def page(
+        message: str | None,
+        *,
+        found_url: str | None = None,
+        found_cost: str | None = None,
+    ) -> str:
+        return form_page(
+            message,
             raw_folder,
             waf,
             domain,
+            url=found_url,
+            cost=found_cost,
+            role_arn=role_arn,
+            external_id=external_id,
+        )
+
+    if not raw_folder:
+        return 400, page("Folder is required.")
+    if "\x00" in raw_folder:
+        return 400, page(
+            "Folder path is not valid because it contains a null character. "
+            f"Entered: {raw_folder}"
         )
     try:
         # The form reads and uploads every file in the folder. Normalize first,
@@ -839,12 +862,7 @@ def form_response(method: str, body: str) -> tuple[int, str]:
         fullpath = os.path.realpath(os.path.expanduser(raw_folder))
         home = os.path.realpath(Path.home())
     except (OSError, RuntimeError, ValueError) as exc:
-        return 400, form_page(
-            f"Could not resolve '{raw_folder}': {exc}",
-            raw_folder,
-            waf,
-            domain,
-        )
+        return 400, page(f"Could not resolve '{raw_folder}': {exc}")
     prefix = home + os.sep
     if fullpath.startswith(prefix):
         if not os.path.isdir(fullpath):
@@ -856,20 +874,34 @@ def form_response(method: str, body: str) -> tuple[int, str]:
                 message = f"No such folder: {fullpath}\nEntered: {raw_folder}"
             else:
                 message = f"Not a directory: {fullpath}\nEntered: {raw_folder}"
-            return 400, form_page(message, raw_folder, waf, domain)
+            return 400, page(message)
         parsed_domain: str | None = None
         if domain:
             try:
                 parsed_domain = normalize_domain(domain)
             except DeployError as exc:
-                return 400, form_page(str(exc), raw_folder, waf, domain)
+                return 400, page(str(exc))
+        parsed_role: str | None = None
+        if role_arn:
+            try:
+                parsed_role = normalize_role_arn(role_arn)
+            except DeployError as exc:
+                return 400, page(str(exc))
+        elif external_id:
+            return 400, page("External ID requires a role ARN.")
         if not _deploy_lock.acquire(blocking=False):
-            return 409, form_page(_DEPLOY_BUSY, raw_folder, waf, domain)
+            return 409, page(_DEPLOY_BUSY)
         try:
             stdout, stderr = StringIO(), StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 try:
-                    url = deploy(Path(fullpath), waf=waf, domain=parsed_domain)
+                    url = deploy(
+                        Path(fullpath),
+                        waf=waf,
+                        domain=parsed_domain,
+                        role_arn=parsed_role,
+                        external_id=external_id or None,
+                    )
                 except (NoCredentialsError, DeployError, ClientError) as exc:
                     _print_failure(exc)
                     code = 1
@@ -883,24 +915,14 @@ def form_response(method: str, body: str) -> tuple[int, str]:
             found_url, found_cost = (None, None)
             if code == 0:
                 found_url, found_cost = _outcome_lines(text)
-            return status, form_page(
-                text,
-                raw_folder,
-                waf,
-                domain,
-                url=found_url,
-                cost=found_cost,
-            )
+            return status, page(text, found_url=found_url, found_cost=found_cost)
         finally:
             _deploy_lock.release()
-    return 400, form_page(
+    return 400, page(
         "Folder must be inside your home directory.\n"
         f"Entered: {raw_folder}\n"
         f"Resolved to: {fullpath}\n"
-        f"Home directory: {home}",
-        raw_folder,
-        waf,
-        domain,
+        f"Home directory: {home}"
     )
 
 
