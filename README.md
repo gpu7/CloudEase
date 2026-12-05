@@ -1,7 +1,7 @@
 # CloudEase
 One-click static site deployment to AWS CloudFront — simple, fast, and AWS-native.
 
-Deploy a local folder of static files to a private S3 bucket and a CloudFront distribution. The site is served on the default `*.cloudfront.net` certificate. This prototype does not set up a custom domain or an ACM certificate.
+Deploy a local folder of static files to a private S3 bucket and a CloudFront distribution. The site is served on the default `*.cloudfront.net` certificate unless you pass `--domain`.
 
 ## Usage
 
@@ -9,11 +9,18 @@ Deploy a local folder of static files to a private S3 bucket and a CloudFront di
 pip install boto3
 python deploy.py /path/to/folder
 python deploy.py /path/to/folder --waf
+python deploy.py /path/to/folder --domain example.com
 ```
 
 The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 
 `--waf` creates or reuses a WAFv2 web ACL in `us-east-1` and attaches it to the distribution. The ACL allows requests by default and includes the AWS managed rule group `AWSManagedRulesCommonRuleSet`. A later `--waf` run of the same folder reuses that ACL. The name and ARN are stored in `.cloudease.json`. A web ACL costs about $5 per month, the rule group about $1 per month, and request inspection about $0.60 per million requests. Leave the flag off to skip WAF. When it is attached, the command prints `WAF attached: AWSManagedRulesCommonRuleSet`.
+
+`--domain` requests or reuses an ACM certificate in `us-east-1` and, once it is issued, attaches that hostname as an alternate domain name. You must control DNS for the domain. CloudEase does not change DNS records for you, does not add `www` on its own, and does not call Route 53. Public ACM certificates are free. A run without `--domain` keeps the default `*.cloudfront.net` certificate and does not remove an alias that is already attached.
+
+While the command waits, it prints a validation CNAME. Add that record at your DNS provider and leave it in place so ACM can renew the certificate. The wait lasts up to 30 minutes. If it times out, add the record and run the same command again. The certificate ARN is stored in `.cloudease.json` and the request is not repeated.
+
+After the certificate is issued, the command prints the CloudFront hostname. Point the domain at that hostname with a CNAME. A name at the zone apex, such as `example.com`, cannot be a CNAME. Use an ALIAS or ANAME record there instead. The site remains available at the `*.cloudfront.net` URL. A folder stays bound to the first domain you pass. Delete `.cloudease.json` before using a different name.
 
 The site root URL serves `index.html`. A second run of the same folder reuses the bucket and distribution, uploads the files again, and invalidates `/*`. Reuse state is stored in `.cloudease.json` inside that folder and is not uploaded. If the saved bucket or distribution is gone, delete `.cloudease.json` before deploying again.
 
@@ -41,6 +48,7 @@ The credentials need permission for:
 - `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`
 - `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
 - `wafv2:CreateWebACL`, `wafv2:GetWebACL` when you pass `--waf`
+- `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
 
@@ -57,6 +65,7 @@ aws s3 rb s3://BUCKET --force
 ```
 
 4. If you used `--waf`, delete that web ACL in `us-east-1` after the distribution is gone. Its name and id are in `.cloudease.json`.
+5. If you used `--domain`, delete that certificate in `us-east-1` after the distribution no longer uses it. The certificate ARN is in `.cloudease.json`.
 
 ## CI
 
