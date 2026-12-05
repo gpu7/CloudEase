@@ -72,7 +72,15 @@ The bucket blocks public access. CloudFront reads it through an origin access co
 
 A CloudEase control plane deploys by assuming a role in the customer account. Create that role in the account that should own the bucket and the CloudFront distribution. Send CloudEase the role ARN. Do not send access keys.
 
-The policies are [iam/cloudease-trust.json](iam/cloudease-trust.json) and [iam/cloudease-deploy.json](iam/cloudease-deploy.json). Before you create the role, replace `111111111111` with the CloudEase account id and `REPLACE_WITH_CLOUDEASE_EXTERNAL_ID` with the external id CloudEase gives you. The external id stops another CloudEase customer from causing this role to be used.
+The policies are [iam/cloudease-trust.json](iam/cloudease-trust.json) and [iam/cloudease-deploy.json](iam/cloudease-deploy.json). They are templates. Replace the tokens before you create the role. `create-role` and `put-role-policy` reject the files until you do.
+
+In the trust policy, replace `REPLACE_WITH_CLOUDEASE_ACCOUNT_ID` with the 12-digit id of the CloudEase account that will call `AssumeRole`. Replace `REPLACE_WITH_CLOUDEASE_EXTERNAL_ID` with the external id CloudEase gives you. The external id stops another CloudEase customer from causing this role to be used.
+
+In the deploy policy, replace every `CUSTOMER_ACCOUNT_ID` with the 12-digit id of this account, the account where you create the role. That account owns the bucket and the distribution. Use the CloudEase account id there only when you are deploying inside the CloudEase account.
+
+`distribution/*` and `origin-access-control/*` cover those resources in this account. CloudFront assigns the id when it creates the resource, so the role cannot name one distribution ahead of time. `cloudfront:CreateDistribution` and `cloudfront:CreateOriginAccessControl` stay on `*` because those actions have no resource ARN. `acm:RequestCertificate` and `acm:ListCertificates` stay on `*` for the same reason. Web ACLs stay limited to names that start with `cloudease-`.
+
+Editing these files does not change a role you already attached. `--role-arn` and `--external-id` work the same way.
 
 From the repo root:
 
@@ -108,7 +116,7 @@ python deploy.py --destroy /path/to/folder \
 
 This cannot be undone. The site stops serving when the distribution is disabled. A certificate named in `.cloudease.json` is deleted even when CloudEase reused an existing certificate for that domain. If the command stops partway, run it again. Resources that are already gone are skipped, and `.cloudease.json` stays until every step succeeds.
 
-The deploy policy cannot delete these resources. To run `--destroy` with `--role-arn`, attach [iam/cloudease-teardown.json](iam/cloudease-teardown.json) as a second inline policy:
+The deploy policy cannot delete these resources. To run `--destroy` with `--role-arn`, attach [iam/cloudease-teardown.json](iam/cloudease-teardown.json) as a second inline policy named `CloudEaseTeardown`. Replace `CUSTOMER_ACCOUNT_ID` in that file with the same account id you used in the deploy policy. Keep it separate. Do not paste it into the deploy policy.
 
 ```bash
 aws iam put-role-policy \

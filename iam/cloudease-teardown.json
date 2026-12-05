@@ -15,17 +15,29 @@
       ]
     },
     {
-      "Sid": "CloudFrontTeardown",
+      "Sid": "CloudFrontDistributionTeardown",
       "Effect": "Allow",
       "Action": [
         "cloudfront:GetDistribution",
         "cloudfront:GetDistributionConfig",
         "cloudfront:UpdateDistribution",
-        "cloudfront:DeleteDistribution",
+        "cloudfront:DeleteDistribution"
+      ],
+      "Resource": "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "CloudFrontOriginAccessControlTeardown",
+      "Effect": "Allow",
+      "Action": [
         "cloudfront:GetOriginAccessControl",
         "cloudfront:DeleteOriginAccessControl"
       ],
-      "Resource": "*",
+      "Resource": "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:origin-access-control/*",
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "us-east-1"
@@ -39,7 +51,7 @@
         "wafv2:GetWebACL",
         "wafv2:DeleteWebACL"
       ],
-      "Resource": "*",
+      "Resource": "arn:aws:wafv2:us-east-1:CUSTOMER_ACCOUNT_ID:global/webacl/cloudease-*/*",
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "us-east-1"
@@ -50,7 +62,7 @@
       "Sid": "CertificateTeardown",
       "Effect": "Allow",
       "Action": "acm:DeleteCertificate",
-      "Resource": "*",
+      "Resource": "arn:aws:acm:us-east-1:CUSTOMER_ACCOUNT_ID:certificate/*",
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "us-east-1"
