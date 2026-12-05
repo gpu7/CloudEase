@@ -1,0 +1,381 @@
+"""Deploy a static folder to a private S3 bucket and CloudFront."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import secrets
+import sys
+import time
+from pathlib import Path
+
+import boto3
+from botocore.exceptions import ClientError, NoCredentialsError
+
+STATE_NAME = ".cloudease.json"
+CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+POLL_SECONDS = 15
+DEPLOY_TIMEOUT_SECONDS = 30 * 60
+SKIP_DIR_NAMES = {".git", "__pycache__"}
+SKIP_FILE_NAMES = {STATE_NAME, ".DS_Store"}
+EXTRA_CONTENT_TYPES = {
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".webp": "image/webp",
+    ".json": "application/json",
+    ".html": "text/html",
+    ".htm": "text/html",
+}
+
+
+class DeployError(Exception):
+    """A deploy stopped before the site URL was ready."""
+
+
+def content_type(path: Path) -> str:
+    extra = EXTRA_CONTENT_TYPES.get(path.suffix.lower())
+    if extra:
+        return extra
+    guessed, _encoding = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
+
+
+def iter_files(root: Path) -> list[tuple[Path, str]]:
+    files: list[tuple[Path, str]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part in SKIP_DIR_NAMES for part in relative.parts[:-1]):
+            continue
+        if path.name in SKIP_FILE_NAMES:
+            continue
+        files.append((path, relative.as_posix()))
+    return files
+
+
+def load_state(root: Path) -> dict[str, str]:
+    state_path = root / STATE_NAME
+    if not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise DeployError(f"{state_path} is not valid JSON.") from exc
+    if not isinstance(data, dict):
+        raise DeployError(f"{state_path} is not a JSON object.")
+    return {str(key): str(value) for key, value in data.items()}
+
+
+def save_state(root: Path, state: dict[str, str]) -> None:
+    (root / STATE_NAME).write_text(json.dumps(state, indent=2) + "\n")
+
+
+def session_region(session: boto3.Session, state: dict[str, str]) -> str:
+    saved = state.get("region")
+    if saved:
+        return saved
+    return session.region_name or "us-east-1"
+
+
+def _error_code(exc: ClientError) -> str:
+    return str(exc.response.get("Error", {}).get("Code", ""))
+
+
+def _status_code(exc: ClientError) -> int | None:
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return int(status) if status is not None else None
+
+
+def _missing_bucket(exc: ClientError) -> bool:
+    code = _error_code(exc)
+    return code in {"404", "NoSuchBucket", "NotFound"} or _status_code(exc) == 404
+
+
+def bucket_exists(s3, bucket: str) -> bool:
+    try:
+        s3.head_bucket(Bucket=bucket)
+    except ClientError as exc:
+        if _missing_bucket(exc):
+            return False
+        if _error_code(exc) in {"403", "AccessDenied"} or _status_code(exc) == 403:
+            raise DeployError(
+                f"Cannot access S3 bucket {bucket}. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
+        raise
+    return True
+
+
+def ensure_bucket(s3, bucket: str | None, region: str) -> str:
+    if bucket:
+        if bucket_exists(s3, bucket):
+            return bucket
+        raise DeployError(
+            f"Saved bucket {bucket} was not found. "
+            "Delete .cloudease.json in the site folder to start over."
+        )
+    for _attempt in range(5):
+        name = f"cloudease-{secrets.token_hex(4)}"
+        try:
+            kwargs: dict = {"Bucket": name}
+            # us-east-1 rejects LocationConstraint; every other region requires it.
+            if region != "us-east-1":
+                kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
+            s3.create_bucket(**kwargs)
+        except ClientError as exc:
+            if _error_code(exc) in {"BucketAlreadyExists", "BucketAlreadyOwnedByYou"}:
+                continue
+            raise
+        s3.put_public_access_block(
+            Bucket=name,
+            PublicAccessBlockConfiguration={
+                "BlockPublicAcls": True,
+                "IgnorePublicAcls": True,
+                "BlockPublicPolicy": True,
+                "RestrictPublicBuckets": True,
+            },
+        )
+        return name
+    raise DeployError("Could not allocate a unique S3 bucket name.")
+
+
+def upload_files(s3, bucket: str, files: list[tuple[Path, str]]) -> None:
+    for path, key in files:
+        s3.upload_file(
+            str(path),
+            bucket,
+            key,
+            ExtraArgs={"ContentType": content_type(path)},
+        )
+        print(f"uploaded {key}", file=sys.stderr)
+
+
+def ensure_oac(cloudfront, oac_id: str | None) -> str:
+    if oac_id:
+        try:
+            cloudfront.get_origin_access_control(Id=oac_id)
+        except ClientError as exc:
+            if _error_code(exc) in {"NoSuchOriginAccessControl", "404"}:
+                raise DeployError(
+                    "Saved origin access control was not found. "
+                    "Delete .cloudease.json in the site folder to start over."
+                ) from exc
+            raise
+        return oac_id
+    created = cloudfront.create_origin_access_control(
+        OriginAccessControlConfig={
+            "Name": f"cloudease-{secrets.token_hex(4)}",
+            "Description": "CloudEase S3 origin",
+            "SigningProtocol": "sigv4",
+            "SigningBehavior": "always",
+            "OriginAccessControlOriginType": "s3",
+        }
+    )
+    return created["OriginAccessControl"]["Id"]
+
+
+def origin_domain(bucket: str, region: str) -> str:
+    return f"{bucket}.s3.{region}.amazonaws.com"
+
+
+def ensure_distribution(
+    cloudfront,
+    distribution_id: str | None,
+    bucket: str,
+    region: str,
+    oac_id: str,
+) -> tuple[str, str, bool]:
+    """Return distribution id, domain name, and whether an existing one was reused."""
+    if distribution_id:
+        try:
+            current = cloudfront.get_distribution(Id=distribution_id)
+        except ClientError as exc:
+            if _error_code(exc) in {"NoSuchDistribution", "404"}:
+                raise DeployError(
+                    "Saved CloudFront distribution was not found. "
+                    "Delete .cloudease.json in the site folder to start over."
+                ) from exc
+            raise
+        distribution = current["Distribution"]
+        return distribution["Id"], distribution["DomainName"], True
+
+    origin_id = "s3-origin"
+    created = cloudfront.create_distribution(
+        DistributionConfig={
+            "CallerReference": f"cloudease-{secrets.token_hex(8)}",
+            "Comment": "CloudEase static site",
+            "Enabled": True,
+            "DefaultRootObject": "index.html",
+            "PriceClass": "PriceClass_100",
+            "Origins": {
+                "Quantity": 1,
+                "Items": [
+                    {
+                        "Id": origin_id,
+                        "DomainName": origin_domain(bucket, region),
+                        "OriginAccessControlId": oac_id,
+                        "S3OriginConfig": {"OriginAccessIdentity": ""},
+                    }
+                ],
+            },
+            "DefaultCacheBehavior": {
+                "TargetOriginId": origin_id,
+                "ViewerProtocolPolicy": "redirect-to-https",
+                "AllowedMethods": {
+                    "Quantity": 2,
+                    "Items": ["GET", "HEAD"],
+                    "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
+                },
+                "Compress": True,
+                "CachePolicyId": CACHE_POLICY_CACHING_OPTIMIZED,
+            },
+            "ViewerCertificate": {"CloudFrontDefaultCertificate": True},
+        }
+    )
+    distribution = created["Distribution"]
+    return distribution["Id"], distribution["DomainName"], False
+
+
+def put_bucket_policy(s3, bucket: str, account_id: str, distribution_id: str) -> None:
+    source_arn = f"arn:aws:cloudfront::{account_id}:distribution/{distribution_id}"
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowCloudFrontServicePrincipal",
+                "Effect": "Allow",
+                "Principal": {"Service": "cloudfront.amazonaws.com"},
+                "Action": "s3:GetObject",
+                "Resource": f"arn:aws:s3:::{bucket}/*",
+                "Condition": {"StringEquals": {"AWS:SourceArn": source_arn}},
+            }
+        ],
+    }
+    s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
+
+
+def wait_until_deployed(
+    cloudfront,
+    distribution_id: str,
+    sleep=time.sleep,
+    now=time.monotonic,
+) -> None:
+    deadline = now() + DEPLOY_TIMEOUT_SECONDS
+    while True:
+        current = cloudfront.get_distribution(Id=distribution_id)
+        status = current["Distribution"]["Status"]
+        print(f"distribution {distribution_id} status {status}", file=sys.stderr)
+        if status == "Deployed":
+            return
+        if now() >= deadline:
+            raise DeployError(
+                f"Timed out waiting for distribution {distribution_id} to deploy."
+            )
+        sleep(POLL_SECONDS)
+
+
+def invalidate_and_wait(
+    cloudfront,
+    distribution_id: str,
+    sleep=time.sleep,
+    now=time.monotonic,
+) -> None:
+    created = cloudfront.create_invalidation(
+        DistributionId=distribution_id,
+        InvalidationBatch={
+            "Paths": {"Quantity": 1, "Items": ["/*"]},
+            "CallerReference": f"cloudease-{secrets.token_hex(8)}",
+        },
+    )
+    invalidation_id = created["Invalidation"]["Id"]
+    deadline = now() + DEPLOY_TIMEOUT_SECONDS
+    while True:
+        current = cloudfront.get_invalidation(
+            DistributionId=distribution_id,
+            Id=invalidation_id,
+        )
+        status = current["Invalidation"]["Status"]
+        print(f"invalidation {invalidation_id} status {status}", file=sys.stderr)
+        if status == "Completed":
+            return
+        if now() >= deadline:
+            raise DeployError(
+                f"Timed out waiting for invalidation {invalidation_id} to complete."
+            )
+        sleep(POLL_SECONDS)
+
+
+def deploy(folder: Path, session: boto3.Session | None = None, sleep=time.sleep) -> str:
+    root = folder.resolve()
+    if not root.is_dir():
+        raise DeployError(f"Not a directory: {folder}")
+    files = iter_files(root)
+    if not files:
+        raise DeployError(f"No files to upload in {root}")
+
+    state = load_state(root)
+    session = session or boto3.Session()
+    region = session_region(session, state)
+    s3 = session.client("s3", region_name=region)
+    cloudfront = session.client("cloudfront", region_name="us-east-1")
+    sts = session.client("sts", region_name=region)
+
+    bucket = ensure_bucket(s3, state.get("bucket"), region)
+    state["bucket"] = bucket
+    state["region"] = region
+    save_state(root, state)
+
+    upload_files(s3, bucket, files)
+
+    oac_id = ensure_oac(cloudfront, state.get("oac_id"))
+    state["oac_id"] = oac_id
+    save_state(root, state)
+
+    distribution_id, domain, reused = ensure_distribution(
+        cloudfront,
+        state.get("distribution_id"),
+        bucket,
+        region,
+        oac_id,
+    )
+    state["distribution_id"] = distribution_id
+    save_state(root, state)
+
+    account_id = sts.get_caller_identity()["Account"]
+    put_bucket_policy(s3, bucket, account_id, distribution_id)
+    wait_until_deployed(cloudfront, distribution_id, sleep=sleep)
+    if reused:
+        invalidate_and_wait(cloudfront, distribution_id, sleep=sleep)
+    return f"https://{domain}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) != 1:
+        print("Usage: python deploy.py /path/to/folder", file=sys.stderr)
+        return 2
+    folder = Path(args[0])
+    if not folder.is_dir():
+        print(f"Not a directory: {folder}", file=sys.stderr)
+        return 2
+    try:
+        url = deploy(folder)
+    except NoCredentialsError:
+        print(
+            "No AWS credentials found. Configure them with `aws configure` "
+            "or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
+            file=sys.stderr,
+        )
+        return 1
+    except (DeployError, ClientError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(url)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
