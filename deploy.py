@@ -505,6 +505,42 @@ def _uses_certificate(config: dict, alias_domain: str, certificate_arn: str) -> 
     )
 
 
+def _spa_error_responses() -> dict[str, object]:
+    """Send missing-object 403s and 404s to index.html for client-side routes."""
+    items: list[dict[str, object]] = [
+        {
+            "ErrorCode": code,
+            "ResponsePagePath": "/index.html",
+            "ResponseCode": "200",
+            "ErrorCachingMinTTL": 0,
+        }
+        for code in (403, 404)
+    ]
+    return {"Quantity": len(items), "Items": items}
+
+
+def _has_spa_errors(config: dict) -> bool:
+    wanted = {
+        (403, "/index.html", "200", 0),
+        (404, "/index.html", "200", 0),
+    }
+    found: set[tuple[object, object, object, object]] = set()
+    custom = config.get("CustomErrorResponses") or {}
+    for item in custom.get("Items") or []:
+        response_code = item.get("ResponseCode")
+        if response_code is not None:
+            response_code = str(response_code)
+        found.add(
+            (
+                item.get("ErrorCode"),
+                item.get("ResponsePagePath"),
+                response_code,
+                item.get("ErrorCachingMinTTL"),
+            )
+        )
+    return wanted <= found
+
+
 def ensure_distribution(
     cloudfront,
     distribution_id: str | None,
@@ -564,6 +600,7 @@ def ensure_distribution(
         config["ViewerCertificate"] = _acm_viewer_certificate(certificate_arn)
     else:
         config["ViewerCertificate"] = {"CloudFrontDefaultCertificate": True}
+    config["CustomErrorResponses"] = _spa_error_responses()
     if web_acl_arn:
         config["WebACLId"] = web_acl_arn
     created = cloudfront.create_distribution(DistributionConfig=config)
@@ -577,14 +614,20 @@ def sync_distribution(
     web_acl_arn: str | None = None,
     alias_domain: str | None = None,
     certificate_arn: str | None = None,
+    detach_waf: bool = False,
 ) -> None:
-    """Apply a web ACL and alternate domain in one distribution update."""
-    if not web_acl_arn and not alias_domain:
-        return
+    """Apply SPA errors, a web ACL change, and an alternate domain in one update."""
     current = cloudfront.get_distribution_config(Id=distribution_id)
     config = current["DistributionConfig"]
     changed = False
-    if web_acl_arn and config.get("WebACLId") != web_acl_arn:
+    if not _has_spa_errors(config):
+        config["CustomErrorResponses"] = _spa_error_responses()
+        changed = True
+    if detach_waf:
+        if config.get("WebACLId"):
+            config["WebACLId"] = ""
+            changed = True
+    elif web_acl_arn and config.get("WebACLId") != web_acl_arn:
         config["WebACLId"] = web_acl_arn
         changed = True
     if (
@@ -753,13 +796,14 @@ def deploy(
 
     account_id = sts.get_caller_identity()["Account"]
     put_bucket_policy(s3, bucket, account_id, distribution_id)
-    if reused and (waf or domain):
+    if reused:
         sync_distribution(
             cloudfront,
             distribution_id,
             web_acl_arn if waf else None,
             domain,
             certificate_arn,
+            detach_waf=not waf,
         )
     wait_until_deployed(cloudfront, distribution_id, sleep=sleep)
     if reused:
@@ -937,6 +981,61 @@ def destroy(
 
     state_path.unlink()
     print(f"Removed the deployment for {root}.")
+
+
+def show_status(
+    folder: Path,
+    session: boto3.Session | None = None,
+    role_arn: str | None = None,
+    external_id: str | None = None,
+) -> str:
+    """Report distribution status, domain, and WAF attachment. Do not change AWS."""
+    root = folder.resolve()
+    if not root.is_dir():
+        raise DeployError(f"Not a directory: {folder}")
+    state_path = root / STATE_NAME
+    if not state_path.is_file():
+        raise DeployError(f"No deployment state in {root}.")
+    state = load_state(root)
+    distribution_id = state.get("distribution_id")
+    if not distribution_id:
+        raise DeployError(f"No deployment state in {root}.")
+    session = session or boto3.Session()
+    region = session_region(session, state)
+    if role_arn:
+        session = assume_role(session, role_arn, external_id, region)
+    cloudfront = session.client("cloudfront", region_name="us-east-1")
+    try:
+        current = cloudfront.get_distribution(Id=distribution_id)
+    except ClientError as exc:
+        if _error_code(exc) in {"NoSuchDistribution", "404"}:
+            raise DeployError(
+                "Saved CloudFront distribution was not found. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
+        raise
+    distribution = current["Distribution"]
+    try:
+        config = cloudfront.get_distribution_config(Id=distribution_id)[
+            "DistributionConfig"
+        ]
+    except ClientError as exc:
+        if _error_code(exc) in {"NoSuchDistribution", "404"}:
+            raise DeployError(
+                "Saved CloudFront distribution was not found. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
+        raise
+    lines = [
+        f"status {distribution['Status']}",
+        f"domain {distribution['DomainName']}",
+    ]
+    aliases = _alias_names(config)
+    if aliases:
+        lines.append(f"alias {aliases[0]}")
+    attachment = "attached" if config.get("WebACLId") else "not attached"
+    lines.append(f"waf {attachment}")
+    return "\n".join(lines)
 
 
 def monthly_cost_usd(
@@ -1836,11 +1935,15 @@ def _take_option(
 
 def parse_cli(
     args: list[str],
-) -> tuple[Path | None, bool, str | None, bool, str | None, str | None, bool] | None:
+) -> (
+    tuple[Path | None, bool, str | None, bool, str | None, str | None, bool, bool]
+    | None
+):
     waf_flag: bool | None = None
     domain: str | None = None
     ui = False
     destroy = False
+    showing = False
     role_arn: str | None = None
     external_id: str | None = None
     paths: list[str] = []
@@ -1857,6 +1960,10 @@ def parse_cli(
             if destroy:
                 return None
             destroy = True
+        elif arg == "--status":
+            if showing:
+                return None
+            showing = True
         elif arg == "--domain" or arg.startswith("--domain="):
             if domain is not None:
                 return None
@@ -1894,17 +2001,29 @@ def parse_cli(
             or role_arn is not None
             or external_id is not None
             or destroy
+            or showing
         ):
             return None
-        return None, False, None, True, None, None, False
+        return None, False, None, True, None, None, False, False
     if external_id is not None and role_arn is None:
         return None
-    if destroy and (waf_flag is not None or domain is not None):
+    if destroy and (waf_flag is not None or domain is not None or showing):
+        return None
+    if showing and (waf_flag is not None or domain is not None):
         return None
     if len(paths) != 1:
         return None
-    waf = False if destroy else waf_flag is not False
-    return Path(paths[0]), waf, domain, False, role_arn, external_id, destroy
+    waf = False if destroy or showing else waf_flag is not False
+    return (
+        Path(paths[0]),
+        waf,
+        domain,
+        False,
+        role_arn,
+        external_id,
+        destroy,
+        showing,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1914,13 +2033,15 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "Usage: python deploy.py /path/to/folder [--no-waf] "
             "[--domain example.com] [--role-arn ARN [--external-id ID]]\n"
+            "       python deploy.py --status /path/to/folder "
+            "[--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --destroy /path/to/folder "
             "[--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --ui",
             file=sys.stderr,
         )
         return 2
-    folder, waf, domain, ui, role_arn, external_id, removing = parsed
+    folder, waf, domain, ui, role_arn, external_id, removing, showing = parsed
     if ui:
         try:
             serve_ui()
@@ -1955,6 +2076,19 @@ def main(argv: list[str] | None = None) -> int:
                 folder,
                 role_arn=role_arn,
                 external_id=external_id,
+            )
+        except (NoCredentialsError, DeployError, ClientError) as exc:
+            _print_failure(exc)
+            return 1
+        return 0
+    if showing:
+        try:
+            print(
+                show_status(
+                    folder,
+                    role_arn=role_arn,
+                    external_id=external_id,
+                )
             )
         except (NoCredentialsError, DeployError, ClientError) as exc:
             _print_failure(exc)
