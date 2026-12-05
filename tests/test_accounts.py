@@ -1,0 +1,440 @@
+import http.client
+import os
+import threading
+from pathlib import Path
+from urllib.parse import urlencode
+
+import pytest
+
+import accounts
+import deploy
+
+ROLE = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
+OTHER = "arn:aws:iam::123456789012:role/Other"
+PASSWORD = "s3cret-pass"
+DEPLOY_URL = "https://d111.cloudfront.net"
+
+
+def _store(tmp_path: Path) -> accounts.AccountStore:
+    return accounts.AccountStore(tmp_path / "accounts.sqlite")
+
+
+def _site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    site = tmp_path / "notes"
+    site.mkdir()
+    monkeypatch.setattr(deploy.Path, "home", lambda: tmp_path)
+    return site
+
+
+def _cookie(token: str) -> str:
+    return f"{accounts.COOKIE_NAME}={token}"
+
+
+def _message(page: str) -> str:
+    return page.split("<p>", 2)[2].split("</p>", 1)[0]
+
+
+def _user(store: accounts.AccountStore, token: str) -> tuple[int, str]:
+    user = store.user_for_token(token)
+    assert user is not None
+    return user
+
+
+def test_register_and_login_hide_the_password(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("Ada", PASSWORD, PASSWORD)
+    user_id, username = _user(store, token)
+    assert username == "ada"
+    blob = (tmp_path / "accounts.sqlite").read_bytes()
+    assert PASSWORD.encode() not in blob
+    assert token.encode() not in blob
+
+    status, _page, headers = deploy.ui_request(
+        "POST",
+        "/login",
+        urlencode({"username": "ADA", "password": PASSWORD}),
+        None,
+        store,
+    )
+    assert status == 303
+    assert dict(headers)["Location"] == "/account"
+    again = dict(headers)["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
+    assert _user(store, again)[0] == user_id
+    assert again.encode() not in (tmp_path / "accounts.sqlite").read_bytes()
+    store.logout(again)
+    assert store.user_for_token(again) is None
+
+
+def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    with pytest.raises(accounts.AccountError, match="at least 8"):
+        store.register("ada", "short", "short")
+    with pytest.raises(accounts.AccountError, match="do not match"):
+        store.register("ada", PASSWORD, PASSWORD + "x")
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/register",
+        urlencode({"username": "bea", "password": "short", "confirm": "short"}),
+        None,
+        store,
+    )
+    assert status == 400
+    assert _message(page) == "Password must be at least 8 characters."
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/register",
+        urlencode({"username": "bea", "password": PASSWORD, "confirm": "otherpass"}),
+        None,
+        store,
+    )
+    assert status == 400
+    assert _message(page) == "Those passwords do not match."
+
+    status, _page, headers = deploy.ui_request(
+        "POST",
+        "/register",
+        urlencode({"username": "Ada", "password": PASSWORD, "confirm": PASSWORD}),
+        None,
+        store,
+    )
+    assert status == 303
+    assert _user(store, dict(headers)["Set-Cookie"].split("=", 1)[1].split(";", 1)[0])[
+        1
+    ] == ("ada")
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/register",
+        urlencode({"username": "ada", "password": PASSWORD, "confirm": PASSWORD}),
+        None,
+        store,
+    )
+    assert status == 400
+    assert _message(page) == "Could not register that username."
+    assert "already" not in _message(page)
+
+    wrong = urlencode({"username": "ada", "password": "wrong-password"})
+    missing = urlencode({"username": "nobody", "password": PASSWORD})
+    bad_name = urlencode({"username": "bad name", "password": PASSWORD})
+    messages = []
+    for body in (wrong, missing, bad_name):
+        status, page, _headers = deploy.ui_request("POST", "/login", body, None, store)
+        assert status == 400
+        messages.append(_message(page))
+    assert messages == ["Unknown username or password."] * 3
+
+
+def test_saved_role_deploys_only_for_its_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    ada = store.register("ada", PASSWORD, PASSWORD)
+    bea = store.register("bea", PASSWORD, PASSWORD)
+    ada_id, ada_name = _user(store, ada)
+    bea_id, bea_name = _user(store, bea)
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/account",
+        urlencode({"name": "prod", "role_arn": "nope", "external_id": "ext<id"}),
+        _cookie(ada),
+        store,
+    )
+    assert status == 400
+    assert 'value="nope"' in page
+    assert 'value="ext&lt;id"' in page
+    assert store.list_roles(ada_id) == []
+
+    status, _page, headers = deploy.ui_request(
+        "POST",
+        "/account",
+        urlencode({"name": "prod", "role_arn": f"  {ROLE}  ", "external_id": "ext<id"}),
+        _cookie(ada),
+        store,
+    )
+    assert status == 303
+    assert dict(headers)["Location"] == "/account"
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(ada), store
+    )
+    roles = page.split('id="roles">', 1)[1].split("</ul>", 1)[0]
+    assert roles.split("<li>", 1)[1].split("</li>", 1)[0] == f"prod {ROLE} ext&lt;id"
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(bea), store
+    )
+    assert "No saved roles yet." in page
+    assert 'id="roles"' not in page
+
+    role_id = store.list_roles(ada_id)[0].id
+    status, page, _headers = deploy.ui_request("GET", "/", "", _cookie(ada), store)
+    option = page.split('name="saved_role">', 1)[1].split("</select>", 1)[0]
+    assert option.split(f'value="{role_id}">', 1)[1].split("</option>", 1)[0] == "prod"
+    assert 'name="role_arn" value=""' in page
+
+    seen: dict[str, object] = {}
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        seen["folder"] = folder
+        seen["role_arn"] = kwargs["role_arn"]
+        seen["external_id"] = kwargs["external_id"]
+        print("uploaded")
+        return DEPLOY_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode(
+            {
+                "folder": str(site),
+                "saved_role": str(role_id),
+                "role_arn": OTHER,
+                "external_id": "typed",
+            }
+        ),
+        user_id=ada_id,
+        username=ada_name,
+        store=store,
+    )
+    assert status == 200
+    assert seen["folder"] == Path(os.path.realpath(site))
+    assert seen["role_arn"] == ROLE
+    assert seen["external_id"] == "ext<id"
+    assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == DEPLOY_URL
+
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(ada), store
+    )
+    item = page.split('id="deploys">', 1)[1].split("</ul>", 1)[0]
+    assert item.split('class="site">', 1)[1].split("</span>", 1)[0] == "notes"
+    anchor = item.split("<a ", 1)[1]
+    assert anchor.split('href="', 1)[1].split('"', 1)[0] == DEPLOY_URL
+    assert anchor.split(">", 1)[1].split("</a>", 1)[0] == DEPLOY_URL
+    when = item.split("<time>", 1)[1].split("</time>", 1)[0]
+    assert when == store.list_deploys(ada_id)[0].deployed_at
+    assert when.endswith(" UTC")
+    assert store.list_deploys(bea_id) == []
+
+    calls = {"n": 0}
+
+    def rejected(_folder: Path, **_kwargs: object) -> str:
+        calls["n"] += 1
+        return DEPLOY_URL
+
+    monkeypatch.setattr(deploy, "deploy", rejected)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site), "saved_role": str(role_id)}),
+        user_id=bea_id,
+        username=bea_name,
+        store=store,
+    )
+    assert status == 400
+    assert calls["n"] == 0
+    assert "Saved role was not found." in page
+
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site), "saved_role": "nope"}),
+        user_id=ada_id,
+        username=ada_name,
+        store=store,
+    )
+    assert status == 400
+    assert calls["n"] == 0
+    assert "Saved role was not found." in page
+    assert len(store.list_deploys(ada_id)) == 1
+
+
+def test_anonymous_deploy_writes_no_account_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    ada = store.register("ada", PASSWORD, PASSWORD)
+    ada_id, _name = _user(store, ada)
+
+    def fake_deploy(_folder: Path, **kwargs: object) -> str:
+        assert kwargs["role_arn"] is None
+        assert kwargs["external_id"] is None
+        print("uploaded")
+        return DEPLOY_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST", urlencode({"folder": str(site)}), store=store
+    )
+    assert status == 200
+    assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == DEPLOY_URL
+    assert store.list_deploys(ada_id) == []
+    assert 'href="/register"' in page
+
+    server = deploy.make_server("127.0.0.1", 0, accounts=store)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("POST", "/", urlencode({"folder": str(site)}).encode())
+        response = conn.getresponse()
+        body = response.read().decode()
+        assert response.status == 200
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert body.split('id="url">', 1)[1].split("</p>", 1)[0] == DEPLOY_URL
+    assert store.list_deploys(ada_id) == []
+
+
+def test_failed_deploy_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, username = _user(store, token)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise deploy.DeployError("AWS said no")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site)}),
+        user_id=user_id,
+        username=username,
+        store=store,
+    )
+    assert status == 400
+    assert "AWS said no" in page
+    assert store.list_deploys(user_id) == []
+
+
+def test_logout_shows_the_login_page(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    status, _page, headers = deploy.ui_request(
+        "POST", "/logout", "", _cookie(token), store
+    )
+    assert status == 303
+    header_map = dict(headers)
+    assert header_map["Location"] == "/login"
+    assert "Max-Age=0" in header_map["Set-Cookie"]
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert status == 200
+    assert _message(page) == "Log in to see your account."
+    status, page, _headers = deploy.ui_request("GET", "/account", "", None, store)
+    assert _message(page) == "Log in to see your account."
+
+
+def test_deploy_history_is_newest_first(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    user_id, _name = _user(store, store.register("ada", PASSWORD, PASSWORD))
+    older = "https://d1.cloudfront.net"
+    newer = "https://d2.cloudfront.net"
+    store.record_deploy(user_id, "older", older)
+    store.record_deploy(user_id, "newer", newer)
+    rows = store.list_deploys(user_id)
+    assert [row.site_name for row in rows] == ["newer", "older"]
+    assert rows[0].url == newer
+    assert rows[1].url == older
+    for _number in range(20):
+        store.record_deploy(user_id, "extra", newer)
+    listed = store.list_deploys(user_id)
+    assert len(listed) == 20
+    assert listed[0].site_name == "extra"
+
+
+def test_anonymous_http_does_not_open_the_account_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom() -> Path:
+        raise AssertionError("account file should stay closed")
+
+    monkeypatch.setattr(deploy, "default_db_path", boom)
+    server = deploy.make_server("127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        page = response.read().decode()
+        assert response.status == 200
+        assert 'href="/register"' in page
+        assert 'href="/login"' in page
+        conn.close()
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("POST", "/", urlencode({"folder": "  "}).encode())
+        response = conn.getresponse()
+        assert response.status == 400
+        response.read()
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_http_register_and_logout(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    server = deploy.make_server("127.0.0.1", 0, accounts=store)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+
+    def request(
+        method: str, path: str, body: bytes | None = None, cookie: str | None = None
+    ) -> tuple[int, str, str | None]:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        headers = {}
+        if cookie is not None:
+            headers["Cookie"] = cookie
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        payload = response.read().decode()
+        set_cookie = response.getheader("Set-Cookie")
+        status = response.status
+        conn.close()
+        return status, payload, set_cookie
+
+    try:
+        status, page, set_cookie = request("GET", "/register")
+        assert status == 200
+        assert 'action="/register"' in page
+        assert "placeholder" not in page
+        assert set_cookie is None
+        status, _page, set_cookie = request(
+            "POST",
+            "/register",
+            urlencode(
+                {"username": "ada", "password": PASSWORD, "confirm": PASSWORD}
+            ).encode(),
+        )
+        assert status == 303
+        assert set_cookie is not None
+        session = set_cookie.split(";", 1)[0]
+        assert session.startswith(f"{accounts.COOKIE_NAME}=")
+        status, page, _set_cookie = request("GET", "/account", cookie=session)
+        assert status == 200
+        assert "Logged in as ada." in page
+        assert "No saved roles yet." in page
+        assert "No deploys yet." in page
+        status, _page, set_cookie = request("POST", "/logout", b"", cookie=session)
+        assert status == 303
+        assert set_cookie is not None
+        assert "Max-Age=0" in set_cookie
+        status, page, _set_cookie = request("GET", "/account")
+        assert status == 200
+        assert _message(page) == "Log in to see your account."
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

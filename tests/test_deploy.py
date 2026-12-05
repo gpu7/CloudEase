@@ -449,6 +449,10 @@ def test_deploy_uses_assumed_session(
     _bucket, policy = assumed.s3.policies[0]
     assert "arn:aws:cloudfront::999988887777:distribution/" in policy
     assert "123456789012" not in policy
+    state_text = (site / ".cloudease.json").read_text()
+    assert _ROLE_ARN not in state_text
+    assert "ext-id" not in state_text
+    assert "role_arn" not in deploy.load_state(site)
 
 
 def test_deploy_without_role_does_not_assume(
