@@ -733,6 +733,178 @@ def deploy(
     return f"https://{cf_domain}"
 
 
+_GONE = frozenset(
+    {
+        "404",
+        "NoSuchBucket",
+        "NoSuchDistribution",
+        "NoSuchOriginAccessControl",
+        "NotFound",
+        "ResourceNotFoundException",
+        "WAFNonexistentItemException",
+    }
+)
+
+
+def _already_gone(exc: ClientError) -> bool:
+    return _error_code(exc) in _GONE or _status_code(exc) == 404
+
+
+def _delete_distribution(cloudfront, distribution_id: str, sleep, now) -> None:
+    try:
+        cloudfront.get_distribution(Id=distribution_id)
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+    wait_until_deployed(cloudfront, distribution_id, sleep=sleep, now=now)
+    current = cloudfront.get_distribution_config(Id=distribution_id)
+    config = current["DistributionConfig"]
+    etag = current["ETag"]
+    if config.get("Enabled") or config.get("WebACLId"):
+        config["Enabled"] = False
+        config["WebACLId"] = ""
+        cloudfront.update_distribution(
+            DistributionConfig=config,
+            Id=distribution_id,
+            IfMatch=etag,
+        )
+        wait_until_deployed(cloudfront, distribution_id, sleep=sleep, now=now)
+        current = cloudfront.get_distribution_config(Id=distribution_id)
+        etag = current["ETag"]
+    try:
+        cloudfront.delete_distribution(Id=distribution_id, IfMatch=etag)
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+
+
+def _delete_web_acl(waf, name: str, acl_id: str) -> None:
+    try:
+        current = waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=acl_id)
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+    try:
+        waf.delete_web_acl(
+            Name=name,
+            Scope="CLOUDFRONT",
+            Id=acl_id,
+            LockToken=current["LockToken"],
+        )
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+
+
+def _delete_certificate(acm, certificate_arn: str) -> None:
+    try:
+        acm.delete_certificate(CertificateArn=certificate_arn)
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+
+
+def _delete_oac(cloudfront, oac_id: str) -> None:
+    try:
+        current = cloudfront.get_origin_access_control(Id=oac_id)
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+    try:
+        cloudfront.delete_origin_access_control(Id=oac_id, IfMatch=current["ETag"])
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+
+
+def _delete_bucket(s3, bucket: str) -> None:
+    token: str | None = None
+    while True:
+        kwargs: dict[str, str] = {"Bucket": bucket}
+        if token:
+            kwargs["ContinuationToken"] = token
+        try:
+            page = s3.list_objects_v2(**kwargs)
+        except ClientError as exc:
+            if _already_gone(exc):
+                return
+            raise
+        objects = [{"Key": str(item["Key"])} for item in page.get("Contents") or []]
+        if objects:
+            s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
+        if not page.get("IsTruncated"):
+            break
+        token = page.get("NextContinuationToken")
+        if not token:
+            break
+    try:
+        s3.delete_bucket(Bucket=bucket)
+    except ClientError as exc:
+        if _already_gone(exc):
+            return
+        raise
+
+
+def destroy(
+    folder: Path,
+    session: boto3.Session | None = None,
+    sleep=time.sleep,
+    now=time.monotonic,
+    role_arn: str | None = None,
+    external_id: str | None = None,
+) -> None:
+    """Delete the AWS resources named in this folder's state file."""
+    root = folder.resolve()
+    if not root.is_dir():
+        raise DeployError(f"Not a directory: {folder}")
+    state_path = root / STATE_NAME
+    if not state_path.is_file():
+        raise DeployError(f"No deployment state in {root}.")
+    state = load_state(root)
+    session = session or boto3.Session()
+    region = session_region(session, state)
+    if role_arn:
+        session = assume_role(session, role_arn, external_id, region)
+
+    cloudfront = None
+    distribution_id = state.get("distribution_id")
+    if distribution_id:
+        cloudfront = session.client("cloudfront", region_name="us-east-1")
+        _delete_distribution(cloudfront, distribution_id, sleep, now)
+
+    acl_name = state.get("web_acl_name")
+    acl_id = state.get("web_acl_id")
+    if acl_name and acl_id:
+        waf = session.client("wafv2", region_name="us-east-1")
+        _delete_web_acl(waf, acl_name, acl_id)
+
+    certificate_arn = state.get("certificate_arn")
+    if certificate_arn:
+        acm = session.client("acm", region_name="us-east-1")
+        _delete_certificate(acm, certificate_arn)
+
+    oac_id = state.get("oac_id")
+    if oac_id:
+        if cloudfront is None:
+            cloudfront = session.client("cloudfront", region_name="us-east-1")
+        _delete_oac(cloudfront, oac_id)
+
+    bucket = state.get("bucket")
+    if bucket:
+        s3 = session.client("s3", region_name=region)
+        _delete_bucket(s3, bucket)
+
+    state_path.unlink()
+    print(f"Removed the deployment for {root}.")
+
+
 def monthly_cost_usd(
     transfer_gb: float = ASSUMED_TRANSFER_GB,
     requests: int = ASSUMED_REQUESTS,
@@ -1256,6 +1428,87 @@ def redeploy_response(
     )
 
 
+def destroy_response(
+    body: str,
+    *,
+    user_id: int | None,
+    username: str,
+    store: AccountStore,
+) -> tuple[int, str]:
+    """Remove one saved site. The folder is checked in this function."""
+    if user_id is None:
+        return 200, login_page("Log in to see your account.")
+
+    def show(message: str, status: int = 400) -> tuple[int, str]:
+        return status, _render_account(store, user_id, username, message)
+
+    fields = parse_qs(body, keep_blank_values=True)
+    raw_id = _form_field(fields, "deploy_id")
+    record = None
+    try:
+        record = store.get_deploy(user_id, int(raw_id))
+    except ValueError:
+        record = None
+    if record is None or not record.folder:
+        return show("Site was not found.")
+    raw_folder = record.folder
+    try:
+        fullpath = os.path.realpath(os.path.expanduser(raw_folder))
+        home = os.path.realpath(Path.home())
+    except (OSError, RuntimeError, ValueError) as exc:
+        return show(f"Could not resolve '{raw_folder}': {exc}")
+    prefix = home + os.sep
+    if fullpath.startswith(prefix):
+        if not os.path.isdir(fullpath):
+            if os.path.isfile(fullpath):
+                message = (
+                    f"Not a directory: {fullpath} is a file.\nEntered: {raw_folder}"
+                )
+            elif not os.path.exists(fullpath):
+                message = f"No such folder: {fullpath}\nEntered: {raw_folder}"
+            else:
+                message = f"Not a directory: {fullpath}\nEntered: {raw_folder}"
+            return show(message)
+        role_arn = record.role_arn or None
+        external_id = record.external_id or None
+        if role_arn:
+            try:
+                role_arn = normalize_role_arn(role_arn)
+            except DeployError as exc:
+                return show(str(exc))
+        if not _deploy_lock.acquire(blocking=False):
+            return show(_DEPLOY_BUSY, 409)
+        try:
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    destroy(
+                        Path(fullpath),
+                        role_arn=role_arn,
+                        external_id=external_id,
+                    )
+                except (NoCredentialsError, DeployError, ClientError) as exc:
+                    _print_failure(exc)
+                    code = 1
+                else:
+                    code = 0
+            text = f"{stderr.getvalue()}{stdout.getvalue()}".strip()
+            if code != 0:
+                if not text:
+                    text = "destroy exited 1"
+                return show(text)
+            store.delete_deploy(user_id, record.id)
+            return show("Removed the deployment.", 200)
+        finally:
+            _deploy_lock.release()
+    return show(
+        "Folder must be inside your home directory.\n"
+        f"Entered: {raw_folder}\n"
+        f"Resolved to: {fullpath}\n"
+        f"Home directory: {home}"
+    )
+
+
 def _logout(
     method: str, token: str, store: AccountStore
 ) -> tuple[int, str, list[tuple[str, str]]]:
@@ -1301,6 +1554,13 @@ def ui_request(
         if method != "POST":
             return 404, _missing_page(), []
         status, page = redeploy_response(
+            body, user_id=user_id, username=username, store=store
+        )
+        return status, page, []
+    if route == "/destroy":
+        if method != "POST":
+            return 404, _missing_page(), []
+        status, page = destroy_response(
             body, user_id=user_id, username=username, store=store
         )
         return status, page, []
@@ -1424,10 +1684,11 @@ def _take_option(
 
 def parse_cli(
     args: list[str],
-) -> tuple[Path | None, bool, str | None, bool, str | None, str | None] | None:
+) -> tuple[Path | None, bool, str | None, bool, str | None, str | None, bool] | None:
     waf_flag: bool | None = None
     domain: str | None = None
     ui = False
+    destroy = False
     role_arn: str | None = None
     external_id: str | None = None
     paths: list[str] = []
@@ -1440,6 +1701,10 @@ def parse_cli(
             waf_flag = arg == "--waf"
         elif arg == "--ui":
             ui = True
+        elif arg == "--destroy":
+            if destroy:
+                return None
+            destroy = True
         elif arg == "--domain" or arg.startswith("--domain="):
             if domain is not None:
                 return None
@@ -1476,14 +1741,18 @@ def parse_cli(
             or domain is not None
             or role_arn is not None
             or external_id is not None
+            or destroy
         ):
             return None
-        return None, False, None, True, None, None
+        return None, False, None, True, None, None, False
     if external_id is not None and role_arn is None:
+        return None
+    if destroy and (waf_flag is not None or domain is not None):
         return None
     if len(paths) != 1:
         return None
-    return Path(paths[0]), waf_flag is not False, domain, False, role_arn, external_id
+    waf = False if destroy else waf_flag is not False
+    return Path(paths[0]), waf, domain, False, role_arn, external_id, destroy
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1491,13 +1760,15 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parse_cli(args)
     if parsed is None:
         print(
-            "Usage: python deploy.py /path/to/folder [--no-waf] [--domain example.com] "
+            "Usage: python deploy.py /path/to/folder [--no-waf] "
+            "[--domain example.com] [--role-arn ARN [--external-id ID]]\n"
+            "       python deploy.py --destroy /path/to/folder "
             "[--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --ui",
             file=sys.stderr,
         )
         return 2
-    folder, waf, domain, ui, role_arn, external_id = parsed
+    folder, waf, domain, ui, role_arn, external_id, removing = parsed
     if ui:
         try:
             serve_ui()
@@ -1526,6 +1797,17 @@ def main(argv: list[str] | None = None) -> int:
         except DeployError as exc:
             print(exc, file=sys.stderr)
             return 2
+    if removing:
+        try:
+            destroy(
+                folder,
+                role_arn=role_arn,
+                external_id=external_id,
+            )
+        except (NoCredentialsError, DeployError, ClientError) as exc:
+            _print_failure(exc)
+            return 1
+        return 0
     try:
         url = deploy(
             folder,

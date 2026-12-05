@@ -424,6 +424,13 @@ class AccountStore:
             return None
         return _deploy_record(row)
 
+    def delete_deploy(self, user_id: int, deploy_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM deploys WHERE user_id = ? AND id = ?",
+                (user_id, deploy_id),
+            )
+
     def list_deploys(self, user_id: int) -> list[DeployRecord]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -581,6 +588,9 @@ def account_page(
                     '<form method="post" action="/redeploy">'
                     f'<input type="hidden" name="deploy_id" value="{record.id}">'
                     f'<button type="submit"{disabled}>Redeploy</button></form>'
+                    '<form method="post" action="/destroy">'
+                    f'<input type="hidden" name="deploy_id" value="{record.id}">'
+                    '<button type="submit">Destroy</button></form>'
                 )
             items.append(
                 "<li>"

@@ -578,6 +578,7 @@ def test_old_deploy_rows_have_no_redeploy_button(tmp_path: Path) -> None:
     assert item.split('class="site">', 1)[1].split("</span>", 1)[0] == "old"
     assert item.split("<a ", 1)[1].split(">", 1)[1].split("</a>", 1)[0] == old_url
     assert "Redeploy" not in item
+    assert "Destroy" not in item
 
 
 def test_anonymous_http_does_not_open_the_account_file(
@@ -924,3 +925,157 @@ def test_old_user_rows_start_a_trial(tmp_path: Path) -> None:
     assert plan.expired is False
     window = _trial_window(plan.trial_ends)
     assert timedelta(days=6, hours=23) < window < timedelta(days=7, minutes=1)
+
+
+def test_destroy_button_removes_the_saved_site(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, _username = _user(store, token)
+    bea = store.register("bea", PASSWORD, PASSWORD)
+    calls: list[dict[str, object]] = []
+
+    def fake_destroy(folder: Path, **kwargs: object) -> None:
+        calls.append({"folder": folder, **kwargs})
+
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    store.record_deploy(
+        user_id,
+        "notes",
+        os.path.realpath(site),
+        DEPLOY_URL,
+        role_arn=ROLE,
+        external_id="ext-id",
+    )
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    item = _site_item(page)
+    assert item.split('type="submit">', 1)[1].split("</button>", 1)[0] == "Redeploy"
+    assert '<button type="submit">Destroy</button>' in item
+    deploy_id = item.split('name="deploy_id" value="', 1)[1].split('"', 1)[0]
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/destroy",
+        urlencode({"deploy_id": deploy_id}),
+        _cookie(token),
+        store,
+    )
+    assert status == 200
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == "Removed the deployment."
+    assert "No sites yet." in page
+    assert calls == [
+        {
+            "folder": Path(os.path.realpath(site)),
+            "role_arn": ROLE,
+            "external_id": "ext-id",
+        }
+    ]
+    assert store.list_deploys(user_id) == []
+
+    store.record_deploy(
+        user_id,
+        "notes",
+        os.path.realpath(site),
+        DEPLOY_URL,
+        role_arn=ROLE,
+        external_id="ext-id",
+    )
+    saved_id = store.list_deploys(user_id)[0].id
+
+    def fail_destroy(_folder: Path, **_kwargs: object) -> None:
+        raise deploy.DeployError("still in use")
+
+    monkeypatch.setattr(deploy, "destroy", fail_destroy)
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/destroy",
+        urlencode({"deploy_id": str(saved_id)}),
+        _cookie(token),
+        store,
+    )
+    assert status == 400
+    assert "still in use" in page
+    assert store.list_deploys(user_id)[0].id == saved_id
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/destroy",
+        urlencode({"deploy_id": str(saved_id)}),
+        _cookie(bea),
+        store,
+    )
+    assert status == 400
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == "Site was not found."
+    assert store.list_deploys(user_id)[0].id == saved_id
+
+    store.record_deploy(user_id, "etc", "/etc", DEPLOY_URL, role_arn=ROLE)
+    outside_id = next(
+        row.id for row in store.list_deploys(user_id) if row.site_name == "etc"
+    )
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/destroy",
+        urlencode({"deploy_id": str(outside_id)}),
+        _cookie(token),
+        store,
+    )
+    assert status == 400
+    assert "home directory" in page
+    assert len(calls) == 1
+
+    store.set_plan(user_id, "inactive")
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert '<button type="submit" disabled>Redeploy</button>' in page
+    assert '<button type="submit">Destroy</button>' in page
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/destroy",
+        urlencode({"deploy_id": str(saved_id)}),
+        _cookie(token),
+        store,
+    )
+    assert status == 200
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == "Removed the deployment."
+    assert len(calls) == 2
+    assert store.get_deploy(user_id, saved_id) is None
+
+    status, page, headers = deploy.ui_request(
+        "POST", "/destroy", urlencode({"deploy_id": "1"}), None, store
+    )
+    assert status == 200
+    assert headers == []
+    assert _message(page) == "Log in to see your account."
+    status, page, _headers = deploy.ui_request(
+        "GET", "/destroy", "", _cookie(token), store
+    )
+    assert status == 404
+    assert page.split("<p>", 1)[1].split("</p>", 1)[0] == "Not found."
+
+    store.record_deploy(
+        user_id, "notes", os.path.realpath(site), DEPLOY_URL, role_arn=ROLE
+    )
+    folder = os.path.realpath(site)
+    locked_id = next(
+        row.id for row in store.list_deploys(user_id) if row.folder == folder
+    )
+    deploy._deploy_lock.acquire()
+    try:
+        status, page, _headers = deploy.ui_request(
+            "POST",
+            "/destroy",
+            urlencode({"deploy_id": str(locked_id)}),
+            _cookie(token),
+            store,
+        )
+        assert status == 409
+        assert deploy._DEPLOY_BUSY in page
+        assert len(calls) == 2
+    finally:
+        deploy._deploy_lock.release()
