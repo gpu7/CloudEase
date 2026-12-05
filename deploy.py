@@ -6,6 +6,7 @@ import hashlib
 import html
 import json
 import mimetypes
+import os
 import re
 import secrets
 import sys
@@ -732,6 +733,28 @@ def _form_field(fields: dict[str, list[str]], name: str) -> str:
     return values[0].strip()
 
 
+def ui_site_folder(value: str) -> str:
+    """Real path of a site folder inside the home directory.
+
+    The form reads every file in the folder and uploads it. The normalized
+    path must stay under the home directory so a remote request cannot name
+    an arbitrary filesystem location.
+    """
+    if "\x00" in value:
+        raise DeployError("Folder path is not valid.")
+    try:
+        normalized = os.path.realpath(os.path.expanduser(value))
+        home = os.path.realpath(Path.home())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DeployError("Folder path is not valid.") from exc
+    prefix = home + os.sep
+    if not normalized.startswith(prefix):
+        raise DeployError("Folder must be inside your home directory.")
+    if not os.path.isdir(normalized):
+        raise DeployError(f"Not a directory: {normalized}")
+    return normalized
+
+
 def _capture_main(argv: list[str]) -> tuple[int, str]:
     stdout, stderr = StringIO(), StringIO()
     with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -744,11 +767,15 @@ def form_response(method: str, body: str) -> tuple[int, str]:
     if method != "POST":
         return 200, form_page()
     fields = parse_qs(body, keep_blank_values=True)
-    folder = _form_field(fields, "folder")
+    raw_folder = _form_field(fields, "folder")
     domain = _form_field(fields, "domain")
     waf = "waf" in fields
-    if not folder:
-        return 400, form_page("Folder is required.", folder, waf, domain)
+    if not raw_folder:
+        return 400, form_page("Folder is required.", raw_folder, waf, domain)
+    try:
+        folder = ui_site_folder(raw_folder)
+    except DeployError as exc:
+        return 400, form_page(str(exc), raw_folder, waf, domain)
     if not _deploy_lock.acquire(blocking=False):
         return 409, form_page("A deploy is already running.", folder, waf, domain)
     try:

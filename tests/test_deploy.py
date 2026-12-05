@@ -1,3 +1,4 @@
+import os
 import threading
 from pathlib import Path
 from urllib.error import HTTPError
@@ -840,9 +841,15 @@ def test_form_get_shows_fields() -> None:
     assert 'name="domain"' in page
 
 
-def test_form_post_calls_main(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _form_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    site = tmp_path / "site"
+    site.mkdir()
+    monkeypatch.setattr(deploy.Path, "home", lambda: tmp_path)
+    return site
+
+
+def test_form_post_calls_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = _form_site(tmp_path, monkeypatch)
     seen: dict[str, list[str]] = {}
 
     def fake_main(argv: list[str]) -> int:
@@ -854,16 +861,34 @@ def test_form_post_calls_main(
     monkeypatch.setattr(deploy, "main", fake_main)
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": "/tmp/site", "waf": "1", "domain": "example.com"}),
+        urlencode({"folder": str(site), "waf": "1", "domain": "example.com"}),
     )
+    folder = os.path.realpath(site)
     assert status == 200
-    assert seen["argv"] == ["/tmp/site", "--waf", "--domain", "example.com"]
-    assert "https://d111.cloudfront.net" in page
+    assert seen["argv"] == [folder, "--waf", "--domain", "example.com"]
+    pre = page.split("<pre>", 1)[1].split("</pre>", 1)[0]
+    assert pre.splitlines()[0] == "https://d111.cloudfront.net"
     assert "<script>" not in page
     assert "&lt;script&gt;" in page
-    assert 'value="/tmp/site"' in page
+    assert f'value="{folder}"' in page
     assert "checked" in page
     assert 'value="example.com"' in page
+
+
+def test_form_rejects_folder_outside_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(deploy.Path, "home", lambda: tmp_path)
+    outside = tmp_path.parent / f"outside-{tmp_path.name}"
+    outside.mkdir()
+
+    def fake_main(_argv: list[str]) -> int:
+        raise AssertionError("main should not be called")
+
+    monkeypatch.setattr(deploy, "main", fake_main)
+    status, page = deploy.form_response("POST", urlencode({"folder": str(outside)}))
+    assert status == 400
+    assert "home directory" in page
 
 
 def test_form_post_without_folder_does_not_deploy(
@@ -878,21 +903,28 @@ def test_form_post_without_folder_does_not_deploy(
     assert "Folder is required." in page
 
 
-def test_form_rejects_overlapping_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_form_rejects_overlapping_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+
     def fake_main(_argv: list[str]) -> int:
         raise AssertionError("main should not be called")
 
     monkeypatch.setattr(deploy, "main", fake_main)
     assert deploy._deploy_lock.acquire(blocking=False)
     try:
-        status, page = deploy.form_response("POST", urlencode({"folder": "/tmp/site"}))
+        status, page = deploy.form_response("POST", urlencode({"folder": str(site)}))
     finally:
         deploy._deploy_lock.release()
     assert status == 409
     assert "A deploy is already running." in page
 
 
-def test_form_http_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    folder = os.path.realpath(site)
+
     def fake_main(argv: list[str]) -> int:
         print(f"ran {argv[0]}")
         return 0
@@ -907,11 +939,12 @@ def test_form_http_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
             page = response.read().decode()
             assert response.status == 200
         assert 'name="folder"' in page
-        data = urlencode({"folder": "/tmp/site", "domain": "example.com"}).encode()
+        data = urlencode({"folder": str(site), "domain": "example.com"}).encode()
         with urlopen(f"http://{host}:{port}/", data=data) as response:
             body = response.read().decode()
             assert response.status == 200
-        assert "ran /tmp/site" in body
+        pre = body.split("<pre>", 1)[1].split("</pre>", 1)[0]
+        assert pre.splitlines()[0] == f"ran {folder}"
         assert 'value="example.com"' in body
         try:
             urlopen(f"http://{host}:{port}/", data=urlencode({"folder": ""}).encode())
