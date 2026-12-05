@@ -1,5 +1,6 @@
 import http.client
 import os
+import sqlite3
 import threading
 from pathlib import Path
 from urllib.parse import urlencode
@@ -13,6 +14,7 @@ ROLE = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
 OTHER = "arn:aws:iam::123456789012:role/Other"
 PASSWORD = "s3cret-pass"
 DEPLOY_URL = "https://d111.cloudfront.net"
+SECOND_URL = "https://d222.cloudfront.net"
 
 
 def _store(tmp_path: Path) -> accounts.AccountStore:
@@ -338,17 +340,243 @@ def test_deploy_history_is_newest_first(tmp_path: Path) -> None:
     user_id, _name = _user(store, store.register("ada", PASSWORD, PASSWORD))
     older = "https://d1.cloudfront.net"
     newer = "https://d2.cloudfront.net"
-    store.record_deploy(user_id, "older", older)
-    store.record_deploy(user_id, "newer", newer)
+    store.record_deploy(user_id, "older", "/sites/older", older)
+    store.record_deploy(user_id, "newer", "/sites/newer", newer)
     rows = store.list_deploys(user_id)
     assert [row.site_name for row in rows] == ["newer", "older"]
     assert rows[0].url == newer
     assert rows[1].url == older
-    for _number in range(20):
-        store.record_deploy(user_id, "extra", newer)
+    store.record_deploy(user_id, "newer", "/sites/newer", newer, waf=False)
+    again = store.list_deploys(user_id)
+    assert [row.site_name for row in again] == ["newer", "older"]
+    assert again[0].url == newer
+    assert again[0].waf is False
+    for number in range(20):
+        store.record_deploy(user_id, "extra", f"/sites/extra-{number}", newer)
     listed = store.list_deploys(user_id)
     assert len(listed) == 20
     assert listed[0].site_name == "extra"
+
+
+def _site_item(page: str) -> str:
+    return page.split('id="deploys">', 1)[1].split("</ul>", 1)[0]
+
+
+def test_redeploy_uses_the_saved_site(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    ada = store.register("ada", PASSWORD, PASSWORD)
+    bea = store.register("bea", PASSWORD, PASSWORD)
+    ada_id, ada_name = _user(store, ada)
+    bea_id, _bea_name = _user(store, bea)
+    role_id = store.add_role(ada_id, "prod", ROLE, "ext<id")
+    calls: list[dict[str, object]] = []
+    urls = [DEPLOY_URL, DEPLOY_URL, SECOND_URL]
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        calls.append({"folder": folder, **kwargs})
+        print("uploaded")
+        return urls.pop(0)
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    body = urlencode(
+        {
+            "folder": str(site),
+            "saved_role": str(role_id),
+            "waf": "1",
+        }
+    )
+    status, _page = deploy.form_response(
+        "POST", body, user_id=ada_id, username=ada_name, store=store
+    )
+    assert status == 200
+    status, _page = deploy.form_response(
+        "POST", body, user_id=ada_id, username=ada_name, store=store
+    )
+    assert status == 200
+    assert len(store.list_deploys(ada_id)) == 1
+    saved = store.list_deploys(ada_id)[0]
+    assert saved.site_name == "notes"
+    assert saved.folder == os.path.realpath(site)
+    assert saved.url == DEPLOY_URL
+    assert saved.waf is True
+    assert saved.role_arn == ROLE
+    assert saved.external_id == "ext<id"
+
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(ada), store
+    )
+    item = _site_item(page)
+    assert item.split('class="site">', 1)[1].split("</span>", 1)[0] == "notes"
+    assert item.split('class="folder">', 1)[1].split("</span>", 1)[0] == saved.folder
+    anchor = item.split("<a ", 1)[1]
+    assert anchor.split('href="', 1)[1].split('"', 1)[0] == DEPLOY_URL
+    assert anchor.split(">", 1)[1].split("</a>", 1)[0] == DEPLOY_URL
+    assert item.split("<time>", 1)[1].split("</time>", 1)[0] == saved.deployed_at
+    assert item.split('class="waf">', 1)[1].split("</span>", 1)[0] == "WAF on"
+    assert item.split('type="submit">', 1)[1].split("</button>", 1)[0] == "Redeploy"
+    deploy_id = item.split('name="deploy_id" value="', 1)[1].split('"', 1)[0]
+
+    before = len(calls)
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": deploy_id}),
+        _cookie(ada),
+        store,
+    )
+    assert status == 200
+    assert "Redeployed." in page
+    assert len(calls) == before + 1
+    redeploy = calls[-1]
+    assert redeploy["folder"] == Path(saved.folder)
+    assert redeploy["role_arn"] == ROLE
+    assert redeploy["external_id"] == "ext<id"
+    assert redeploy["waf"] is True
+    assert redeploy["domain"] is None
+    assert len(store.list_deploys(ada_id)) == 1
+    updated = store.list_deploys(ada_id)[0]
+    assert updated.url == SECOND_URL
+    item = _site_item(page)
+    assert item.split("<a ", 1)[1].split(">", 1)[1].split("</a>", 1)[0] == SECOND_URL
+
+    before = len(calls)
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": deploy_id}),
+        _cookie(bea),
+        store,
+    )
+    assert status == 400
+    assert "Site was not found." in page
+    assert len(calls) == before
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": "nope"}),
+        _cookie(ada),
+        store,
+    )
+    assert status == 400
+    assert "Site was not found." in page
+    assert len(calls) == before
+    status, page, _headers = deploy.ui_request(
+        "POST", "/redeploy", urlencode({"deploy_id": deploy_id}), None, store
+    )
+    assert status == 200
+    assert _message(page) == "Log in to see your account."
+    assert len(calls) == before
+    assert store.list_deploys(bea_id) == []
+
+    outside = store.record_deploy(ada_id, "etc", "/etc", DEPLOY_URL, role_arn=ROLE)
+    assert outside is None
+    outside_id = store.list_deploys(ada_id)[0].id
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": str(outside_id)}),
+        _cookie(ada),
+        store,
+    )
+    assert status == 400
+    assert "home directory" in page
+    assert len(calls) == before
+
+    missing = tmp_path / "gone"
+    store.record_deploy(ada_id, "gone", str(missing), DEPLOY_URL, role_arn=ROLE)
+    missing_id = next(
+        row.id for row in store.list_deploys(ada_id) if row.site_name == "gone"
+    )
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": str(missing_id)}),
+        _cookie(ada),
+        store,
+    )
+    assert status == 400
+    assert "No such folder" in page
+    assert len(calls) == before
+
+
+def test_redeploy_keeps_waf_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, username = _user(store, token)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(_folder: Path, **kwargs: object) -> str:
+        seen["waf"] = kwargs["waf"]
+        print("uploaded")
+        return DEPLOY_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, _page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site)}),
+        user_id=user_id,
+        username=username,
+        store=store,
+    )
+    assert status == 200
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    item = _site_item(page)
+    assert item.split('class="waf">', 1)[1].split("</span>", 1)[0] == "WAF off"
+    deploy_id = item.split('name="deploy_id" value="', 1)[1].split('"', 1)[0]
+    status, _page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": deploy_id}),
+        _cookie(token),
+        store,
+    )
+    assert status == 200
+    assert seen["waf"] is False
+
+
+def test_old_deploy_rows_have_no_redeploy_button(tmp_path: Path) -> None:
+    path = tmp_path / "accounts.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE deploys (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            site_name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            deployed_at TEXT NOT NULL
+        )
+        """
+    )
+    old_url = "https://dold.cloudfront.net"
+    connection.execute(
+        """
+        INSERT INTO deploys (user_id, site_name, url, deployed_at)
+        VALUES (1, 'old', ?, '2020-01-01 00:00:00 UTC')
+        """,
+        (old_url,),
+    )
+    connection.commit()
+    connection.close()
+
+    store = accounts.AccountStore(path)
+    row = store.list_deploys(1)[0]
+    assert row.site_name == "old"
+    assert row.folder == ""
+    assert row.url == old_url
+    assert row.waf is True
+    item = _site_item(accounts.account_page("ada", [], store.list_deploys(1)))
+    assert item.split('class="site">', 1)[1].split("</span>", 1)[0] == "old"
+    assert item.split("<a ", 1)[1].split(">", 1)[1].split("</a>", 1)[0] == old_url
+    assert "Redeploy" not in item
 
 
 def test_anonymous_http_does_not_open_the_account_file(
@@ -426,7 +654,7 @@ def test_http_register_and_logout(tmp_path: Path) -> None:
         assert status == 200
         assert "Logged in as ada." in page
         assert "No saved roles yet." in page
-        assert "No deploys yet." in page
+        assert "No sites yet." in page
         status, _page, set_cookie = request("POST", "/logout", b"", cookie=session)
         assert status == 303
         assert set_cookie is not None

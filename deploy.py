@@ -995,7 +995,15 @@ def form_response(
                 found_url, found_cost = _outcome_lines(text)
                 if found_url and user_id is not None and store is not None:
                     site_name = fullpath.rstrip(os.sep).rsplit(os.sep, 1)[-1]
-                    store.record_deploy(user_id, site_name or "site", found_url)
+                    store.record_deploy(
+                        user_id,
+                        site_name or "site",
+                        fullpath,
+                        found_url,
+                        waf=waf,
+                        role_arn=parsed_role or "",
+                        external_id=parsed_external or "",
+                    )
             return status, page(text, found_url=found_url, found_cost=found_cost)
         finally:
             _deploy_lock.release()
@@ -1117,6 +1125,102 @@ def _account(
     return _see_other("/account")
 
 
+def redeploy_response(
+    body: str,
+    *,
+    user_id: int | None,
+    username: str,
+    store: AccountStore,
+) -> tuple[int, str]:
+    """Deploy one saved site again. The folder is checked in this function."""
+    if user_id is None:
+        return 200, login_page("Log in to see your account.")
+
+    def show(message: str, status: int = 400) -> tuple[int, str]:
+        return status, _render_account(store, user_id, username, message)
+
+    fields = parse_qs(body, keep_blank_values=True)
+    raw_id = _form_field(fields, "deploy_id")
+    record = None
+    try:
+        record = store.get_deploy(user_id, int(raw_id))
+    except ValueError:
+        record = None
+    if record is None or not record.folder:
+        return show("Site was not found.")
+    raw_folder = record.folder
+    try:
+        fullpath = os.path.realpath(os.path.expanduser(raw_folder))
+        home = os.path.realpath(Path.home())
+    except (OSError, RuntimeError, ValueError) as exc:
+        return show(f"Could not resolve '{raw_folder}': {exc}")
+    prefix = home + os.sep
+    if fullpath.startswith(prefix):
+        if not os.path.isdir(fullpath):
+            if os.path.isfile(fullpath):
+                message = (
+                    f"Not a directory: {fullpath} is a file.\nEntered: {raw_folder}"
+                )
+            elif not os.path.exists(fullpath):
+                message = f"No such folder: {fullpath}\nEntered: {raw_folder}"
+            else:
+                message = f"Not a directory: {fullpath}\nEntered: {raw_folder}"
+            return show(message)
+        role_arn = record.role_arn or None
+        external_id = record.external_id or None
+        if role_arn:
+            try:
+                role_arn = normalize_role_arn(role_arn)
+            except DeployError as exc:
+                return show(str(exc))
+        if not _deploy_lock.acquire(blocking=False):
+            return show(_DEPLOY_BUSY, 409)
+        try:
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    url = deploy(
+                        Path(fullpath),
+                        waf=record.waf,
+                        domain=None,
+                        role_arn=role_arn,
+                        external_id=external_id,
+                    )
+                except (NoCredentialsError, DeployError, ClientError) as exc:
+                    _print_failure(exc)
+                    code = 1
+                else:
+                    report_success(url, None, record.waf)
+                    code = 0
+            text = f"{stderr.getvalue()}{stdout.getvalue()}".strip()
+            if not text:
+                text = f"deploy exited {code}"
+            if code != 0:
+                return show(text)
+            found_url, _found_cost = _outcome_lines(text)
+            if not found_url:
+                return show(text)
+            site_name = fullpath.rstrip(os.sep).rsplit(os.sep, 1)[-1]
+            store.record_deploy(
+                user_id,
+                site_name or "site",
+                fullpath,
+                found_url,
+                waf=record.waf,
+                role_arn=role_arn or "",
+                external_id=external_id or "",
+            )
+            return show("Redeployed.", 200)
+        finally:
+            _deploy_lock.release()
+    return show(
+        "Folder must be inside your home directory.\n"
+        f"Entered: {raw_folder}\n"
+        f"Resolved to: {fullpath}\n"
+        f"Home directory: {home}"
+    )
+
+
 def _logout(
     method: str, token: str, store: AccountStore
 ) -> tuple[int, str, list[tuple[str, str]]]:
@@ -1156,6 +1260,13 @@ def ui_request(
         return _account(method, body, store, user_id, username)
     if route == "/logout":
         return _logout(method, token, store)
+    if route == "/redeploy":
+        if method != "POST":
+            return 404, _missing_page(), []
+        status, page = redeploy_response(
+            body, user_id=user_id, username=username, store=store
+        )
+        return status, page, []
     return 404, _missing_page(), []
 
 

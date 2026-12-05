@@ -35,9 +35,14 @@ class SavedRole:
 
 @dataclass(frozen=True)
 class DeployRecord:
+    id: int
     site_name: str
+    folder: str
     url: str
     deployed_at: str
+    waf: bool
+    role_arn: str
+    external_id: str
 
 
 def default_db_path() -> Path:
@@ -118,11 +123,16 @@ class AccountStore:
                     id INTEGER PRIMARY KEY,
                     user_id INTEGER NOT NULL,
                     site_name TEXT NOT NULL,
+                    folder TEXT NOT NULL DEFAULT '',
                     url TEXT NOT NULL,
-                    deployed_at TEXT NOT NULL
+                    deployed_at TEXT NOT NULL,
+                    waf INTEGER NOT NULL DEFAULT 1,
+                    role_arn TEXT NOT NULL DEFAULT '',
+                    external_id TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
+            self._migrate(conn)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -259,35 +269,119 @@ class AccountStore:
             str(row["external_id"]),
         )
 
-    def record_deploy(self, user_id: int, site_name: str, url: str) -> None:
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(deploys)")}
+        additions = (
+            ("folder", "TEXT NOT NULL DEFAULT ''"),
+            ("waf", "INTEGER NOT NULL DEFAULT 1"),
+            ("role_arn", "TEXT NOT NULL DEFAULT ''"),
+            ("external_id", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, declaration in additions:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE deploys ADD COLUMN {name} {declaration}")
+
+    def record_deploy(
+        self,
+        user_id: int,
+        site_name: str,
+        folder: str,
+        url: str,
+        *,
+        waf: bool = True,
+        role_arn: str = "",
+        external_id: str = "",
+    ) -> None:
         when = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         with self._connect() as conn:
+            existing = None
+            if folder:
+                existing = conn.execute(
+                    """
+                    SELECT id FROM deploys
+                    WHERE user_id = ? AND folder = ?
+                    """,
+                    (user_id, folder),
+                ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO deploys (
+                        user_id, site_name, folder, url, deployed_at,
+                        waf, role_arn, external_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        site_name,
+                        folder,
+                        url,
+                        when,
+                        int(waf),
+                        role_arn,
+                        external_id,
+                    ),
+                )
+                return
             conn.execute(
                 """
-                INSERT INTO deploys (user_id, site_name, url, deployed_at)
-                VALUES (?, ?, ?, ?)
+                UPDATE deploys
+                SET site_name = ?, url = ?, deployed_at = ?, waf = ?,
+                    role_arn = ?, external_id = ?
+                WHERE id = ? AND user_id = ?
                 """,
-                (user_id, site_name, url, when),
+                (
+                    site_name,
+                    url,
+                    when,
+                    int(waf),
+                    role_arn,
+                    external_id,
+                    int(existing["id"]),
+                    user_id,
+                ),
             )
+
+    def get_deploy(self, user_id: int, deploy_id: int) -> DeployRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, site_name, folder, url, deployed_at,
+                       waf, role_arn, external_id
+                FROM deploys
+                WHERE user_id = ? AND id = ?
+                """,
+                (user_id, deploy_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return _deploy_record(row)
 
     def list_deploys(self, user_id: int) -> list[DeployRecord]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT site_name, url, deployed_at
+                SELECT id, site_name, folder, url, deployed_at,
+                       waf, role_arn, external_id
                 FROM deploys
                 WHERE user_id = ?
                 ORDER BY id DESC
-                LIMIT 20
                 """,
                 (user_id,),
             ).fetchall()
-        return [
-            DeployRecord(
-                str(row["site_name"]), str(row["url"]), str(row["deployed_at"])
-            )
-            for row in rows
-        ]
+        seen: set[str] = set()
+        records: list[DeployRecord] = []
+        for row in rows:
+            folder = str(row["folder"])
+            key = folder if folder else f"id:{row['id']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append(_deploy_record(row))
+            if len(records) == 20:
+                break
+        return records
 
 
 def _page(title: str, body: str) -> str:
@@ -335,6 +429,19 @@ def register_page(message: str = "", username: str = "") -> str:
     )
 
 
+def _deploy_record(row: sqlite3.Row) -> DeployRecord:
+    return DeployRecord(
+        int(row["id"]),
+        str(row["site_name"]),
+        str(row["folder"]),
+        str(row["url"]),
+        str(row["deployed_at"]),
+        bool(row["waf"]),
+        str(row["role_arn"]),
+        str(row["external_id"]),
+    )
+
+
 def _url_html(url: str) -> str:
     safe = html.escape(url, quote=True)
     if url.startswith("https://") and " " not in url:
@@ -371,16 +478,27 @@ def account_page(
     if deploys:
         items = []
         for record in deploys:
+            waf_label = "WAF on" if record.waf else "WAF off"
+            button = ""
+            if record.folder:
+                button = (
+                    '<form method="post" action="/redeploy">'
+                    f'<input type="hidden" name="deploy_id" value="{record.id}">'
+                    '<button type="submit">Redeploy</button></form>'
+                )
             items.append(
                 "<li>"
                 f'<span class="site">{html.escape(record.site_name)}</span> '
+                f'<span class="folder">{html.escape(record.folder)}</span> '
                 f"{_url_html(record.url)} "
-                f"<time>{html.escape(record.deployed_at)}</time>"
+                f"<time>{html.escape(record.deployed_at)}</time> "
+                f'<span class="waf">{waf_label}</span>'
+                f"{button}"
                 "</li>"
             )
         deploy_rows = '<ul id="deploys">' + "".join(items) + "</ul>"
     else:
-        deploy_rows = "<p>No deploys yet.</p>"
+        deploy_rows = "<p>No sites yet.</p>"
     return _page(
         "Account",
         f"""<p>Logged in as {html.escape(username)}.</p>
@@ -393,7 +511,7 @@ def account_page(
 <p><label>External ID <input name="external_id" value="{html.escape(external_id, quote=True)}" autocomplete="off"></label></p>
 <p><button type="submit">Save role</button></p>
 </form>
-<h2>Deploys</h2>
+<h2>Sites</h2>
 {deploy_rows}
 <form method="post" action="/logout"><button type="submit">Log out</button></form>
 """,
