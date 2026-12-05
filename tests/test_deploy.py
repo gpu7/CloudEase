@@ -1,9 +1,17 @@
 from pathlib import Path
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError
+from botocore.validate import ParamValidator
 
 import deploy
+
+
+def _assert_api_shape(service: str, operation: str, params: dict) -> None:
+    client = boto3.client(service, region_name="us-east-1")
+    shape = client.meta.service_model.operation_model(operation).input_shape
+    ParamValidator().validate(params, shape)
 
 
 def _client_error(code: str, operation: str, status: int) -> ClientError:
@@ -52,6 +60,7 @@ class FakeCloudFront:
         self.oacs: dict[str, dict] = {}
         self.distributions: dict[str, dict] = {}
         self.invalidations: list[tuple[str, dict]] = []
+        self.updates: list[tuple[str, str, dict]] = []
         self._seq = 0
 
     def create_origin_access_control(self, OriginAccessControlConfig: dict) -> dict:
@@ -93,12 +102,61 @@ class FakeCloudFront:
             }
         }
 
+    def get_distribution_config(self, Id: str) -> dict:
+        if Id not in self.distributions:
+            raise _client_error("NoSuchDistribution", "GetDistributionConfig", 404)
+        return {
+            "ETag": "etag-1",
+            "DistributionConfig": dict(self.distributions[Id]["Config"]),
+        }
+
+    def update_distribution(
+        self, DistributionConfig: dict, Id: str, IfMatch: str
+    ) -> dict:
+        if Id not in self.distributions:
+            raise _client_error("NoSuchDistribution", "UpdateDistribution", 404)
+        self.updates.append((Id, IfMatch, DistributionConfig))
+        self.distributions[Id]["Config"] = DistributionConfig
+        self.distributions[Id]["Status"] = "Deployed"
+        dist = self.distributions[Id]
+        return {
+            "ETag": "etag-2",
+            "Distribution": {
+                "Id": dist["Id"],
+                "DomainName": dist["DomainName"],
+                "Status": dist["Status"],
+            },
+        }
+
     def create_invalidation(self, DistributionId: str, InvalidationBatch: dict) -> dict:
         self.invalidations.append((DistributionId, InvalidationBatch))
         return {"Invalidation": {"Id": "INV1", "Status": "InProgress"}}
 
     def get_invalidation(self, DistributionId: str, Id: str) -> dict:
         return {"Invalidation": {"Id": Id, "Status": "Completed"}}
+
+
+class FakeWAF:
+    def __init__(self) -> None:
+        self.created: list[dict] = []
+        self.acls: dict[tuple[str, str], dict] = {}
+
+    def create_web_acl(self, **kwargs) -> dict:
+        self.created.append(kwargs)
+        acl_id = f"acl-{len(self.created)}"
+        arn = (
+            "arn:aws:wafv2:us-east-1:123456789012:global/webacl/"
+            f"{kwargs['Name']}/{acl_id}"
+        )
+        summary = {"Name": kwargs["Name"], "Id": acl_id, "ARN": arn}
+        self.acls[(kwargs["Name"], acl_id)] = summary
+        return {"Summary": summary}
+
+    def get_web_acl(self, Name: str, Scope: str, Id: str) -> dict:
+        summary = self.acls.get((Name, Id))
+        if summary is None or Scope != "CLOUDFRONT":
+            raise _client_error("WAFNonexistentItemException", "GetWebACL", 404)
+        return {"WebACL": summary}
 
 
 class FakeSTS:
@@ -112,6 +170,7 @@ class FakeSession:
         self.s3 = FakeS3()
         self.cloudfront = FakeCloudFront()
         self.sts = FakeSTS()
+        self.waf = FakeWAF()
         self.clients: list[tuple[str, str | None]] = []
 
     def client(self, service_name: str, region_name: str | None = None):
@@ -122,6 +181,8 @@ class FakeSession:
             return self.cloudfront
         if service_name == "sts":
             return self.sts
+        if service_name == "wafv2":
+            return self.waf
         raise AssertionError(service_name)
 
 
@@ -184,6 +245,7 @@ def test_main_rejects_bad_arguments(
     assert deploy.main([]) == 2
     assert "Usage:" in capsys.readouterr().err
     assert deploy.main([str(tmp_path / "missing")]) == 2
+    assert deploy.main(["--no-waf", str(tmp_path)]) == 2
 
 
 def test_empty_folder_stops_before_aws(
@@ -233,6 +295,8 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
     assert behavior["ViewerProtocolPolicy"] == "redirect-to-https"
     assert dist["Config"]["ViewerCertificate"]["CloudFrontDefaultCertificate"] is True
     assert dist["Config"]["DefaultRootObject"] == "index.html"
+    assert "WebACLId" not in dist["Config"]
+    assert "wafv2" not in {name for name, _region in session.clients}
     _bucket, policy = session.s3.policies[0]
     assert f"arn:aws:cloudfront::123456789012:distribution/{dist['Id']}" in policy
     assert session.cloudfront.invalidations == []
@@ -252,6 +316,99 @@ def test_monthly_cost_estimate() -> None:
     )
 
 
+def test_waf_creates_acl_and_sets_distribution(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=True)
+
+    created = session.waf.created[0]
+    _assert_api_shape("wafv2", "CreateWebACL", created)
+    assert created["Scope"] == "CLOUDFRONT"
+    assert created["DefaultAction"] == {"Allow": {}}
+    statement = created["Rules"][0]["Statement"]["ManagedRuleGroupStatement"]
+    assert statement == {"VendorName": "AWS", "Name": deploy.MANAGED_RULE_GROUP}
+    arn = next(iter(session.waf.acls.values()))["ARN"]
+    dist = next(iter(session.cloudfront.distributions.values()))
+    assert dist["Config"]["WebACLId"] == arn
+    assert session.cloudfront.updates == []
+    assert deploy.load_state(site)["web_acl_arn"] == arn
+    assert ("wafv2", "us-east-1") in session.clients
+
+
+def test_waf_reuses_acl(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=True)
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=True)
+
+    assert len(session.waf.created) == 1
+    assert session.cloudfront.updates == []
+
+
+def test_waf_updates_existing_distribution(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=True)
+
+    assert len(session.cloudfront.updates) == 1
+    dist_id, etag, config = session.cloudfront.updates[0]
+    arn = next(iter(session.waf.acls.values()))["ARN"]
+    assert config["WebACLId"] == arn
+    _assert_api_shape(
+        "cloudfront",
+        "UpdateDistribution",
+        {"DistributionConfig": config, "Id": dist_id, "IfMatch": etag},
+    )
+
+
+def test_saved_web_acl_missing_does_not_create_another(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    deploy.save_state(
+        site,
+        {
+            "region": "us-east-1",
+            "web_acl_name": "cloudease-missing",
+            "web_acl_id": "gone",
+        },
+    )
+    session = FakeSession()
+
+    with pytest.raises(deploy.DeployError, match="web ACL"):
+        deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=True)
+
+    assert session.waf.created == []
+
+
+def test_main_prints_waf_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+    seen: dict[str, bool] = {}
+
+    def fake_deploy(folder: Path, session=None, sleep=None, waf: bool = False) -> str:
+        seen["waf"] = waf
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+
+    assert deploy.main(["--waf", str(site)]) == 0
+    assert seen["waf"] is True
+    assert capsys.readouterr().out.splitlines() == [
+        "https://d111.cloudfront.net",
+        "WAF attached: AWSManagedRulesCommonRuleSet",
+        deploy.monthly_cost_line(),
+    ]
+
+
 def test_main_prints_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -259,7 +416,11 @@ def test_main_prints_url(
 ) -> None:
     site = _site(tmp_path)
 
-    monkeypatch.setattr(deploy, "deploy", lambda _folder: "https://d111.cloudfront.net")
+    monkeypatch.setattr(
+        deploy,
+        "deploy",
+        lambda _folder, **_kwargs: "https://d111.cloudfront.net",
+    )
 
     assert deploy.main([str(site)]) == 0
     assert capsys.readouterr().out.splitlines() == [

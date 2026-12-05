@@ -14,6 +14,7 @@ from botocore.exceptions import ClientError, NoCredentialsError
 
 STATE_NAME = ".cloudease.json"
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+MANAGED_RULE_GROUP = "AWSManagedRulesCommonRuleSet"
 # Price Class 100 list prices. The first 1 TB and 10 million requests each
 # month are free. S3 to CloudFront transfer is free and is not included.
 ASSUMED_TRANSFER_GB = 10
@@ -191,12 +192,71 @@ def origin_domain(bucket: str, region: str) -> str:
     return f"{bucket}.s3.{region}.amazonaws.com"
 
 
+def _waf_visibility(metric_name: str) -> dict[str, object]:
+    return {
+        "SampledRequestsEnabled": True,
+        "CloudWatchMetricsEnabled": True,
+        "MetricName": metric_name,
+    }
+
+
+def ensure_web_acl(waf, state: dict[str, str]) -> dict[str, str]:
+    name = state.get("web_acl_name")
+    acl_id = state.get("web_acl_id")
+    if name and acl_id:
+        try:
+            current = waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=acl_id)
+        except ClientError as exc:
+            if _error_code(exc) in {"WAFNonexistentItemException", "404"}:
+                raise DeployError(
+                    "Saved web ACL was not found. "
+                    "Delete .cloudease.json in the site folder to start over."
+                ) from exc
+            raise
+        acl = current["WebACL"]
+        return {
+            "web_acl_name": acl["Name"],
+            "web_acl_id": acl["Id"],
+            "web_acl_arn": acl["ARN"],
+        }
+
+    created_name = f"cloudease-{secrets.token_hex(4)}"
+    created = waf.create_web_acl(
+        Name=created_name,
+        Scope="CLOUDFRONT",
+        DefaultAction={"Allow": {}},
+        Description="CloudEase CloudFront web ACL",
+        Rules=[
+            {
+                "Name": MANAGED_RULE_GROUP,
+                "Priority": 0,
+                "Statement": {
+                    "ManagedRuleGroupStatement": {
+                        "VendorName": "AWS",
+                        "Name": MANAGED_RULE_GROUP,
+                    }
+                },
+                "OverrideAction": {"None": {}},
+                "VisibilityConfig": _waf_visibility("cloudeaseCommonRules"),
+            }
+        ],
+        VisibilityConfig=_waf_visibility("cloudeaseWebAcl"),
+    )
+    summary = created["Summary"]
+    return {
+        "web_acl_name": summary["Name"],
+        "web_acl_id": summary["Id"],
+        "web_acl_arn": summary["ARN"],
+    }
+
+
 def ensure_distribution(
     cloudfront,
     distribution_id: str | None,
     bucket: str,
     region: str,
     oac_id: str,
+    web_acl_arn: str | None = None,
 ) -> tuple[str, str, bool]:
     """Return distribution id, domain name, and whether an existing one was reused."""
     if distribution_id:
@@ -213,40 +273,54 @@ def ensure_distribution(
         return distribution["Id"], distribution["DomainName"], True
 
     origin_id = "s3-origin"
-    created = cloudfront.create_distribution(
-        DistributionConfig={
-            "CallerReference": f"cloudease-{secrets.token_hex(8)}",
-            "Comment": "CloudEase static site",
-            "Enabled": True,
-            "DefaultRootObject": "index.html",
-            "PriceClass": "PriceClass_100",
-            "Origins": {
-                "Quantity": 1,
-                "Items": [
-                    {
-                        "Id": origin_id,
-                        "DomainName": origin_domain(bucket, region),
-                        "OriginAccessControlId": oac_id,
-                        "S3OriginConfig": {"OriginAccessIdentity": ""},
-                    }
-                ],
+    config: dict[str, object] = {
+        "CallerReference": f"cloudease-{secrets.token_hex(8)}",
+        "Comment": "CloudEase static site",
+        "Enabled": True,
+        "DefaultRootObject": "index.html",
+        "PriceClass": "PriceClass_100",
+        "Origins": {
+            "Quantity": 1,
+            "Items": [
+                {
+                    "Id": origin_id,
+                    "DomainName": origin_domain(bucket, region),
+                    "OriginAccessControlId": oac_id,
+                    "S3OriginConfig": {"OriginAccessIdentity": ""},
+                }
+            ],
+        },
+        "DefaultCacheBehavior": {
+            "TargetOriginId": origin_id,
+            "ViewerProtocolPolicy": "redirect-to-https",
+            "AllowedMethods": {
+                "Quantity": 2,
+                "Items": ["GET", "HEAD"],
+                "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
             },
-            "DefaultCacheBehavior": {
-                "TargetOriginId": origin_id,
-                "ViewerProtocolPolicy": "redirect-to-https",
-                "AllowedMethods": {
-                    "Quantity": 2,
-                    "Items": ["GET", "HEAD"],
-                    "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
-                },
-                "Compress": True,
-                "CachePolicyId": CACHE_POLICY_CACHING_OPTIMIZED,
-            },
-            "ViewerCertificate": {"CloudFrontDefaultCertificate": True},
-        }
-    )
+            "Compress": True,
+            "CachePolicyId": CACHE_POLICY_CACHING_OPTIMIZED,
+        },
+        "ViewerCertificate": {"CloudFrontDefaultCertificate": True},
+    }
+    if web_acl_arn:
+        config["WebACLId"] = web_acl_arn
+    created = cloudfront.create_distribution(DistributionConfig=config)
     distribution = created["Distribution"]
     return distribution["Id"], distribution["DomainName"], False
+
+
+def attach_web_acl(cloudfront, distribution_id: str, web_acl_arn: str) -> None:
+    current = cloudfront.get_distribution_config(Id=distribution_id)
+    config = current["DistributionConfig"]
+    if config.get("WebACLId") == web_acl_arn:
+        return
+    config["WebACLId"] = web_acl_arn
+    cloudfront.update_distribution(
+        DistributionConfig=config,
+        Id=distribution_id,
+        IfMatch=current["ETag"],
+    )
 
 
 def put_bucket_policy(s3, bucket: str, account_id: str, distribution_id: str) -> None:
@@ -318,7 +392,12 @@ def invalidate_and_wait(
         sleep(POLL_SECONDS)
 
 
-def deploy(folder: Path, session: boto3.Session | None = None, sleep=time.sleep) -> str:
+def deploy(
+    folder: Path,
+    session: boto3.Session | None = None,
+    sleep=time.sleep,
+    waf: bool = False,
+) -> str:
     root = folder.resolve()
     if not root.is_dir():
         raise DeployError(f"Not a directory: {folder}")
@@ -344,18 +423,28 @@ def deploy(folder: Path, session: boto3.Session | None = None, sleep=time.sleep)
     state["oac_id"] = oac_id
     save_state(root, state)
 
+    web_acl_arn = None
+    if waf:
+        waf_client = session.client("wafv2", region_name="us-east-1")
+        state.update(ensure_web_acl(waf_client, state))
+        save_state(root, state)
+        web_acl_arn = state["web_acl_arn"]
+
     distribution_id, domain, reused = ensure_distribution(
         cloudfront,
         state.get("distribution_id"),
         bucket,
         region,
         oac_id,
+        web_acl_arn,
     )
     state["distribution_id"] = distribution_id
     save_state(root, state)
 
     account_id = sts.get_caller_identity()["Account"]
     put_bucket_policy(s3, bucket, account_id, distribution_id)
+    if waf and reused and web_acl_arn:
+        attach_web_acl(cloudfront, distribution_id, web_acl_arn)
     wait_until_deployed(cloudfront, distribution_id, sleep=sleep)
     if reused:
         invalidate_and_wait(cloudfront, distribution_id, sleep=sleep)
@@ -385,17 +474,33 @@ def monthly_cost_line() -> str:
     )
 
 
+def parse_cli(args: list[str]) -> tuple[Path, bool] | None:
+    waf = False
+    paths: list[str] = []
+    for arg in args:
+        if arg == "--waf":
+            waf = True
+        elif arg.startswith("-"):
+            return None
+        else:
+            paths.append(arg)
+    if len(paths) != 1:
+        return None
+    return Path(paths[0]), waf
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print("Usage: python deploy.py /path/to/folder", file=sys.stderr)
+    parsed = parse_cli(args)
+    if parsed is None:
+        print("Usage: python deploy.py /path/to/folder [--waf]", file=sys.stderr)
         return 2
-    folder = Path(args[0])
+    folder, waf = parsed
     if not folder.is_dir():
         print(f"Not a directory: {folder}", file=sys.stderr)
         return 2
     try:
-        url = deploy(folder)
+        url = deploy(folder, waf=waf)
     except NoCredentialsError:
         print(
             "No AWS credentials found. Configure them with `aws configure` "
@@ -407,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 1
     print(url)
+    if waf:
+        print(f"WAF attached: {MANAGED_RULE_GROUP}")
     print(monthly_cost_line())
     return 0
 
