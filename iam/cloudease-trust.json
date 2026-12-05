@@ -5,7 +5,7 @@
       "Sid": "CloudEaseControlPlane",
       "Effect": "Allow",
       "Principal": {
-        "AWS": "arn:aws:iam::111111111111:root"
+        "AWS": "arn:aws:iam::REPLACE_WITH_CLOUDEASE_ACCOUNT_ID:root"
       },
       "Action": "sts:AssumeRole",
       "Condition": {
