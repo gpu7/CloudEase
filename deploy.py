@@ -22,6 +22,19 @@ from urllib.parse import parse_qs
 import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 
+from accounts import (
+    AccountError,
+    AccountStore,
+    SavedRole,
+    account_page,
+    clear_cookie_header,
+    cookie_token,
+    default_db_path,
+    login_page,
+    register_page,
+    set_cookie_header,
+)
+
 STATE_NAME = ".cloudease.json"
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
 MANAGED_RULE_GROUP = "AWSManagedRulesCommonRuleSet"
@@ -785,6 +798,9 @@ def form_page(
     cost: str | None = None,
     role_arn: str = "",
     external_id: str = "",
+    username: str = "",
+    roles: list[SavedRole] | None = None,
+    saved_role: str = "",
 ) -> str:
     checked = " checked" if waf else ""
     summary = ""
@@ -797,17 +813,39 @@ def form_page(
         result_html = f"<pre>{html.escape(result)}</pre>"
     role_value = html.escape(role_arn, quote=True)
     external_value = html.escape(external_id, quote=True)
+    if username:
+        nav = (
+            f"<p>Logged in as {html.escape(username)}. "
+            '<a href="/account">Account</a></p>\n'
+            '<form method="post" action="/logout">'
+            '<button type="submit">Log out</button></form>\n'
+        )
+        options = ['<option value="">Use the role fields below</option>']
+        for role in roles or []:
+            selected = " selected" if saved_role == str(role.id) else ""
+            label = html.escape(role.name)
+            options.append(f'<option value="{role.id}"{selected}>{label}</option>')
+        saved_html = (
+            '<p><label>Saved role <select name="saved_role">'
+            + "".join(options)
+            + "</select></label></p>\n"
+        )
+    else:
+        nav = '<p><a href="/register">Register</a> <a href="/login">Log in</a></p>\n'
+        saved_html = ""
+    folder_value = html.escape(folder, quote=True)
+    domain_value = html.escape(domain, quote=True)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>CloudEase</title></head>
 <body>
 <h1>CloudEase</h1>
-<form method="post" action="/" autocomplete="off">
-<p><label>Folder <input name="folder" value="{html.escape(folder, quote=True)}" required></label></p>
-<p><label>Role ARN <input name="role_arn" value="{role_value}" autocomplete="off"></label></p>
+{nav}<form method="post" action="/" autocomplete="off">
+<p><label>Folder <input name="folder" value="{folder_value}" required></label></p>
+{saved_html}<p><label>Role ARN <input name="role_arn" value="{role_value}" autocomplete="off"></label></p>
 <p><label>External ID <input name="external_id" value="{external_value}" autocomplete="off"></label></p>
 <p><label><input type="checkbox" name="waf" value="1"{checked}> WAF</label></p>
-<p><label>Domain <input name="domain" value="{html.escape(domain, quote=True)}" autocomplete="off"></label></p>
+<p><label>Domain <input name="domain" value="{domain_value}" autocomplete="off"></label></p>
 <p><button type="submit">Deploy</button></p>
 </form>
 {summary}{result_html}
@@ -821,14 +859,25 @@ def _form_field(fields: dict[str, list[str]], name: str) -> str:
     return values[0].strip()
 
 
-def form_response(method: str, body: str) -> tuple[int, str]:
+def form_response(
+    method: str,
+    body: str,
+    *,
+    user_id: int | None = None,
+    username: str = "",
+    store: AccountStore | None = None,
+) -> tuple[int, str]:
+    roles: list[SavedRole] | None = None
+    if store is not None and user_id is not None:
+        roles = store.list_roles(user_id)
     if method != "POST":
-        return 200, form_page()
+        return 200, form_page(username=username, roles=roles)
     fields = parse_qs(body, keep_blank_values=True)
     raw_folder = _form_field(fields, "folder")
     domain = _form_field(fields, "domain")
     role_arn = _form_field(fields, "role_arn")
     external_id = _form_field(fields, "external_id")
+    saved_role = _form_field(fields, "saved_role")
     waf = "waf" in fields
 
     def page(
@@ -846,6 +895,9 @@ def form_response(method: str, body: str) -> tuple[int, str]:
             cost=found_cost,
             role_arn=role_arn,
             external_id=external_id,
+            username=username,
+            roles=roles,
+            saved_role=saved_role,
         )
 
     if not raw_folder:
@@ -882,11 +934,27 @@ def form_response(method: str, body: str) -> tuple[int, str]:
             except DeployError as exc:
                 return 400, page(str(exc))
         parsed_role: str | None = None
-        if role_arn:
+        parsed_external: str | None = None
+        if saved_role:
+            saved = None
+            if store is not None and user_id is not None:
+                try:
+                    saved = store.get_role(user_id, int(saved_role))
+                except ValueError:
+                    saved = None
+            if saved is None:
+                return 400, page("Saved role was not found.")
+            try:
+                parsed_role = normalize_role_arn(saved.role_arn)
+            except DeployError as exc:
+                return 400, page(str(exc))
+            parsed_external = saved.external_id or None
+        elif role_arn:
             try:
                 parsed_role = normalize_role_arn(role_arn)
             except DeployError as exc:
                 return 400, page(str(exc))
+            parsed_external = external_id or None
         elif external_id:
             return 400, page("External ID requires a role ARN.")
         if not _deploy_lock.acquire(blocking=False):
@@ -900,7 +968,7 @@ def form_response(method: str, body: str) -> tuple[int, str]:
                         waf=waf,
                         domain=parsed_domain,
                         role_arn=parsed_role,
-                        external_id=external_id or None,
+                        external_id=parsed_external,
                     )
                 except (NoCredentialsError, DeployError, ClientError) as exc:
                     _print_failure(exc)
@@ -915,6 +983,9 @@ def form_response(method: str, body: str) -> tuple[int, str]:
             found_url, found_cost = (None, None)
             if code == 0:
                 found_url, found_cost = _outcome_lines(text)
+                if found_url and user_id is not None and store is not None:
+                    site_name = fullpath.rstrip(os.sep).rsplit(os.sep, 1)[-1]
+                    store.record_deploy(user_id, site_name or "site", found_url)
             return status, page(text, found_url=found_url, found_cost=found_cost)
         finally:
             _deploy_lock.release()
@@ -926,20 +997,177 @@ def form_response(method: str, body: str) -> tuple[int, str]:
     )
 
 
+def _route(path: str) -> str:
+    route = path.split("?", 1)[0]
+    if len(route) > 1:
+        route = route.rstrip("/")
+    return route or "/"
+
+
+def _see_other(
+    location: str, cookie: str | None = None
+) -> tuple[int, str, list[tuple[str, str]]]:
+    headers = [("Location", location)]
+    if cookie is not None:
+        headers.append(("Set-Cookie", cookie))
+    return 303, "", headers
+
+
+def _missing_page() -> str:
+    return (
+        "<!DOCTYPE html><html><body><p>Not found.</p>"
+        '<p><a href="/">CloudEase</a></p></body></html>'
+    )
+
+
+def _render_account(
+    store: AccountStore,
+    user_id: int,
+    username: str,
+    message: str = "",
+    *,
+    role_name: str = "",
+    role_arn: str = "",
+    external_id: str = "",
+) -> str:
+    return account_page(
+        username,
+        store.list_roles(user_id),
+        store.list_deploys(user_id),
+        message,
+        role_name=role_name,
+        role_arn=role_arn,
+        external_id=external_id,
+    )
+
+
+def _register(
+    method: str, body: str, store: AccountStore
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return 200, register_page(), []
+    fields = parse_qs(body, keep_blank_values=True)
+    username = _form_field(fields, "username")
+    password = _form_field(fields, "password")
+    confirm = _form_field(fields, "confirm")
+    try:
+        token = store.register(username, password, confirm)
+    except AccountError as exc:
+        return 400, register_page(str(exc), username), []
+    return _see_other("/account", set_cookie_header(token))
+
+
+def _login(
+    method: str, body: str, store: AccountStore
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return 200, login_page(), []
+    fields = parse_qs(body, keep_blank_values=True)
+    username = _form_field(fields, "username")
+    password = _form_field(fields, "password")
+    try:
+        token = store.login(username, password)
+    except AccountError as exc:
+        return 400, login_page(str(exc), username), []
+    return _see_other("/account", set_cookie_header(token))
+
+
+def _account(
+    method: str,
+    body: str,
+    store: AccountStore,
+    user_id: int | None,
+    username: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if user_id is None:
+        return 200, login_page("Log in to see your account."), []
+    if method != "POST":
+        return 200, _render_account(store, user_id, username), []
+    fields = parse_qs(body, keep_blank_values=True)
+    name = _form_field(fields, "name")
+    role_arn = _form_field(fields, "role_arn")
+    external_id = _form_field(fields, "external_id")
+    try:
+        parsed = normalize_role_arn(role_arn)
+        store.add_role(user_id, name, parsed, external_id)
+    except (AccountError, DeployError) as exc:
+        return (
+            400,
+            _render_account(
+                store,
+                user_id,
+                username,
+                str(exc),
+                role_name=name,
+                role_arn=role_arn,
+                external_id=external_id,
+            ),
+            [],
+        )
+    return _see_other("/account")
+
+
+def _logout(
+    method: str, token: str, store: AccountStore
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return 404, _missing_page(), []
+    store.logout(token)
+    return _see_other("/login", clear_cookie_header())
+
+
+def ui_request(
+    method: str,
+    path: str,
+    body: str,
+    cookie_header: str | None,
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    """Handle one local-form request, including account pages."""
+    route = _route(path)
+    token = cookie_token(cookie_header)
+    user = store.user_for_token(token)
+    user_id = user[0] if user else None
+    username = user[1] if user else ""
+    if route == "/":
+        status, page = form_response(
+            method,
+            body,
+            user_id=user_id,
+            username=username,
+            store=store,
+        )
+        return status, page, []
+    if route == "/register":
+        return _register(method, body, store)
+    if route == "/login":
+        return _login(method, body, store)
+    if route == "/account":
+        return _account(method, body, store, user_id, username)
+    if route == "/logout":
+        return _logout(method, token, store)
+    return 404, _missing_page(), []
+
+
 class _FormServer(ThreadingHTTPServer):
     """Local form server that does not outlive Ctrl+C or share its port."""
 
     daemon_threads = True
     allow_reuse_address = False
     block_on_close = False
+    accounts: AccountStore | None = None
 
 
-def make_server(host: str = UI_HOST, port: int = UI_PORT) -> _FormServer:
+def make_server(
+    host: str = UI_HOST,
+    port: int = UI_PORT,
+    accounts: AccountStore | None = None,
+) -> _FormServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
 
         def do_GET(self) -> None:
-            self._respond(*form_response("GET", ""))
+            self._dispatch("GET", "")
 
         def do_POST(self) -> None:
             try:
@@ -958,7 +1186,27 @@ def make_server(host: str = UI_HOST, port: int = UI_PORT) -> _FormServer:
                 self.send_response_only(100)
                 self.end_headers()
             body = self.rfile.read(length).decode("utf-8", "replace")
-            self._respond(*form_response("POST", body))
+            self._dispatch("POST", body)
+
+        def _store(self) -> AccountStore:
+            current = getattr(self.server, "accounts", None)
+            if current is None:
+                current = AccountStore(default_db_path())
+                self.server.accounts = current
+            return current
+
+        def _dispatch(self, method: str, body: str) -> None:
+            # Anonymous deploy stays on the old path and does not open the
+            # account file. Account pages and a session cookie do.
+            token = cookie_token(self.headers.get("Cookie"))
+            if _route(self.path) == "/" and not token:
+                self._respond(*form_response(method, body))
+                return
+            self._respond(
+                *ui_request(
+                    method, self.path, body, self.headers.get("Cookie"), self._store()
+                )
+            )
 
         def _content_length(self) -> int:
             raw = self.headers.get("Content-Length", "0")
@@ -966,9 +1214,16 @@ def make_server(host: str = UI_HOST, port: int = UI_PORT) -> _FormServer:
                 return 0
             return int(raw)
 
-        def _respond(self, status: int, page: str) -> None:
+        def _respond(
+            self,
+            status: int,
+            page: str,
+            headers: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+        ) -> None:
             data = page.encode()
             self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
@@ -980,7 +1235,9 @@ def make_server(host: str = UI_HOST, port: int = UI_PORT) -> _FormServer:
             # real terminal so a POST is visible while a deploy is running.
             print(fmt % args, file=sys.__stderr__)
 
-    return _FormServer((host, port), Handler)
+    server = _FormServer((host, port), Handler)
+    server.accounts = accounts
+    return server
 
 
 def serve_ui(host: str = UI_HOST, port: int = UI_PORT) -> None:

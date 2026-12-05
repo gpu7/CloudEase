@@ -1,0 +1,400 @@
+"""Local usernames, saved roles, and deploy history for the CloudEase form."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import re
+import secrets
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+COOKIE_NAME = "cloudease"
+MIN_PASSWORD = 8
+_USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
+_LOGIN_FAILED = "Unknown username or password."
+_REGISTER_FAILED = "Could not register that username."
+
+
+class AccountError(Exception):
+    """A registration, login, or saved-role request that should be shown."""
+
+
+@dataclass(frozen=True)
+class SavedRole:
+    id: int
+    name: str
+    role_arn: str
+    external_id: str
+
+
+@dataclass(frozen=True)
+class DeployRecord:
+    site_name: str
+    url: str
+    deployed_at: str
+
+
+def default_db_path() -> Path:
+    root = Path.home() / ".cloudease"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / "accounts.sqlite"
+
+
+def cookie_token(header: str | None) -> str:
+    if not header:
+        return ""
+    for part in header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name == COOKIE_NAME:
+            return value
+    return ""
+
+
+def set_cookie_header(token: str) -> str:
+    return f"{COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax"
+
+
+def clear_cookie_header() -> str:
+    return f"{COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
+
+
+def _hash_password(password: str, salt: bytes) -> str:
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return digest.hex()
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _normalize_username(value: str) -> str:
+    name = value.strip().lower()
+    if _USERNAME.fullmatch(name) is None:
+        raise AccountError("Username must be 1 to 64 letters, numbers, or . _ @ + -.")
+    return name
+
+
+def _password_matches(password: str, salt_hex: str, expected: str) -> bool:
+    try:
+        digest = _hash_password(password, bytes.fromhex(salt_hex))
+    except ValueError:
+        return False
+    if len(digest) != len(expected):
+        return False
+    return hmac.compare_digest(digest, expected)
+
+
+class AccountStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    salt TEXT NOT NULL,
+                    password_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS roles (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    role_arn TEXT NOT NULL,
+                    external_id TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS deploys (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    site_name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    deployed_at TEXT NOT NULL
+                );
+                """
+            )
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def register(self, username: str, password: str, confirm: str) -> str:
+        name = _normalize_username(username)
+        if password != confirm:
+            raise AccountError("Those passwords do not match.")
+        if len(password) < MIN_PASSWORD:
+            raise AccountError("Password must be at least 8 characters.")
+        salt = secrets.token_bytes(16)
+        digest = _hash_password(password, salt)
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
+                    (name, salt.hex(), digest),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise AccountError(_REGISTER_FAILED) from exc
+        return self.login(name, password)
+
+    def login(self, username: str, password: str) -> str:
+        try:
+            name = _normalize_username(username)
+        except AccountError:
+            raise AccountError(_LOGIN_FAILED) from None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, salt, password_hash FROM users WHERE username = ?",
+                (name,),
+            ).fetchone()
+        if row is None or not _password_matches(
+            password, str(row["salt"]), str(row["password_hash"])
+        ):
+            raise AccountError(_LOGIN_FAILED)
+        token = secrets.token_urlsafe(32)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id) VALUES (?, ?)",
+                (_token_hash(token), int(row["id"])),
+            )
+        return token
+
+    def logout(self, token: str) -> None:
+        if not token:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ?",
+                (_token_hash(token),),
+            )
+
+    def user_for_token(self, token: str) -> tuple[int, str] | None:
+        if not token:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT users.id AS id, users.username AS username
+                FROM sessions
+                JOIN users ON users.id = sessions.user_id
+                WHERE sessions.token_hash = ?
+                """,
+                (_token_hash(token),),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["id"]), str(row["username"])
+
+    def add_role(self, user_id: int, name: str, role_arn: str, external_id: str) -> int:
+        label = name.strip()
+        if not label or len(label) > 64:
+            raise AccountError("Role name must be 1 to 64 characters.")
+        if len(external_id) > 1224:
+            raise AccountError("External ID is too long.")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO roles (user_id, name, role_arn, external_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, label, role_arn, external_id),
+            )
+            role_id = cursor.lastrowid
+        if role_id is None:
+            raise AccountError("Could not save that role.")
+        return int(role_id)
+
+    def list_roles(self, user_id: int) -> list[SavedRole]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name, role_arn, external_id
+                FROM roles
+                WHERE user_id = ?
+                ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+        return [
+            SavedRole(
+                int(row["id"]),
+                str(row["name"]),
+                str(row["role_arn"]),
+                str(row["external_id"]),
+            )
+            for row in rows
+        ]
+
+    def get_role(self, user_id: int, role_id: int) -> SavedRole | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, name, role_arn, external_id
+                FROM roles
+                WHERE user_id = ? AND id = ?
+                """,
+                (user_id, role_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return SavedRole(
+            int(row["id"]),
+            str(row["name"]),
+            str(row["role_arn"]),
+            str(row["external_id"]),
+        )
+
+    def record_deploy(self, user_id: int, site_name: str, url: str) -> None:
+        when = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO deploys (user_id, site_name, url, deployed_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, site_name, url, when),
+            )
+
+    def list_deploys(self, user_id: int) -> list[DeployRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT site_name, url, deployed_at
+                FROM deploys
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT 20
+                """,
+                (user_id,),
+            ).fetchall()
+        return [
+            DeployRecord(
+                str(row["site_name"]), str(row["url"]), str(row["deployed_at"])
+            )
+            for row in rows
+        ]
+
+
+def _page(title: str, body: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{html.escape(title)}</title></head>
+<body>
+<p><a href="/">CloudEase</a></p>
+{body}
+</body>
+</html>
+"""
+
+
+def login_page(message: str = "", username: str = "") -> str:
+    note = f"<p>{html.escape(message)}</p>" if message else ""
+    value = html.escape(username, quote=True)
+    return _page(
+        "Log in",
+        f"""{note}
+<form method="post" action="/login" autocomplete="off">
+<p><label>Username <input name="username" value="{value}" autocomplete="off"></label></p>
+<p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
+<p><button type="submit">Log in</button></p>
+</form>
+<p><a href="/register">Register</a></p>
+""",
+    )
+
+
+def register_page(message: str = "", username: str = "") -> str:
+    note = f"<p>{html.escape(message)}</p>" if message else ""
+    value = html.escape(username, quote=True)
+    return _page(
+        "Register",
+        f"""{note}
+<form method="post" action="/register" autocomplete="off">
+<p><label>Username <input name="username" value="{value}" autocomplete="off"></label></p>
+<p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
+<p><label>Repeat password <input type="password" name="confirm" autocomplete="off"></label></p>
+<p><button type="submit">Register</button></p>
+</form>
+<p><a href="/login">Log in</a></p>
+""",
+    )
+
+
+def _url_html(url: str) -> str:
+    safe = html.escape(url, quote=True)
+    if url.startswith("https://") and " " not in url:
+        return f'<a href="{safe}">{safe}</a>'
+    return safe
+
+
+def account_page(
+    username: str,
+    roles: list[SavedRole],
+    deploys: list[DeployRecord],
+    message: str = "",
+    *,
+    role_name: str = "",
+    role_arn: str = "",
+    external_id: str = "",
+) -> str:
+    note = f"<p>{html.escape(message)}</p>" if message else ""
+    role_rows = ""
+    if roles:
+        items = []
+        for role in roles:
+            items.append(
+                "<li>"
+                f"{html.escape(role.name)} "
+                f"{html.escape(role.role_arn)} "
+                f"{html.escape(role.external_id)}"
+                "</li>"
+            )
+        role_rows = '<ul id="roles">' + "".join(items) + "</ul>"
+    else:
+        role_rows = "<p>No saved roles yet.</p>"
+    deploy_rows = ""
+    if deploys:
+        items = []
+        for record in deploys:
+            items.append(
+                "<li>"
+                f'<span class="site">{html.escape(record.site_name)}</span> '
+                f"{_url_html(record.url)} "
+                f"<time>{html.escape(record.deployed_at)}</time>"
+                "</li>"
+            )
+        deploy_rows = '<ul id="deploys">' + "".join(items) + "</ul>"
+    else:
+        deploy_rows = "<p>No deploys yet.</p>"
+    return _page(
+        "Account",
+        f"""<p>Logged in as {html.escape(username)}.</p>
+{note}
+<h2>Saved roles</h2>
+{role_rows}
+<form method="post" action="/account" autocomplete="off">
+<p><label>Name <input name="name" value="{html.escape(role_name, quote=True)}" autocomplete="off"></label></p>
+<p><label>Role ARN <input name="role_arn" value="{html.escape(role_arn, quote=True)}" autocomplete="off"></label></p>
+<p><label>External ID <input name="external_id" value="{html.escape(external_id, quote=True)}" autocomplete="off"></label></p>
+<p><button type="submit">Save role</button></p>
+</form>
+<h2>Deploys</h2>
+{deploy_rows}
+<form method="post" action="/logout"><button type="submit">Log out</button></form>
+""",
+    )
