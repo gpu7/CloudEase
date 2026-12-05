@@ -23,15 +23,21 @@ import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 
 from accounts import (
+    CSRF_EXPIRED,
+    CSRF_FIELD,
     INACTIVE_MESSAGE,
+    PLAN_OVERRIDE_DENIED,
     AccountError,
     AccountStore,
     SavedRole,
     account_page,
     clear_cookie_header,
     cookie_token,
+    csrf_input,
+    csrf_valid,
     default_db_path,
     login_page,
+    plan_override_enabled,
     register_page,
     set_cookie_header,
 )
@@ -1013,6 +1019,7 @@ def form_page(
     roles: list[SavedRole] | None = None,
     saved_role: str = "",
     blocked: bool = False,
+    session_token: str = "",
 ) -> str:
     checked = " checked" if waf else ""
     summary = ""
@@ -1025,11 +1032,12 @@ def form_page(
         result_html = f"<pre>{html.escape(result)}</pre>"
     role_value = html.escape(role_arn, quote=True)
     external_value = html.escape(external_id, quote=True)
+    csrf = csrf_input(session_token)
     if username:
         nav = (
             f"<p>Logged in as {html.escape(username)}. "
             '<a href="/account">Account</a></p>\n'
-            '<form method="post" action="/logout">'
+            f'<form method="post" action="/logout">{csrf}'
             '<button type="submit">Log out</button></form>\n'
         )
         options = ['<option value="">Use the role fields below</option>']
@@ -1059,6 +1067,7 @@ def form_page(
 <body>
 <h1>CloudEase</h1>
 {nav}<form method="post" action="/" autocomplete="off">
+{csrf}
 <p><label>Folder <input name="folder" value="{folder_value}" required></label></p>
 {saved_html}<p><label>Role ARN <input name="role_arn" value="{role_value}" autocomplete="off"></label></p>
 <p><label>External ID <input name="external_id" value="{external_value}" autocomplete="off"></label></p>
@@ -1084,6 +1093,7 @@ def form_response(
     user_id: int | None = None,
     username: str = "",
     store: AccountStore | None = None,
+    session_token: str = "",
 ) -> tuple[int, str]:
     roles: list[SavedRole] | None = None
     blocked = False
@@ -1091,7 +1101,12 @@ def form_response(
         roles = store.list_roles(user_id)
         blocked = not store.can_deploy(user_id)
     if method != "POST":
-        return 200, form_page(username=username, roles=roles, blocked=blocked)
+        return 200, form_page(
+            username=username,
+            roles=roles,
+            blocked=blocked,
+            session_token=session_token,
+        )
     fields = parse_qs(body, keep_blank_values=True)
     raw_folder = _form_field(fields, "folder")
     domain = _form_field(fields, "domain")
@@ -1119,8 +1134,11 @@ def form_response(
             roles=roles,
             saved_role=saved_role,
             blocked=blocked,
+            session_token=session_token,
         )
 
+    if not csrf_valid(session_token, _form_field(fields, CSRF_FIELD)):
+        return 403, page(CSRF_EXPIRED)
     if blocked:
         return 400, page(INACTIVE_MESSAGE)
     if not raw_folder:
@@ -1260,6 +1278,7 @@ def _render_account(
     role_name: str = "",
     role_arn: str = "",
     external_id: str = "",
+    session_token: str = "",
 ) -> str:
     return account_page(
         username,
@@ -1270,7 +1289,13 @@ def _render_account(
         role_arn=role_arn,
         external_id=external_id,
         plan=store.plan_for(user_id),
+        session_token=session_token,
+        allow_active=plan_override_enabled(),
     )
+
+
+def _csrf_ok(session_token: str, fields: dict[str, list[str]]) -> bool:
+    return csrf_valid(session_token, _form_field(fields, CSRF_FIELD))
 
 
 def _register(
@@ -1279,6 +1304,8 @@ def _register(
     if method != "POST":
         return 200, register_page(), []
     fields = parse_qs(body, keep_blank_values=True)
+    if not _csrf_ok("", fields):
+        return 403, register_page(CSRF_EXPIRED), []
     username = _form_field(fields, "username")
     password = _form_field(fields, "password")
     confirm = _form_field(fields, "confirm")
@@ -1295,6 +1322,8 @@ def _login(
     if method != "POST":
         return 200, login_page(), []
     fields = parse_qs(body, keep_blank_values=True)
+    if not _csrf_ok("", fields):
+        return 403, login_page(CSRF_EXPIRED), []
     username = _form_field(fields, "username")
     password = _form_field(fields, "password")
     try:
@@ -1310,12 +1339,33 @@ def _account(
     store: AccountStore,
     user_id: int | None,
     username: str,
+    session_token: str = "",
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if user_id is None:
+        if method == "POST":
+            fields = parse_qs(body, keep_blank_values=True)
+            if not _csrf_ok("", fields):
+                return 403, login_page(CSRF_EXPIRED), []
         return 200, login_page("Log in to see your account."), []
     if method != "POST":
-        return 200, _render_account(store, user_id, username), []
+        return (
+            200,
+            _render_account(store, user_id, username, session_token=session_token),
+            [],
+        )
     fields = parse_qs(body, keep_blank_values=True)
+    if not _csrf_ok(session_token, fields):
+        return (
+            403,
+            _render_account(
+                store,
+                user_id,
+                username,
+                CSRF_EXPIRED,
+                session_token=session_token,
+            ),
+            [],
+        )
     name = _form_field(fields, "name")
     role_arn = _form_field(fields, "role_arn")
     external_id = _form_field(fields, "external_id")
@@ -1333,6 +1383,7 @@ def _account(
                 role_name=name,
                 role_arn=role_arn,
                 external_id=external_id,
+                session_token=session_token,
             ),
             [],
         )
@@ -1345,16 +1396,46 @@ def _plan(
     store: AccountStore,
     user_id: int | None,
     username: str,
+    session_token: str = "",
 ) -> tuple[int, str, list[tuple[str, str]]]:
-    if user_id is None:
-        return 200, login_page("Log in to see your account."), []
     if method != "POST":
         return 404, _missing_page(), []
     fields = parse_qs(body, keep_blank_values=True)
+    if user_id is None:
+        if not _csrf_ok("", fields):
+            return 403, login_page(CSRF_EXPIRED), []
+        return 200, login_page("Log in to see your account."), []
+    if not _csrf_ok(session_token, fields):
+        return (
+            403,
+            _render_account(
+                store, user_id, username, CSRF_EXPIRED, session_token=session_token
+            ),
+            [],
+        )
+    choice = _form_field(fields, "plan")
+    if choice == "active" and not plan_override_enabled():
+        return (
+            403,
+            _render_account(
+                store,
+                user_id,
+                username,
+                PLAN_OVERRIDE_DENIED,
+                session_token=session_token,
+            ),
+            [],
+        )
     try:
-        store.set_plan(user_id, _form_field(fields, "plan"))
+        store.set_plan(user_id, choice)
     except AccountError as exc:
-        return 400, _render_account(store, user_id, username, str(exc)), []
+        return (
+            400,
+            _render_account(
+                store, user_id, username, str(exc), session_token=session_token
+            ),
+            [],
+        )
     return _see_other("/account")
 
 
@@ -1364,17 +1445,29 @@ def redeploy_response(
     user_id: int | None,
     username: str,
     store: AccountStore,
+    session_token: str = "",
 ) -> tuple[int, str]:
     """Deploy one saved site again. The folder is checked in this function."""
+    fields = parse_qs(body, keep_blank_values=True)
+    if not _csrf_ok(session_token, fields):
+        if user_id is None:
+            return 403, login_page(CSRF_EXPIRED)
+        return (
+            403,
+            _render_account(
+                store, user_id, username, CSRF_EXPIRED, session_token=session_token
+            ),
+        )
     if user_id is None:
         return 200, login_page("Log in to see your account.")
 
     def show(message: str, status: int = 400) -> tuple[int, str]:
-        return status, _render_account(store, user_id, username, message)
+        return status, _render_account(
+            store, user_id, username, message, session_token=session_token
+        )
 
     if not store.can_deploy(user_id):
         return show(INACTIVE_MESSAGE)
-    fields = parse_qs(body, keep_blank_values=True)
     raw_id = _form_field(fields, "deploy_id")
     record = None
     try:
@@ -1462,15 +1555,27 @@ def destroy_response(
     user_id: int | None,
     username: str,
     store: AccountStore,
+    session_token: str = "",
 ) -> tuple[int, str]:
     """Remove one saved site. The folder is checked in this function."""
+    fields = parse_qs(body, keep_blank_values=True)
+    if not _csrf_ok(session_token, fields):
+        if user_id is None:
+            return 403, login_page(CSRF_EXPIRED)
+        return (
+            403,
+            _render_account(
+                store, user_id, username, CSRF_EXPIRED, session_token=session_token
+            ),
+        )
     if user_id is None:
         return 200, login_page("Log in to see your account.")
 
     def show(message: str, status: int = 400) -> tuple[int, str]:
-        return status, _render_account(store, user_id, username, message)
+        return status, _render_account(
+            store, user_id, username, message, session_token=session_token
+        )
 
-    fields = parse_qs(body, keep_blank_values=True)
     raw_id = _form_field(fields, "deploy_id")
     record = None
     try:
@@ -1538,10 +1643,20 @@ def destroy_response(
 
 
 def _logout(
-    method: str, token: str, store: AccountStore
+    method: str, body: str, token: str, store: AccountStore
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method != "POST":
         return 404, _missing_page(), []
+    fields = parse_qs(body, keep_blank_values=True)
+    if not _csrf_ok(token, fields):
+        user = store.user_for_token(token)
+        if user is None:
+            return 403, login_page(CSRF_EXPIRED), []
+        return (
+            403,
+            _render_account(store, user[0], user[1], CSRF_EXPIRED, session_token=token),
+            [],
+        )
     store.logout(token)
     return _see_other("/login", clear_cookie_header())
 
@@ -1566,6 +1681,7 @@ def ui_request(
             user_id=user_id,
             username=username,
             store=store,
+            session_token=token,
         )
         return status, page, []
     if route == "/register":
@@ -1573,23 +1689,31 @@ def ui_request(
     if route == "/login":
         return _login(method, body, store)
     if route == "/account":
-        return _account(method, body, store, user_id, username)
+        return _account(method, body, store, user_id, username, token)
     if route == "/plan":
-        return _plan(method, body, store, user_id, username)
+        return _plan(method, body, store, user_id, username, token)
     if route == "/logout":
-        return _logout(method, token, store)
+        return _logout(method, body, token, store)
     if route == "/redeploy":
         if method != "POST":
             return 404, _missing_page(), []
         status, page = redeploy_response(
-            body, user_id=user_id, username=username, store=store
+            body,
+            user_id=user_id,
+            username=username,
+            store=store,
+            session_token=token,
         )
         return status, page, []
     if route == "/destroy":
         if method != "POST":
             return 404, _missing_page(), []
         status, page = destroy_response(
-            body, user_id=user_id, username=username, store=store
+            body,
+            user_id=user_id,
+            username=username,
+            store=store,
+            session_token=token,
         )
         return status, page, []
     return 404, _missing_page(), []

@@ -12,7 +12,18 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.validate import ParamValidator
 
+import accounts
 import deploy
+
+
+def _body(fields: dict[str, str], session: str = "") -> str:
+    payload = dict(fields)
+    payload[accounts.CSRF_FIELD] = accounts.issue_csrf(session)
+    return urlencode(payload)
+
+
+def _csrf_from(page: str) -> str:
+    return page.split('name="csrf" value="', 1)[1].split('"', 1)[0]
 
 
 def _assert_api_shape(service: str, operation: str, params: dict) -> None:
@@ -1201,7 +1212,7 @@ def test_form_post_calls_deploy(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site), "waf": "1", "domain": "example.com"}),
+        _body({"folder": str(site), "waf": "1", "domain": "example.com"}),
     )
     folder = os.path.realpath(site)
     assert status == 200
@@ -1237,7 +1248,7 @@ def test_form_unchecked_skips_waf(
         return "https://d111.cloudfront.net"
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    status, page = deploy.form_response("POST", urlencode({"folder": str(site)}))
+    status, page = deploy.form_response("POST", _body({"folder": str(site)}))
     assert status == 200
     assert seen["waf"] is False
     assert 'name="waf" value="1"' in page
@@ -1262,7 +1273,7 @@ def test_form_post_passes_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
-        urlencode(
+        _body(
             {
                 "folder": str(site),
                 "role_arn": f"  {role}  ",
@@ -1297,9 +1308,7 @@ def test_form_rejects_bad_role_and_external_id_alone(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
-        urlencode(
-            {"folder": str(site), "role_arn": "not-an-arn", "external_id": "ext"}
-        ),
+        _body({"folder": str(site), "role_arn": "not-an-arn", "external_id": "ext"}),
     )
     assert status == 400
     assert "Role ARN" in page
@@ -1308,7 +1317,7 @@ def test_form_rejects_bad_role_and_external_id_alone(
 
     status, page = deploy.form_response(
         "POST",
-        urlencode({"folder": str(site), "external_id": "ext"}),
+        _body({"folder": str(site), "external_id": "ext"}),
     )
     assert status == 400
     assert "External ID requires a role ARN." in page
@@ -1325,7 +1334,7 @@ def test_form_rejects_folder_outside_home(
         raise AssertionError("deploy should not be called")
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    status, page = deploy.form_response("POST", urlencode({"folder": str(outside)}))
+    status, page = deploy.form_response("POST", _body({"folder": str(outside)}))
     assert status == 400
     assert "home directory" in page
     assert f"Entered: {outside}" in page
@@ -1340,7 +1349,7 @@ def test_form_post_without_folder_does_not_deploy(
         raise AssertionError("deploy should not be called")
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    status, page = deploy.form_response("POST", urlencode({"folder": "  "}))
+    status, page = deploy.form_response("POST", _body({"folder": "  "}))
     assert status == 400
     assert "Folder is required." in page
 
@@ -1355,7 +1364,7 @@ def test_form_rejects_missing_folder(
         raise AssertionError("deploy should not be called")
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    status, page = deploy.form_response("POST", urlencode({"folder": str(missing)}))
+    status, page = deploy.form_response("POST", _body({"folder": str(missing)}))
     assert status == 400
     assert f"No such folder: {os.path.realpath(missing)}" in page
     assert f"Entered: {missing}" in page
@@ -1370,7 +1379,7 @@ def test_form_rejects_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         raise AssertionError("deploy should not be called")
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    status, page = deploy.form_response("POST", urlencode({"folder": str(target)}))
+    status, page = deploy.form_response("POST", _body({"folder": str(target)}))
     assert status == 400
     assert f"Not a directory: {os.path.realpath(target)} is a file." in page
     assert f"Entered: {target}" in page
@@ -1386,7 +1395,7 @@ def test_form_explains_unresolvable_folder(monkeypatch: pytest.MonkeyPatch) -> N
         raise AssertionError("deploy should not be called")
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    status, page = deploy.form_response("POST", urlencode({"folder": "site"}))
+    status, page = deploy.form_response("POST", _body({"folder": "site"}))
     assert status == 400
     assert "Could not resolve" in page
     assert "site" in page
@@ -1404,7 +1413,7 @@ def test_form_second_post_is_accepted(
         return "https://d111.cloudfront.net"
 
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
-    body = urlencode({"folder": str(site)})
+    body = _body({"folder": str(site)})
     first, _page = deploy.form_response("POST", body)
     second, page = deploy.form_response("POST", body)
     assert first == 200
@@ -1424,7 +1433,7 @@ def test_form_rejects_overlapping_deploy(
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
     assert deploy._deploy_lock.acquire(blocking=False)
     try:
-        status, page = deploy.form_response("POST", urlencode({"folder": str(site)}))
+        status, page = deploy.form_response("POST", _body({"folder": str(site)}))
     finally:
         deploy._deploy_lock.release()
     assert status == 409
@@ -1449,7 +1458,7 @@ def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             page = response.read().decode()
             assert response.status == 200
         assert 'name="folder"' in page
-        data = urlencode({"folder": str(site), "domain": "example.com"}).encode()
+        data = _body({"folder": str(site), "domain": "example.com"}).encode()
         with urlopen(f"http://{host}:{port}/", data=data) as response:
             body = response.read().decode()
             assert response.status == 200
@@ -1457,7 +1466,7 @@ def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert pre.splitlines()[0] == f"ran {folder}"
         assert 'value="example.com"' in body
         try:
-            urlopen(f"http://{host}:{port}/", data=urlencode({"folder": ""}).encode())
+            urlopen(f"http://{host}:{port}/", data=_body({"folder": ""}).encode())
         except HTTPError as exc:
             assert exc.code == 400
         else:

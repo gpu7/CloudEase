@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import os
 import re
 import secrets
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +20,13 @@ COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
 TRIAL_DAYS = 7
 PLAN_PRICE = "$7/month"
+SESSION_HOURS = 24
+SESSION_HOURS_MAX = 168
+CSRF_FIELD = "csrf"
+CSRF_EXPIRED = "The form expired. Reload the page and try again."
+PLAN_OVERRIDE_DENIED = (
+    "Active is only available when the local plan override is turned on."
+)
 INACTIVE_MESSAGE = (
     "This account is inactive. Deploy and redeploy need a trial or active plan."
 )
@@ -58,9 +67,39 @@ class DeployRecord:
     external_id: str
 
 
+def session_hours() -> int:
+    raw = os.environ.get("CLOUDEASE_SESSION_HOURS", "").strip()
+    if not raw:
+        return SESSION_HOURS
+    try:
+        hours = int(raw)
+    except ValueError:
+        return SESSION_HOURS
+    if hours < 1 or hours > SESSION_HOURS_MAX:
+        return SESSION_HOURS
+    return hours
+
+
+def session_max_age() -> int:
+    return session_hours() * 3600
+
+
+def plan_override_enabled() -> bool:
+    value = os.environ.get("CLOUDEASE_PLAN_OVERRIDE", "").strip().lower()
+    return value in {"1", "true"}
+
+
+def _restrict(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        return
+
+
 def default_db_path() -> Path:
     root = Path.home() / ".cloudease"
     root.mkdir(parents=True, exist_ok=True)
+    _restrict(root, 0o700)
     return root / "accounts.sqlite"
 
 
@@ -75,7 +114,8 @@ def cookie_token(header: str | None) -> str:
 
 
 def set_cookie_header(token: str) -> str:
-    return f"{COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax"
+    age = session_max_age()
+    return f"{COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={age}"
 
 
 def clear_cookie_header() -> str:
@@ -89,6 +129,52 @@ def _hash_password(password: str, salt: bytes) -> str:
 
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+_CSRF_SECRET = secrets.token_bytes(32)
+
+
+def _csrf_scope(session_token: str) -> str:
+    if not session_token:
+        return "anon"
+    return _token_hash(session_token)
+
+
+def issue_csrf(session_token: str = "", now: float | None = None) -> str:
+    """Return a reusable form token bound to this session, or to anon."""
+    scope = _csrf_scope(session_token)
+    current = time.time() if now is None else now
+    expires = int(current) + session_max_age()
+    payload = f"{scope}.{expires}"
+    signature = hmac.new(_CSRF_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}"
+
+
+def csrf_valid(session_token: str, supplied: str, now: float | None = None) -> bool:
+    scope, first, rest = supplied.partition(".")
+    expires_raw, second, signature = rest.partition(".")
+    if not first or not second or not scope or not expires_raw or not signature:
+        return False
+    expected_scope = _csrf_scope(session_token)
+    if len(scope) != len(expected_scope) or not hmac.compare_digest(
+        scope, expected_scope
+    ):
+        return False
+    payload = f"{scope}.{expires_raw}"
+    expected = hmac.new(_CSRF_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    if len(signature) != len(expected) or not hmac.compare_digest(signature, expected):
+        return False
+    try:
+        expires = int(expires_raw)
+    except ValueError:
+        return False
+    current = int(time.time() if now is None else now)
+    return current < expires
+
+
+def csrf_input(session_token: str = "") -> str:
+    token = html.escape(issue_csrf(session_token), quote=True)
+    return f'<input type="hidden" name="{CSRF_FIELD}" value="{token}">'
 
 
 def _normalize_username(value: str) -> str:
@@ -112,6 +198,7 @@ class AccountStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        _restrict(self.path.parent, 0o700)
         with self._connect() as conn:
             conn.executescript(
                 """
@@ -125,7 +212,8 @@ class AccountStore:
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL
+                    user_id INTEGER NOT NULL,
+                    expires_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS roles (
                     id INTEGER PRIMARY KEY,
@@ -148,6 +236,7 @@ class AccountStore:
                 """
             )
             self._migrate(conn)
+        _restrict(self.path, 0o600)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -197,10 +286,15 @@ class AccountStore:
         ):
             raise AccountError(_LOGIN_FAILED)
         token = secrets.token_urlsafe(32)
+        expires = _session_expiry()
         with self._connect() as conn:
+            _delete_expired(conn)
             conn.execute(
-                "INSERT INTO sessions (token_hash, user_id) VALUES (?, ?)",
-                (_token_hash(token), int(row["id"])),
+                """
+                INSERT INTO sessions (token_hash, user_id, expires_at)
+                VALUES (?, ?, ?)
+                """,
+                (_token_hash(token), int(row["id"]), expires),
             )
         return token
 
@@ -216,7 +310,9 @@ class AccountStore:
     def user_for_token(self, token: str) -> tuple[int, str] | None:
         if not token:
             return None
+        digest = _token_hash(token)
         with self._connect() as conn:
+            _delete_expired(conn)
             row = conn.execute(
                 """
                 SELECT users.id AS id, users.username AS username
@@ -224,7 +320,7 @@ class AccountStore:
                 JOIN users ON users.id = sessions.user_id
                 WHERE sessions.token_hash = ?
                 """,
-                (_token_hash(token),),
+                (digest,),
             ).fetchone()
         if row is None:
             return None
@@ -338,6 +434,13 @@ class AccountStore:
         for name, declaration in user_additions:
             if name not in user_columns:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
+        session_columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")
+        }
+        if "expires_at" not in session_columns:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''"
+            )
         conn.execute(
             """
             UPDATE users
@@ -476,6 +579,7 @@ def login_page(message: str = "", username: str = "") -> str:
         "Log in",
         f"""{note}
 <form method="post" action="/login" autocomplete="off">
+{csrf_input()}
 <p><label>Username <input name="username" value="{value}" autocomplete="off"></label></p>
 <p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
 <p><button type="submit">Log in</button></p>
@@ -492,6 +596,7 @@ def register_page(message: str = "", username: str = "") -> str:
         "Register",
         f"""{note}
 <form method="post" action="/register" autocomplete="off">
+{csrf_input()}
 <p><label>Username <input name="username" value="{value}" autocomplete="off"></label></p>
 <p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
 <p><label>Repeat password <input type="password" name="confirm" autocomplete="off"></label></p>
@@ -504,6 +609,19 @@ def register_page(message: str = "", username: str = "") -> str:
 
 def _format_time(when: datetime) -> str:
     return when.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _session_expiry(when: datetime | None = None) -> str:
+    start = when or datetime.now(UTC)
+    return _format_time(start + timedelta(hours=session_hours()))
+
+
+def _delete_expired(conn: sqlite3.Connection, now: str | None = None) -> None:
+    stamp = now or _format_time(datetime.now(UTC))
+    conn.execute(
+        "DELETE FROM sessions WHERE expires_at = '' OR expires_at <= ?",
+        (stamp,),
+    )
 
 
 def _trial_end() -> str:
@@ -549,16 +667,33 @@ def account_page(
     role_arn: str = "",
     external_id: str = "",
     plan: Plan | None = None,
+    session_token: str = "",
+    allow_active: bool | None = None,
 ) -> str:
     note = f"<p>{html.escape(message)}</p>" if message else ""
     allow_deploy = plan is None or plan.status != "inactive"
+    if allow_active is None:
+        allow_active = plan_override_enabled()
+    csrf = csrf_input(session_token)
     plan_html = ""
     if plan is not None:
+        active_button = ""
+        if allow_active:
+            active_button = (
+                '<button type="submit" name="plan" value="active">Active</button> '
+            )
+            override_note = "<p>Plan override is on. Active does not charge a card.</p>"
+        else:
+            override_note = (
+                "<p>Active needs the local plan override. "
+                "Start the form with CLOUDEASE_PLAN_OVERRIDE=1.</p>"
+            )
         plan_html = (
             f'<h2>Plan</h2><p id="plan">{html.escape(plan_label(plan))}</p>'
-            '<form method="post" action="/plan">'
+            f"{override_note}"
+            f'<form method="post" action="/plan">{csrf}'
             '<p><button type="submit" name="plan" value="trial">Trial</button> '
-            '<button type="submit" name="plan" value="active">Active</button> '
+            f"{active_button}"
             '<button type="submit" name="plan" value="inactive">Inactive</button></p>'
             "</form>"
         )
@@ -567,11 +702,7 @@ def account_page(
         items = []
         for role in roles:
             items.append(
-                "<li>"
-                f"{html.escape(role.name)} "
-                f"{html.escape(role.role_arn)} "
-                f"{html.escape(role.external_id)}"
-                "</li>"
+                f"<li>{html.escape(role.name)} {html.escape(role.role_arn)}</li>"
             )
         role_rows = '<ul id="roles">' + "".join(items) + "</ul>"
     else:
@@ -585,10 +716,10 @@ def account_page(
             if record.folder:
                 disabled = "" if allow_deploy else " disabled"
                 button = (
-                    '<form method="post" action="/redeploy">'
+                    f'<form method="post" action="/redeploy">{csrf}'
                     f'<input type="hidden" name="deploy_id" value="{record.id}">'
                     f'<button type="submit"{disabled}>Redeploy</button></form>'
-                    '<form method="post" action="/destroy">'
+                    f'<form method="post" action="/destroy">{csrf}'
                     f'<input type="hidden" name="deploy_id" value="{record.id}">'
                     '<button type="submit">Destroy</button></form>'
                 )
@@ -613,6 +744,7 @@ def account_page(
 <h2>Saved roles</h2>
 {role_rows}
 <form method="post" action="/account" autocomplete="off">
+{csrf}
 <p><label>Name <input name="name" value="{html.escape(role_name, quote=True)}" autocomplete="off"></label></p>
 <p><label>Role ARN <input name="role_arn" value="{html.escape(role_arn, quote=True)}" autocomplete="off"></label></p>
 <p><label>External ID <input name="external_id" value="{html.escape(external_id, quote=True)}" autocomplete="off"></label></p>
@@ -620,6 +752,6 @@ def account_page(
 </form>
 <h2>Sites</h2>
 {deploy_rows}
-<form method="post" action="/logout"><button type="submit">Log out</button></form>
+<form method="post" action="/logout">{csrf}<button type="submit">Log out</button></form>
 """,
     )
