@@ -399,12 +399,28 @@ def test_main_rejects_bad_arguments(
         deploy.main(["--domain", "a.example", "--domain", "b.example", str(tmp_path)])
         == 2
     )
-    assert deploy.parse_cli(["--ui"]) == (None, False, None, True, None, None, False)
+    assert deploy.parse_cli(["--ui"]) == (
+        None,
+        False,
+        None,
+        True,
+        None,
+        None,
+        False,
+        False,
+    )
     assert deploy.main(["--destroy"]) == 2
     assert deploy.main(["--destroy", "--destroy", str(tmp_path)]) == 2
     assert deploy.main(["--destroy", "--ui"]) == 2
     assert deploy.main(["--destroy", "--no-waf", str(tmp_path)]) == 2
     assert deploy.main(["--destroy", "--domain", "example.com", str(tmp_path)]) == 2
+    assert deploy.main(["--status"]) == 2
+    assert deploy.main(["--status", "--status", str(tmp_path)]) == 2
+    assert deploy.main(["--status", "--ui"]) == 2
+    assert deploy.main(["--status", "--destroy", str(tmp_path)]) == 2
+    assert deploy.main(["--status", "--no-waf", str(tmp_path)]) == 2
+    assert deploy.main(["--status", "--waf", str(tmp_path)]) == 2
+    assert deploy.main(["--status", "--domain", "example.com", str(tmp_path)]) == 2
     assert deploy.main(["--ui", str(tmp_path)]) == 2
     assert deploy.main(["--ui", "--waf"]) == 2
     assert deploy.main(["--domain", "example.com", "--ui"]) == 2
@@ -421,15 +437,35 @@ def test_parse_role_flags() -> None:
     parsed = deploy.parse_cli(
         ["--role-arn", _ROLE_ARN, "--external-id", "ext-id", "site"]
     )
-    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id", False)
+    assert parsed == (
+        Path("site"),
+        True,
+        None,
+        False,
+        _ROLE_ARN,
+        "ext-id",
+        False,
+        False,
+    )
     parsed = deploy.parse_cli(
         [f"--role-arn={_ROLE_ARN}", "--external-id=ext-id", "--waf", "site"]
     )
-    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id", False)
+    assert parsed == (
+        Path("site"),
+        True,
+        None,
+        False,
+        _ROLE_ARN,
+        "ext-id",
+        False,
+        False,
+    )
     parsed = deploy.parse_cli(["--no-waf", "site"])
-    assert parsed == (Path("site"), False, None, False, None, None, False)
+    assert parsed == (Path("site"), False, None, False, None, None, False, False)
     parsed = deploy.parse_cli(["--destroy", "--role-arn", _ROLE_ARN, "site"])
-    assert parsed == (Path("site"), False, None, False, _ROLE_ARN, None, True)
+    assert parsed == (Path("site"), False, None, False, _ROLE_ARN, None, True, False)
+    parsed = deploy.parse_cli(["--status", "--role-arn", _ROLE_ARN, "site"])
+    assert parsed == (Path("site"), False, None, False, _ROLE_ARN, None, False, True)
     assert deploy.parse_cli(["--waf", "--no-waf", "site"]) is None
     path_arn = "arn:aws:iam::123456789012:role/team/CloudEaseDeploy"
     assert deploy.normalize_role_arn(path_arn) == path_arn
@@ -608,6 +644,11 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
     assert dist["Config"]["ViewerCertificate"]["CloudFrontDefaultCertificate"] is True
     assert "Aliases" not in dist["Config"]
     assert dist["Config"]["DefaultRootObject"] == "index.html"
+    errors = dist["Config"]["CustomErrorResponses"]["Items"]
+    assert [item["ErrorCode"] for item in errors] == [403, 404]
+    assert {item["ResponsePagePath"] for item in errors} == {"/index.html"}
+    assert {item["ResponseCode"] for item in errors} == {"200"}
+    assert {item["ErrorCachingMinTTL"] for item in errors} == {0}
     arn = next(iter(session.waf.acls.values()))["ARN"]
     assert dist["Config"]["WebACLId"] == arn
     service_names = {name for name, _region in session.clients}
@@ -791,7 +832,7 @@ def test_main_no_waf_skips_the_acl(
     ]
 
 
-def test_no_waf_does_not_create_or_remove_an_acl(tmp_path: Path) -> None:
+def test_no_waf_detaches_without_deleting_the_acl(tmp_path: Path) -> None:
     site = _site(tmp_path)
     (site / ".cloudease.json").unlink()
     session = FakeSession()
@@ -804,12 +845,190 @@ def test_no_waf_does_not_create_or_remove_an_acl(tmp_path: Path) -> None:
     deploy.deploy(site, session=session, sleep=lambda _seconds: None)
     assert len(session.waf.created) == 1
     assert len(session.cloudfront.updates) == 1
+    arn = next(iter(session.waf.acls.values()))["ARN"]
+    assert dist["Config"]["WebACLId"] == arn
 
     deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
-    dist = next(iter(session.cloudfront.distributions.values()))
-    assert dist["Config"]["WebACLId"]
+    assert dist["Config"]["WebACLId"] == ""
+    assert session.waf.deleted == []
+    assert session.waf.acls
+    assert len(session.cloudfront.updates) == 2
+    assert deploy.load_state(site)["web_acl_arn"] == arn
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
     assert len(session.waf.created) == 1
+    assert dist["Config"]["WebACLId"] == arn
+    assert len(session.cloudfront.updates) == 3
+
+
+def test_redeploy_adds_spa_errors_once(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    dist = next(iter(session.cloudfront.distributions.values()))
+    del dist["Config"]["CustomErrorResponses"]
+    session.cloudfront.updates.clear()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+
     assert len(session.cloudfront.updates) == 1
+    dist_id, etag, config = session.cloudfront.updates[0]
+    items = config["CustomErrorResponses"]["Items"]
+    assert [item["ErrorCode"] for item in items] == [403, 404]
+    assert config["CustomErrorResponses"]["Quantity"] == 2
+    _assert_api_shape(
+        "cloudfront",
+        "UpdateDistribution",
+        {"DistributionConfig": config, "Id": dist_id, "IfMatch": etag},
+    )
+    session.cloudfront.updates.clear()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    assert session.cloudfront.updates == []
+
+
+def test_status_reports_domain_alias_and_waf(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    dist = next(iter(session.cloudfront.distributions.values()))
+    uploads = len(session.s3.uploads)
+    updates = len(session.cloudfront.updates)
+    invalidations = len(session.cloudfront.invalidations)
+
+    report = deploy.show_status(site, session=session)
+
+    assert report == (
+        f"status Deployed\ndomain {dist['DomainName']}\nalias example.com\nwaf attached"
+    )
+    assert len(session.s3.uploads) == uploads
+    assert len(session.cloudfront.updates) == updates
+    assert len(session.cloudfront.invalidations) == invalidations
+
+    dist["Status"] = "InProgress"
+    dist["Config"]["WebACLId"] = ""
+    plain = deploy.show_status(site, session=session)
+    assert plain == (
+        "status InProgress\n"
+        f"domain {dist['DomainName']}\n"
+        "alias example.com\n"
+        "waf not attached"
+    )
+
+
+def test_status_without_waf_omits_the_alias(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    dist = next(iter(session.cloudfront.distributions.values()))
+
+    report = deploy.show_status(site, session=session)
+
+    assert report == (f"status Deployed\ndomain {dist['DomainName']}\nwaf not attached")
+    assert "alias" not in report
+
+
+def test_status_requires_a_saved_distribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+
+    def fail_session(*_args, **_kwargs):
+        raise AssertionError("boto3.Session should not be called")
+
+    monkeypatch.setattr(deploy.boto3, "Session", fail_session)
+    assert deploy.main(["--status", str(site)]) == 1
+    assert "No deployment state" in capsys.readouterr().err
+
+    deploy.save_state(site, {"region": "us-east-1", "distribution_id": "EGONE"})
+    session = FakeSession()
+    with pytest.raises(deploy.DeployError, match="not found"):
+        deploy.show_status(site, session=session)
+    assert session.clients == [("cloudfront", "us-east-1")]
+    assert session.cloudfront.updates == []
+    assert session.s3.created == []
+
+
+def test_status_uses_the_assumed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    caller = FakeSession()
+    assumed = FakeSession()
+    deploy.deploy(site, session=assumed, sleep=lambda _seconds: None)
+    seen: dict[str, object] = {}
+
+    def fake_assume(session, role_arn, external_id, region):
+        seen["session"] = session
+        seen["role_arn"] = role_arn
+        seen["external_id"] = external_id
+        seen["region"] = region
+        return assumed
+
+    monkeypatch.setattr(deploy, "assume_role", fake_assume)
+    before = assumed.clients.count(("cloudfront", "us-east-1"))
+    report = deploy.show_status(
+        site, session=caller, role_arn=_ROLE_ARN, external_id="ext-id"
+    )
+    assert seen == {
+        "session": caller,
+        "role_arn": _ROLE_ARN,
+        "external_id": "ext-id",
+        "region": "us-east-1",
+    }
+    assert caller.clients == []
+    assert assumed.clients.count(("cloudfront", "us-east-1")) == before + 1
+    assert report.endswith("waf attached")
+
+
+def test_main_prints_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+    seen: dict[str, object] = {}
+
+    def boom() -> Path:
+        raise AssertionError("account file should stay closed")
+
+    def fake_show(folder: Path, role_arn=None, external_id=None) -> str:
+        seen["folder"] = folder
+        seen["role_arn"] = role_arn
+        seen["external_id"] = external_id
+        return "status Deployed\ndomain d1.cloudfront.net\nwaf attached"
+
+    monkeypatch.setattr(deploy, "default_db_path", boom)
+    monkeypatch.setattr(deploy, "show_status", fake_show)
+    assert (
+        deploy.main(
+            [
+                "--status",
+                "--role-arn",
+                _ROLE_ARN,
+                "--external-id",
+                "ext-id",
+                str(site),
+            ]
+        )
+        == 0
+    )
+    assert seen == {
+        "folder": site,
+        "role_arn": _ROLE_ARN,
+        "external_id": "ext-id",
+    }
+    assert capsys.readouterr().out == (
+        "status Deployed\ndomain d1.cloudfront.net\nwaf attached\n"
+    )
 
 
 def test_second_deploy_reuses_bucket_and_invalidates(tmp_path: Path) -> None:
