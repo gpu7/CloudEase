@@ -15,7 +15,7 @@ python deploy.py --ui
 
 ## Local form
 
-`python deploy.py --ui` serves a form at <http://127.0.0.1:8765>. Enter the site folder, and optionally turn on WAF or set a domain. The folder must be inside your home directory. The command-line deploy can still use a folder anywhere on disk. The page stays loading until the deploy finishes, then shows the same output as the command. The form listens only on this machine and uses your AWS credentials. Do not forward the port. One deploy runs at a time.
+`python deploy.py --ui` serves a form at <http://127.0.0.1:8765>. Enter the site folder, and optionally turn on WAF or set a domain. The domain field starts empty. The folder must be inside your home directory. If a path is rejected, the page names the path you entered and the path it resolved to. The command-line deploy can still use a folder anywhere on disk. The page stays loading until the deploy finishes, then shows the CloudFront URL, the cost estimate, and the same output as the command. The form listens only on this machine and uses your AWS credentials. Do not forward the port. One deploy runs at a time. If port 8765 is already in use, the command exits so you can stop the other form.
 
 The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import html
 import json
@@ -38,6 +39,11 @@ POLL_SECONDS = 15
 DEPLOY_TIMEOUT_SECONDS = 30 * 60
 UI_HOST = "127.0.0.1"
 UI_PORT = 8765
+UI_MAX_BODY = 1_000_000
+_DEPLOY_BUSY = (
+    "A deploy is already running in this process. "
+    "Refreshing the page does not cancel it."
+)
 _deploy_lock = threading.Lock()
 SKIP_DIR_NAMES = {".git", "__pycache__"}
 SKIP_FILE_NAMES = {STATE_NAME, ".DS_Store"}
@@ -726,13 +732,32 @@ def _print_failure(exc: BaseException) -> None:
     print(exc, file=sys.stderr)
 
 
+def _outcome_lines(text: str) -> tuple[str | None, str | None]:
+    url = None
+    cost = None
+    for line in text.splitlines():
+        if url is None and line.startswith("https://") and " " not in line:
+            url = line
+        if cost is None and line.startswith("Estimated monthly cost:"):
+            cost = line
+    return url, cost
+
+
 def form_page(
     result: str | None = None,
     folder: str = "",
     waf: bool = False,
     domain: str = "",
+    *,
+    url: str | None = None,
+    cost: str | None = None,
 ) -> str:
     checked = " checked" if waf else ""
+    summary = ""
+    if url:
+        summary += f'<p id="url">{html.escape(url)}</p>\n'
+    if cost:
+        summary += f'<p id="cost">{html.escape(cost)}</p>\n'
     result_html = ""
     if result is not None:
         result_html = f"<pre>{html.escape(result)}</pre>"
@@ -741,13 +766,13 @@ def form_page(
 <head><meta charset="utf-8"><title>CloudEase</title></head>
 <body>
 <h1>CloudEase</h1>
-<form method="post" action="/">
+<form method="post" action="/" autocomplete="off">
 <p><label>Folder <input name="folder" value="{html.escape(folder, quote=True)}" required></label></p>
 <p><label><input type="checkbox" name="waf" value="1"{checked}> WAF</label></p>
-<p><label>Domain <input name="domain" value="{html.escape(domain, quote=True)}" placeholder="example.com"></label></p>
+<p><label>Domain <input name="domain" value="{html.escape(domain, quote=True)}" autocomplete="off"></label></p>
 <p><button type="submit">Deploy</button></p>
 </form>
-{result_html}
+{summary}{result_html}
 </body>
 </html>
 """
@@ -768,29 +793,46 @@ def form_response(method: str, body: str) -> tuple[int, str]:
     if not raw_folder:
         return 400, form_page("Folder is required.", raw_folder, waf, domain)
     if "\x00" in raw_folder:
-        return 400, form_page("Folder path is not valid.", raw_folder, waf, domain)
+        return 400, form_page(
+            "Folder path is not valid because it contains a null character. "
+            f"Entered: {raw_folder}",
+            raw_folder,
+            waf,
+            domain,
+        )
     try:
         # The form reads and uploads every file in the folder. Normalize first,
         # then keep the path under the home directory. The command line can
         # still deploy any folder; only this request is limited.
         fullpath = os.path.realpath(os.path.expanduser(raw_folder))
         home = os.path.realpath(Path.home())
-    except (OSError, RuntimeError, ValueError):
-        return 400, form_page("Folder path is not valid.", raw_folder, waf, domain)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return 400, form_page(
+            f"Could not resolve '{raw_folder}': {exc}",
+            raw_folder,
+            waf,
+            domain,
+        )
     prefix = home + os.sep
     if fullpath.startswith(prefix):
         if not os.path.isdir(fullpath):
-            return 400, form_page(
-                f"Not a directory: {fullpath}", raw_folder, waf, domain
-            )
+            if os.path.isfile(fullpath):
+                message = (
+                    f"Not a directory: {fullpath} is a file.\nEntered: {raw_folder}"
+                )
+            elif not os.path.exists(fullpath):
+                message = f"No such folder: {fullpath}\nEntered: {raw_folder}"
+            else:
+                message = f"Not a directory: {fullpath}\nEntered: {raw_folder}"
+            return 400, form_page(message, raw_folder, waf, domain)
         parsed_domain: str | None = None
         if domain:
             try:
                 parsed_domain = normalize_domain(domain)
             except DeployError as exc:
-                return 400, form_page(str(exc), fullpath, waf, domain)
+                return 400, form_page(str(exc), raw_folder, waf, domain)
         if not _deploy_lock.acquire(blocking=False):
-            return 409, form_page("A deploy is already running.", fullpath, waf, domain)
+            return 409, form_page(_DEPLOY_BUSY, raw_folder, waf, domain)
         try:
             stdout, stderr = StringIO(), StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -806,36 +848,85 @@ def form_response(method: str, body: str) -> tuple[int, str]:
             if not text:
                 text = f"deploy exited {code}"
             status = 200 if code == 0 else 400
-            return status, form_page(text, fullpath, waf, domain)
+            found_url, found_cost = (None, None)
+            if code == 0:
+                found_url, found_cost = _outcome_lines(text)
+            return status, form_page(
+                text,
+                raw_folder,
+                waf,
+                domain,
+                url=found_url,
+                cost=found_cost,
+            )
         finally:
             _deploy_lock.release()
     return 400, form_page(
-        "Folder must be inside your home directory.", raw_folder, waf, domain
+        "Folder must be inside your home directory.\n"
+        f"Entered: {raw_folder}\n"
+        f"Resolved to: {fullpath}\n"
+        f"Home directory: {home}",
+        raw_folder,
+        waf,
+        domain,
     )
 
 
-def make_server(host: str = UI_HOST, port: int = UI_PORT) -> ThreadingHTTPServer:
+class _FormServer(ThreadingHTTPServer):
+    """Local form server that does not outlive Ctrl+C or share its port."""
+
+    daemon_threads = True
+    allow_reuse_address = False
+    block_on_close = False
+
+
+def make_server(host: str = UI_HOST, port: int = UI_PORT) -> _FormServer:
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
         def do_GET(self) -> None:
             self._respond(*form_response("GET", ""))
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            try:
+                length = self._content_length()
+            except ValueError:
+                self._respond(
+                    400,
+                    form_page("The form submission did not include a valid length."),
+                )
+                return
+            if length < 0 or length > UI_MAX_BODY:
+                self._respond(400, form_page("The form submission was too large."))
+                return
+            expect = (self.headers.get("Expect") or "").strip().lower()
+            if expect == "100-continue":
+                self.send_response_only(100)
+                self.end_headers()
             body = self.rfile.read(length).decode("utf-8", "replace")
             self._respond(*form_response("POST", body))
+
+        def _content_length(self) -> int:
+            raw = self.headers.get("Content-Length", "0")
+            if raw is None or raw == "":
+                return 0
+            return int(raw)
 
         def _respond(self, status: int, page: str) -> None:
             data = page.encode()
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
         def log_message(self, fmt: str, *args) -> None:
-            print(fmt % args, file=sys.stderr)
+            # Deploy capture redirects sys.stderr. Keep access logs on the
+            # real terminal so a POST is visible while a deploy is running.
+            print(fmt % args, file=sys.__stderr__)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _FormServer((host, port), Handler)
 
 
 def serve_ui(host: str = UI_HOST, port: int = UI_PORT) -> None:
@@ -903,7 +994,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             serve_ui()
         except OSError as exc:
-            print(f"Could not start the form: {exc}", file=sys.stderr)
+            hint = ""
+            if exc.errno == errno.EADDRINUSE:
+                hint = (
+                    f"\nPort {UI_PORT} is already in use. Stop the other "
+                    "CloudEase form and try again."
+                )
+            print(f"Could not start the form: {exc}{hint}", file=sys.stderr)
             return 1
         return 0
     if folder is None or not folder.is_dir():

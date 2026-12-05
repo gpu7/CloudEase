@@ -1,3 +1,5 @@
+import errno
+import http.client
 import os
 import threading
 from pathlib import Path
@@ -838,7 +840,10 @@ def test_form_get_shows_fields() -> None:
     assert 'name="folder"' in page
     assert 'name="waf"' in page
     assert 'type="checkbox"' in page
-    assert 'name="domain"' in page
+    assert 'name="domain" value=""' in page
+    assert 'autocomplete="off"' in page
+    assert "example.com" not in page
+    assert "placeholder" not in page
 
 
 def _form_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -873,9 +878,15 @@ def test_form_post_calls_deploy(
     assert seen["domain"] == "example.com"
     pre = page.split("<pre>", 1)[1].split("</pre>", 1)[0]
     assert pre.splitlines()[1] == "https://d111.cloudfront.net"
+    assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == (
+        "https://d111.cloudfront.net"
+    )
+    assert (
+        page.split('id="cost">', 1)[1].split("</p>", 1)[0] == deploy.monthly_cost_line()
+    )
     assert "<script>" not in page
     assert "&lt;script&gt;" in page
-    assert f'value="{folder}"' in page
+    assert f'value="{site}"' in page
     assert "checked" in page
     assert 'value="example.com"' in page
 
@@ -894,6 +905,9 @@ def test_form_rejects_folder_outside_home(
     status, page = deploy.form_response("POST", urlencode({"folder": str(outside)}))
     assert status == 400
     assert "home directory" in page
+    assert f"Entered: {outside}" in page
+    assert f"Resolved to: {os.path.realpath(outside)}" in page
+    assert f"Home directory: {os.path.realpath(tmp_path)}" in page
 
 
 def test_form_post_without_folder_does_not_deploy(
@@ -906,6 +920,74 @@ def test_form_post_without_folder_does_not_deploy(
     status, page = deploy.form_response("POST", urlencode({"folder": "  "}))
     assert status == 400
     assert "Folder is required." in page
+
+
+def test_form_rejects_missing_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _form_site(tmp_path, monkeypatch)
+    missing = tmp_path / "missing"
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", urlencode({"folder": str(missing)}))
+    assert status == 400
+    assert f"No such folder: {os.path.realpath(missing)}" in page
+    assert f"Entered: {missing}" in page
+
+
+def test_form_rejects_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _form_site(tmp_path, monkeypatch)
+    target = tmp_path / "index.html"
+    target.write_text("hi")
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", urlencode({"folder": str(target)}))
+    assert status == 400
+    assert f"Not a directory: {os.path.realpath(target)} is a file." in page
+    assert f"Entered: {target}" in page
+
+
+def test_form_explains_unresolvable_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_home() -> Path:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(deploy.Path, "home", no_home)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", urlencode({"folder": "site"}))
+    assert status == 400
+    assert "Could not resolve" in page
+    assert "site" in page
+    assert "no home" in page
+
+
+def test_form_second_post_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    calls = {"n": 0}
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        calls["n"] += 1
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    body = urlencode({"folder": str(site)})
+    first, _page = deploy.form_response("POST", body)
+    second, page = deploy.form_response("POST", body)
+    assert first == 200
+    assert second == 200
+    assert calls["n"] == 2
+    assert "already running" not in page
 
 
 def test_form_rejects_overlapping_deploy(
@@ -923,7 +1005,8 @@ def test_form_rejects_overlapping_deploy(
     finally:
         deploy._deploy_lock.release()
     assert status == 409
-    assert "A deploy is already running." in page
+    assert "A deploy is already running in this process." in page
+    assert "does not cancel it." in page
 
 
 def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -960,3 +1043,53 @@ def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_form_bad_content_length_keeps_serving() -> None:
+    server = deploy.make_server("127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("POST", "/", body=b"x", headers={"Content-Length": "nope"})
+        response = conn.getresponse()
+        page = response.read().decode()
+        assert response.status == 400
+        assert "valid length" in page
+        conn.close()
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/")
+        follow = conn.getresponse()
+        assert follow.status == 200
+        follow.read()
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_form_refuses_a_second_server() -> None:
+    first = deploy.make_server("127.0.0.1", 0)
+    port = first.server_address[1]
+    try:
+        assert first.daemon_threads is True
+        assert first.allow_reuse_address is False
+        with pytest.raises(OSError):
+            deploy.make_server("127.0.0.1", port)
+    finally:
+        first.server_close()
+
+
+def test_main_explains_port_in_use(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(_host: str = "127.0.0.1", _port: int = 8765) -> None:
+        raise OSError(errno.EADDRINUSE, "Address already in use")
+
+    monkeypatch.setattr(deploy, "serve_ui", fail)
+    assert deploy.main(["--ui"]) == 1
+    err = capsys.readouterr().err
+    assert "already in use" in err
+    assert "Stop the other" in err
