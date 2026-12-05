@@ -848,26 +848,31 @@ def _form_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return site
 
 
-def test_form_post_calls_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_form_post_calls_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     site = _form_site(tmp_path, monkeypatch)
-    seen: dict[str, list[str]] = {}
+    seen: dict[str, object] = {}
 
-    def fake_main(argv: list[str]) -> int:
-        seen["argv"] = argv
-        print("https://d111.cloudfront.net")
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        seen["folder"] = folder
+        seen["waf"] = kwargs["waf"]
+        seen["domain"] = kwargs["domain"]
         print("<script>alert(1)</script>")
-        return 0
+        return "https://d111.cloudfront.net"
 
-    monkeypatch.setattr(deploy, "main", fake_main)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response(
         "POST",
         urlencode({"folder": str(site), "waf": "1", "domain": "example.com"}),
     )
     folder = os.path.realpath(site)
     assert status == 200
-    assert seen["argv"] == [folder, "--waf", "--domain", "example.com"]
+    assert seen["folder"] == Path(folder)
+    assert seen["waf"] is True
+    assert seen["domain"] == "example.com"
     pre = page.split("<pre>", 1)[1].split("</pre>", 1)[0]
-    assert pre.splitlines()[0] == "https://d111.cloudfront.net"
+    assert pre.splitlines()[1] == "https://d111.cloudfront.net"
     assert "<script>" not in page
     assert "&lt;script&gt;" in page
     assert f'value="{folder}"' in page
@@ -882,10 +887,10 @@ def test_form_rejects_folder_outside_home(
     outside = tmp_path.parent / f"outside-{tmp_path.name}"
     outside.mkdir()
 
-    def fake_main(_argv: list[str]) -> int:
-        raise AssertionError("main should not be called")
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
 
-    monkeypatch.setattr(deploy, "main", fake_main)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response("POST", urlencode({"folder": str(outside)}))
     assert status == 400
     assert "home directory" in page
@@ -894,10 +899,10 @@ def test_form_rejects_folder_outside_home(
 def test_form_post_without_folder_does_not_deploy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_main(_argv: list[str]) -> int:
-        raise AssertionError("main should not be called")
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
 
-    monkeypatch.setattr(deploy, "main", fake_main)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
     status, page = deploy.form_response("POST", urlencode({"folder": "  "}))
     assert status == 400
     assert "Folder is required." in page
@@ -908,10 +913,10 @@ def test_form_rejects_overlapping_deploy(
 ) -> None:
     site = _form_site(tmp_path, monkeypatch)
 
-    def fake_main(_argv: list[str]) -> int:
-        raise AssertionError("main should not be called")
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
 
-    monkeypatch.setattr(deploy, "main", fake_main)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
     assert deploy._deploy_lock.acquire(blocking=False)
     try:
         status, page = deploy.form_response("POST", urlencode({"folder": str(site)}))
@@ -925,11 +930,10 @@ def test_form_http_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     site = _form_site(tmp_path, monkeypatch)
     folder = os.path.realpath(site)
 
-    def fake_main(argv: list[str]) -> int:
-        print(f"ran {argv[0]}")
-        return 0
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        return f"ran {folder}"
 
-    monkeypatch.setattr(deploy, "main", fake_main)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
     server = deploy.make_server("127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

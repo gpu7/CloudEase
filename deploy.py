@@ -701,6 +701,31 @@ def monthly_cost_line() -> str:
     )
 
 
+def report_success(url: str, domain: str | None, waf: bool) -> None:
+    print(url)
+    if domain:
+        cloudfront_host = url.removeprefix("https://")
+        print(f"Custom domain attached: {domain}")
+        print(
+            f"Point {domain} at {cloudfront_host} "
+            "(CNAME, or an ALIAS at the zone apex)."
+        )
+    if waf:
+        print(f"WAF attached: {MANAGED_RULE_GROUP}")
+    print(monthly_cost_line())
+
+
+def _print_failure(exc: BaseException) -> None:
+    if isinstance(exc, NoCredentialsError):
+        print(
+            "No AWS credentials found. Configure them with `aws configure` "
+            "or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
+            file=sys.stderr,
+        )
+        return
+    print(exc, file=sys.stderr)
+
+
 def form_page(
     result: str | None = None,
     folder: str = "",
@@ -733,36 +758,6 @@ def _form_field(fields: dict[str, list[str]], name: str) -> str:
     return values[0].strip()
 
 
-def ui_site_folder(value: str) -> str:
-    """Real path of a site folder inside the home directory.
-
-    The form reads every file in the folder and uploads it. The normalized
-    path must stay under the home directory so a remote request cannot name
-    an arbitrary filesystem location.
-    """
-    if "\x00" in value:
-        raise DeployError("Folder path is not valid.")
-    try:
-        normalized = os.path.realpath(os.path.expanduser(value))
-        home = os.path.realpath(Path.home())
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise DeployError("Folder path is not valid.") from exc
-    prefix = home + os.sep
-    if not normalized.startswith(prefix):
-        raise DeployError("Folder must be inside your home directory.")
-    if not os.path.isdir(normalized):
-        raise DeployError(f"Not a directory: {normalized}")
-    return normalized
-
-
-def _capture_main(argv: list[str]) -> tuple[int, str]:
-    stdout, stderr = StringIO(), StringIO()
-    with redirect_stdout(stdout), redirect_stderr(stderr):
-        code = main(argv)
-    text = f"{stderr.getvalue()}{stdout.getvalue()}".strip()
-    return code, text
-
-
 def form_response(method: str, body: str) -> tuple[int, str]:
     if method != "POST":
         return 200, form_page()
@@ -772,25 +767,51 @@ def form_response(method: str, body: str) -> tuple[int, str]:
     waf = "waf" in fields
     if not raw_folder:
         return 400, form_page("Folder is required.", raw_folder, waf, domain)
+    if "\x00" in raw_folder:
+        return 400, form_page("Folder path is not valid.", raw_folder, waf, domain)
     try:
-        folder = ui_site_folder(raw_folder)
-    except DeployError as exc:
-        return 400, form_page(str(exc), raw_folder, waf, domain)
-    if not _deploy_lock.acquire(blocking=False):
-        return 409, form_page("A deploy is already running.", folder, waf, domain)
-    try:
-        argv = [folder]
-        if waf:
-            argv.append("--waf")
+        # The form reads and uploads every file in the folder. Normalize first,
+        # then keep the path under the home directory. The command line can
+        # still deploy any folder; only this request is limited.
+        fullpath = os.path.realpath(os.path.expanduser(raw_folder))
+        home = os.path.realpath(Path.home())
+    except (OSError, RuntimeError, ValueError):
+        return 400, form_page("Folder path is not valid.", raw_folder, waf, domain)
+    prefix = home + os.sep
+    if fullpath.startswith(prefix):
+        if not os.path.isdir(fullpath):
+            return 400, form_page(
+                f"Not a directory: {fullpath}", raw_folder, waf, domain
+            )
+        parsed_domain: str | None = None
         if domain:
-            argv.extend(["--domain", domain])
-        code, text = _capture_main(argv)
-        if not text:
-            text = f"deploy exited {code}"
-        status = 200 if code == 0 else 400
-        return status, form_page(text, folder, waf, domain)
-    finally:
-        _deploy_lock.release()
+            try:
+                parsed_domain = normalize_domain(domain)
+            except DeployError as exc:
+                return 400, form_page(str(exc), fullpath, waf, domain)
+        if not _deploy_lock.acquire(blocking=False):
+            return 409, form_page("A deploy is already running.", fullpath, waf, domain)
+        try:
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    url = deploy(Path(fullpath), waf=waf, domain=parsed_domain)
+                except (NoCredentialsError, DeployError, ClientError) as exc:
+                    _print_failure(exc)
+                    code = 1
+                else:
+                    report_success(url, parsed_domain, waf)
+                    code = 0
+            text = f"{stderr.getvalue()}{stdout.getvalue()}".strip()
+            if not text:
+                text = f"deploy exited {code}"
+            status = 200 if code == 0 else 400
+            return status, form_page(text, fullpath, waf, domain)
+        finally:
+            _deploy_lock.release()
+    return 400, form_page(
+        "Folder must be inside your home directory.", raw_folder, waf, domain
+    )
 
 
 def make_server(host: str = UI_HOST, port: int = UI_PORT) -> ThreadingHTTPServer:
@@ -896,27 +917,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     try:
         url = deploy(folder, waf=waf, domain=domain)
-    except NoCredentialsError:
-        print(
-            "No AWS credentials found. Configure them with `aws configure` "
-            "or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
-            file=sys.stderr,
-        )
+    except (NoCredentialsError, DeployError, ClientError) as exc:
+        _print_failure(exc)
         return 1
-    except (DeployError, ClientError) as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    print(url)
-    if domain:
-        cloudfront_host = url.removeprefix("https://")
-        print(f"Custom domain attached: {domain}")
-        print(
-            f"Point {domain} at {cloudfront_host} "
-            "(CNAME, or an ALIAS at the zone apex)."
-        )
-    if waf:
-        print(f"WAF attached: {MANAGED_RULE_GROUP}")
-    print(monthly_cost_line())
+    report_success(url, domain, waf)
     return 0
 
 
