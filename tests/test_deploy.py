@@ -820,6 +820,46 @@ def test_second_deploy_reuses_bucket_and_invalidates(tmp_path: Path) -> None:
     assert batch["Paths"]["Items"] == ["/*"]
 
 
+def test_redeploy_deletes_objects_missing_from_the_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _assert_api_shape(
+        "s3",
+        "DeleteObjects",
+        {
+            "Bucket": "cloudease-example",
+            "Delete": {"Objects": [{"Key": "assets/app.js"}]},
+        },
+    )
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    assert session.s3.deleted_objects == []
+    assert session.s3.deleted_buckets == []
+    bucket = deploy.load_state(site)["bucket"]
+    session.s3.uploads.append(("", bucket, "legacy/old.txt", {}))
+    (site / "assets" / "app.js").unlink()
+    capsys.readouterr()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    assert len(session.s3.deleted_objects) == 1
+    deleted = [
+        item["Key"] for item in session.s3.deleted_objects[0]["Delete"]["Objects"]
+    ]
+    assert deleted == ["assets/app.js", "legacy/old.txt"]
+    assert ".cloudease.json" not in deleted
+    assert "index.html" not in deleted
+    assert "assets/app.css" not in deleted
+    assert session.s3.deleted_objects[0]["Bucket"] == bucket
+    assert bucket in session.s3.buckets
+    assert session.s3.deleted_buckets == []
+    assert (site / ".cloudease.json").is_file()
+    assert "deleted assets/app.js" in capsys.readouterr().err
+    _assert_api_shape("s3", "DeleteObjects", session.s3.deleted_objects[0])
+
+
 def test_saved_bucket_missing_does_not_create_another(tmp_path: Path) -> None:
     site = _site(tmp_path)
     deploy.save_state(

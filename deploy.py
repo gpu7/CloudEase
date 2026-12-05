@@ -233,6 +233,31 @@ def upload_files(s3, bucket: str, files: list[tuple[Path, str]]) -> None:
         print(f"uploaded {key}", file=sys.stderr)
 
 
+def prune_stale_objects(s3, bucket: str, keep: set[str]) -> None:
+    """Delete bucket objects that were not in this deploy."""
+    token: str | None = None
+    stale: list[str] = []
+    while True:
+        kwargs: dict[str, str] = {"Bucket": bucket}
+        if token:
+            kwargs["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kwargs)
+        for item in page.get("Contents") or []:
+            key = str(item["Key"])
+            if key not in keep:
+                stale.append(key)
+        if not page.get("IsTruncated"):
+            break
+        token = page.get("NextContinuationToken")
+        if not token:
+            break
+    for start in range(0, len(stale), 1000):
+        batch = [{"Key": key} for key in stale[start : start + 1000]]
+        s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
+        for item in batch:
+            print(f"deleted {item['Key']}", file=sys.stderr)
+
+
 def ensure_oac(cloudfront, oac_id: str | None) -> str:
     if oac_id:
         try:
@@ -676,12 +701,15 @@ def deploy(
     cloudfront = session.client("cloudfront", region_name="us-east-1")
     sts = session.client("sts", region_name=region)
 
-    bucket = ensure_bucket(s3, state.get("bucket"), region)
+    saved_bucket = state.get("bucket")
+    bucket = ensure_bucket(s3, saved_bucket, region)
     state["bucket"] = bucket
     state["region"] = region
     save_state(root, state)
 
     upload_files(s3, bucket, files)
+    if saved_bucket:
+        prune_stale_objects(s3, bucket, {key for _path, key in files})
 
     oac_id = ensure_oac(cloudfront, state.get("oac_id"))
     state["oac_id"] = oac_id
