@@ -23,6 +23,7 @@ import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 
 from accounts import (
+    INACTIVE_MESSAGE,
     AccountError,
     AccountStore,
     SavedRole,
@@ -811,6 +812,7 @@ def form_page(
     username: str = "",
     roles: list[SavedRole] | None = None,
     saved_role: str = "",
+    blocked: bool = False,
 ) -> str:
     checked = " checked" if waf else ""
     summary = ""
@@ -845,6 +847,12 @@ def form_page(
         saved_html = ""
     folder_value = html.escape(folder, quote=True)
     domain_value = html.escape(domain, quote=True)
+    if blocked:
+        deploy_button = '<button type="submit" disabled>Deploy</button>'
+        plan_note = f'<p id="plan-block">{html.escape(INACTIVE_MESSAGE)}</p>\n'
+    else:
+        deploy_button = '<button type="submit">Deploy</button>'
+        plan_note = ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>CloudEase</title></head>
@@ -856,7 +864,7 @@ def form_page(
 <p><label>External ID <input name="external_id" value="{external_value}" autocomplete="off"></label></p>
 <p><label><input type="checkbox" name="waf" value="1"{checked}> Enable WAF</label></p>
 <p><label>Domain <input name="domain" value="{domain_value}" autocomplete="off"></label></p>
-<p><button type="submit">Deploy</button></p>
+{plan_note}<p>{deploy_button}</p>
 </form>
 {summary}{result_html}
 </body>
@@ -878,10 +886,12 @@ def form_response(
     store: AccountStore | None = None,
 ) -> tuple[int, str]:
     roles: list[SavedRole] | None = None
+    blocked = False
     if store is not None and user_id is not None:
         roles = store.list_roles(user_id)
+        blocked = not store.can_deploy(user_id)
     if method != "POST":
-        return 200, form_page(username=username, roles=roles)
+        return 200, form_page(username=username, roles=roles, blocked=blocked)
     fields = parse_qs(body, keep_blank_values=True)
     raw_folder = _form_field(fields, "folder")
     domain = _form_field(fields, "domain")
@@ -908,8 +918,11 @@ def form_response(
             username=username,
             roles=roles,
             saved_role=saved_role,
+            blocked=blocked,
         )
 
+    if blocked:
+        return 400, page(INACTIVE_MESSAGE)
     if not raw_folder:
         return 400, page("Folder is required.")
     if "\x00" in raw_folder:
@@ -1056,6 +1069,7 @@ def _render_account(
         role_name=role_name,
         role_arn=role_arn,
         external_id=external_id,
+        plan=store.plan_for(user_id),
     )
 
 
@@ -1125,6 +1139,25 @@ def _account(
     return _see_other("/account")
 
 
+def _plan(
+    method: str,
+    body: str,
+    store: AccountStore,
+    user_id: int | None,
+    username: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if user_id is None:
+        return 200, login_page("Log in to see your account."), []
+    if method != "POST":
+        return 404, _missing_page(), []
+    fields = parse_qs(body, keep_blank_values=True)
+    try:
+        store.set_plan(user_id, _form_field(fields, "plan"))
+    except AccountError as exc:
+        return 400, _render_account(store, user_id, username, str(exc)), []
+    return _see_other("/account")
+
+
 def redeploy_response(
     body: str,
     *,
@@ -1139,6 +1172,8 @@ def redeploy_response(
     def show(message: str, status: int = 400) -> tuple[int, str]:
         return status, _render_account(store, user_id, username, message)
 
+    if not store.can_deploy(user_id):
+        return show(INACTIVE_MESSAGE)
     fields = parse_qs(body, keep_blank_values=True)
     raw_id = _form_field(fields, "deploy_id")
     record = None
@@ -1258,6 +1293,8 @@ def ui_request(
         return _login(method, body, store)
     if route == "/account":
         return _account(method, body, store, user_id, username)
+    if route == "/plan":
+        return _plan(method, body, store, user_id, username)
     if route == "/logout":
         return _logout(method, token, store)
     if route == "/redeploy":
