@@ -48,6 +48,9 @@ FREE_REQUESTS = 10_000_000
 TRANSFER_USD_PER_GB = 0.085
 HTTPS_USD_PER_10K = 0.012
 STORAGE_USD_PER_GB = 0.023
+WAF_ACL_USD = 5
+WAF_RULE_GROUP_USD = 1
+WAF_USD_PER_MILLION = 0.60
 POLL_SECONDS = 15
 DEPLOY_TIMEOUT_SECONDS = 30 * 60
 UI_HOST = "127.0.0.1"
@@ -643,7 +646,7 @@ def deploy(
     session: boto3.Session | None = None,
     sleep=time.sleep,
     now=time.monotonic,
-    waf: bool = False,
+    waf: bool = True,
     domain: str | None = None,
     role_arn: str | None = None,
     external_id: str | None = None,
@@ -743,13 +746,20 @@ def monthly_cost_usd(
     )
 
 
-def monthly_cost_line() -> str:
+def monthly_cost_line(waf: bool = False) -> str:
     cost = monthly_cost_usd()
-    return (
-        f"Estimated monthly cost: ~${cost:.2f} "
+    detail = (
         f"({ASSUMED_TRANSFER_GB:g} GB transfer + {ASSUMED_REQUESTS / 1_000_000:g}M requests, "
-        "CloudFront free tier, plus 1 GB S3 storage)"
+        "CloudFront free tier, plus 1 GB S3 storage"
     )
+    if waf:
+        cost += (
+            WAF_ACL_USD
+            + WAF_RULE_GROUP_USD
+            + (ASSUMED_REQUESTS / 1_000_000) * WAF_USD_PER_MILLION
+        )
+        detail += ", plus WAF"
+    return f"Estimated monthly cost: ~${cost:.2f} {detail})"
 
 
 def report_success(url: str, domain: str | None, waf: bool) -> None:
@@ -763,7 +773,7 @@ def report_success(url: str, domain: str | None, waf: bool) -> None:
         )
     if waf:
         print(f"WAF attached: {MANAGED_RULE_GROUP}")
-    print(monthly_cost_line())
+    print(monthly_cost_line(waf))
 
 
 def _print_failure(exc: BaseException) -> None:
@@ -791,7 +801,7 @@ def _outcome_lines(text: str) -> tuple[str | None, str | None]:
 def form_page(
     result: str | None = None,
     folder: str = "",
-    waf: bool = False,
+    waf: bool = True,
     domain: str = "",
     *,
     url: str | None = None,
@@ -844,7 +854,7 @@ def form_page(
 <p><label>Folder <input name="folder" value="{folder_value}" required></label></p>
 {saved_html}<p><label>Role ARN <input name="role_arn" value="{role_value}" autocomplete="off"></label></p>
 <p><label>External ID <input name="external_id" value="{external_value}" autocomplete="off"></label></p>
-<p><label><input type="checkbox" name="waf" value="1"{checked}> WAF</label></p>
+<p><label><input type="checkbox" name="waf" value="1"{checked}> Enable WAF</label></p>
 <p><label>Domain <input name="domain" value="{domain_value}" autocomplete="off"></label></p>
 <p><button type="submit">Deploy</button></p>
 </form>
@@ -1267,7 +1277,7 @@ def _take_option(
 def parse_cli(
     args: list[str],
 ) -> tuple[Path | None, bool, str | None, bool, str | None, str | None] | None:
-    waf = False
+    waf_flag: bool | None = None
     domain: str | None = None
     ui = False
     role_arn: str | None = None
@@ -1276,8 +1286,10 @@ def parse_cli(
     index = 0
     while index < len(args):
         arg = args[index]
-        if arg == "--waf":
-            waf = True
+        if arg == "--waf" or arg == "--no-waf":
+            if waf_flag is not None:
+                return None
+            waf_flag = arg == "--waf"
         elif arg == "--ui":
             ui = True
         elif arg == "--domain" or arg.startswith("--domain="):
@@ -1312,7 +1324,7 @@ def parse_cli(
     if ui:
         if (
             paths
-            or waf
+            or waf_flag is not None
             or domain is not None
             or role_arn is not None
             or external_id is not None
@@ -1323,7 +1335,7 @@ def parse_cli(
         return None
     if len(paths) != 1:
         return None
-    return Path(paths[0]), waf, domain, False, role_arn, external_id
+    return Path(paths[0]), waf_flag is not False, domain, False, role_arn, external_id
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1331,7 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parse_cli(args)
     if parsed is None:
         print(
-            "Usage: python deploy.py /path/to/folder [--waf] [--domain example.com] "
+            "Usage: python deploy.py /path/to/folder [--no-waf] [--domain example.com] "
             "[--role-arn ARN [--external-id ID]]\n"
             "       python deploy.py --ui",
             file=sys.stderr,

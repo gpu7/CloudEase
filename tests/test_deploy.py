@@ -312,7 +312,9 @@ def test_main_rejects_bad_arguments(
     assert deploy.main([]) == 2
     assert "Usage:" in capsys.readouterr().err
     assert deploy.main([str(tmp_path / "missing")]) == 2
-    assert deploy.main(["--no-waf", str(tmp_path)]) == 2
+    assert deploy.main(["--waf", "--no-waf", str(tmp_path)]) == 2
+    assert deploy.main(["--no-waf", "--no-waf", str(tmp_path)]) == 2
+    assert deploy.main(["--ui", "--no-waf"]) == 2
     assert deploy.main(["--domain", str(tmp_path)]) == 2
     assert deploy.main(["--domain", "https://example.com", str(tmp_path)]) == 2
     assert (
@@ -336,11 +338,14 @@ def test_parse_role_flags() -> None:
     parsed = deploy.parse_cli(
         ["--role-arn", _ROLE_ARN, "--external-id", "ext-id", "site"]
     )
-    assert parsed == (Path("site"), False, None, False, _ROLE_ARN, "ext-id")
+    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id")
     parsed = deploy.parse_cli(
         [f"--role-arn={_ROLE_ARN}", "--external-id=ext-id", "--waf", "site"]
     )
     assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id")
+    parsed = deploy.parse_cli(["--no-waf", "site"])
+    assert parsed == (Path("site"), False, None, False, None, None)
+    assert deploy.parse_cli(["--waf", "--no-waf", "site"]) is None
     path_arn = "arn:aws:iam::123456789012:role/team/CloudEaseDeploy"
     assert deploy.normalize_role_arn(path_arn) == path_arn
     assert deploy.parse_cli(["--role-arn"]) is None
@@ -518,9 +523,10 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
     assert dist["Config"]["ViewerCertificate"]["CloudFrontDefaultCertificate"] is True
     assert "Aliases" not in dist["Config"]
     assert dist["Config"]["DefaultRootObject"] == "index.html"
-    assert "WebACLId" not in dist["Config"]
+    arn = next(iter(session.waf.acls.values()))["ARN"]
+    assert dist["Config"]["WebACLId"] == arn
     service_names = {name for name, _region in session.clients}
-    assert "wafv2" not in service_names
+    assert "wafv2" in service_names
     assert "acm" not in service_names
     _bucket, policy = session.s3.policies[0]
     assert f"arn:aws:cloudfront::123456789012:distribution/{dist['Id']}" in policy
@@ -529,6 +535,7 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
     assert state["bucket"] == bucket
     assert state["distribution_id"] == dist["Id"]
     assert state["region"] == "us-east-1"
+    assert state["web_acl_arn"] == arn
 
 
 def test_monthly_cost_estimate() -> None:
@@ -538,6 +545,11 @@ def test_monthly_cost_estimate() -> None:
     assert deploy.monthly_cost_line() == (
         "Estimated monthly cost: ~$0.02 "
         "(10 GB transfer + 1M requests, CloudFront free tier, plus 1 GB S3 storage)"
+    )
+    assert deploy.monthly_cost_line(waf=True) == (
+        "Estimated monthly cost: ~$6.62 "
+        "(10 GB transfer + 1M requests, CloudFront free tier, plus 1 GB S3 storage, "
+        "plus WAF)"
     )
 
 
@@ -579,7 +591,7 @@ def test_waf_updates_existing_distribution(tmp_path: Path) -> None:
     (site / ".cloudease.json").unlink()
     session = FakeSession()
 
-    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
     deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=True)
 
     assert len(session.cloudfront.updates) == 1
@@ -639,7 +651,7 @@ def test_main_prints_waf_confirmation(
     assert capsys.readouterr().out.splitlines() == [
         "https://d111.cloudfront.net",
         "WAF attached: AWSManagedRulesCommonRuleSet",
-        deploy.monthly_cost_line(),
+        deploy.monthly_cost_line(waf=True),
     ]
 
 
@@ -659,8 +671,60 @@ def test_main_prints_url(
     assert deploy.main([str(site)]) == 0
     assert capsys.readouterr().out.splitlines() == [
         "https://d111.cloudfront.net",
+        "WAF attached: AWSManagedRulesCommonRuleSet",
+        deploy.monthly_cost_line(waf=True),
+    ]
+
+
+def test_main_no_waf_skips_the_acl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+    seen: dict[str, bool] = {}
+
+    def fake_deploy(
+        _folder: Path,
+        session=None,
+        sleep=None,
+        now=None,
+        waf: bool = True,
+        domain: str | None = None,
+        role_arn: str | None = None,
+        external_id: str | None = None,
+    ) -> str:
+        seen["waf"] = waf
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    assert deploy.main(["--no-waf", str(site)]) == 0
+    assert seen["waf"] is False
+    assert capsys.readouterr().out.splitlines() == [
+        "https://d111.cloudfront.net",
         deploy.monthly_cost_line(),
     ]
+
+
+def test_no_waf_does_not_create_or_remove_an_acl(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    dist = next(iter(session.cloudfront.distributions.values()))
+    assert "WebACLId" not in dist["Config"]
+    assert session.waf.created == []
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    assert len(session.waf.created) == 1
+    assert len(session.cloudfront.updates) == 1
+
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    dist = next(iter(session.cloudfront.distributions.values()))
+    assert dist["Config"]["WebACLId"]
+    assert len(session.waf.created) == 1
+    assert len(session.cloudfront.updates) == 1
 
 
 def test_second_deploy_reuses_bucket_and_invalidates(tmp_path: Path) -> None:
@@ -915,7 +979,7 @@ def test_waf_and_domain_update_distribution_once(tmp_path: Path) -> None:
     (site / ".cloudease.json").unlink()
     session = FakeSession()
 
-    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
     deploy.deploy(
         site,
         session=session,
@@ -966,7 +1030,7 @@ def test_main_prints_custom_domain(
             "(CNAME, or an ALIAS at the zone apex)."
         ),
         "WAF attached: AWSManagedRulesCommonRuleSet",
-        deploy.monthly_cost_line(),
+        deploy.monthly_cost_line(waf=True),
     ]
 
 
@@ -987,7 +1051,8 @@ def test_form_get_shows_fields() -> None:
     status, page = deploy.form_response("GET", "")
     assert status == 200
     assert 'name="folder"' in page
-    assert 'name="waf"' in page
+    assert 'name="waf" value="1" checked' in page
+    assert "Enable WAF" in page
     assert 'type="checkbox"' in page
     assert 'name="domain" value=""' in page
     assert 'name="role_arn" value=""' in page
@@ -1036,14 +1101,36 @@ def test_form_post_calls_deploy(
     assert page.split('id="url">', 1)[1].split("</p>", 1)[0] == (
         "https://d111.cloudfront.net"
     )
-    assert (
-        page.split('id="cost">', 1)[1].split("</p>", 1)[0] == deploy.monthly_cost_line()
-    )
+    assert page.split('id="cost">', 1)[1].split("</p>", 1)[
+        0
+    ] == deploy.monthly_cost_line(waf=True)
     assert "<script>" not in page
     assert "&lt;script&gt;" in page
     assert f'value="{site}"' in page
     assert "checked" in page
     assert 'value="example.com"' in page
+
+
+def test_form_unchecked_skips_waf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(_folder: Path, **kwargs: object) -> str:
+        seen["waf"] = kwargs["waf"]
+        print("uploaded")
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", urlencode({"folder": str(site)}))
+    assert status == 200
+    assert seen["waf"] is False
+    assert 'name="waf" value="1"' in page
+    assert 'name="waf" value="1" checked' not in page
+    assert (
+        page.split('id="cost">', 1)[1].split("</p>", 1)[0] == deploy.monthly_cost_line()
+    )
 
 
 def test_form_post_passes_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -8,7 +8,7 @@ Deploy a local folder of static files to a private S3 bucket and a CloudFront di
 ```bash
 pip install boto3
 python deploy.py /path/to/folder
-python deploy.py /path/to/folder --waf
+python deploy.py /path/to/folder --no-waf
 python deploy.py /path/to/folder --domain example.com
 python deploy.py /path/to/folder \
   --role-arn arn:aws:iam::123456789012:role/CloudEaseDeploy \
@@ -18,13 +18,13 @@ python deploy.py --ui
 
 ## Local form
 
-`python deploy.py --ui` serves a form at <http://127.0.0.1:8765>. Enter the site folder, and optionally turn on WAF or set a domain. You can also enter a role ARN and external ID. Leave the role ARN blank to use the same AWS credentials as the command line. The role ARN, external ID, and domain fields start empty. The folder must be inside your home directory. If a path is rejected, the page names the path you entered and the path it resolved to. The command-line deploy can still use a folder anywhere on disk. The page stays loading until the deploy finishes, then shows the CloudFront URL, the cost estimate, and the same output as the command. The form listens only on this machine and uses your AWS credentials. Do not forward the port. One deploy runs at a time. If port 8765 is already in use, the command exits so you can stop the other form.
+`python deploy.py --ui` serves a form at <http://127.0.0.1:8765>. Enter the site folder. Enable WAF starts checked; clear it to skip the web ACL. You can also set a domain, a role ARN, and an external ID. Leave the role ARN blank to use the same AWS credentials as the command line. The role ARN, external ID, and domain fields start empty. The folder must be inside your home directory. If a path is rejected, the page names the path you entered and the path it resolved to. The command-line deploy can still use a folder anywhere on disk. The page stays loading until the deploy finishes, then shows the CloudFront URL, the cost estimate, and the same output as the command. The form listens only on this machine and uses your AWS credentials. Do not forward the port. One deploy runs at a time. If port 8765 is already in use, the command exits so you can stop the other form.
 
 Register and log in from that page to keep roles and deploy history on this machine. Accounts are stored in `~/.cloudease/accounts.sqlite`. Choose a username and a password of at least 8 characters. After you log in, save one or more role ARNs and external IDs, then pick a saved role on the deploy form. The account page lists each site name, CloudFront URL, and the time of the deploy. Those records belong to that username. Passwords are stored as hashes. The command line does not use these accounts, and a saved role is not written into the site folder's `.cloudease.json`.
 
-The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
+The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). When WAF is attached, that line also includes the web ACL, the managed rule group, and request inspection. That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 
-`--waf` creates or reuses a WAFv2 web ACL in `us-east-1` and attaches it to the distribution. The ACL allows requests by default and includes the AWS managed rule group `AWSManagedRulesCommonRuleSet`. A later `--waf` run of the same folder reuses that ACL. The name and ARN are stored in `.cloudease.json`. A web ACL costs about $5 per month, the rule group about $1 per month, and request inspection about $0.60 per million requests. Leave the flag off to skip WAF. When it is attached, the command prints `WAF attached: AWSManagedRulesCommonRuleSet`.
+A deploy creates or reuses a WAFv2 web ACL in `us-east-1` and attaches it to the distribution. Pass `--no-waf` to skip that. The ACL allows requests by default and includes the AWS managed rule group `AWSManagedRulesCommonRuleSet`. A later deploy of the same folder reuses that ACL. The name and ARN are stored in `.cloudease.json`. `--no-waf` does not remove an ACL that is already attached. A web ACL costs about $5 per month, the rule group about $1 per month, and request inspection about $0.60 per million requests. With WAF, the cost line includes those amounts for the assumed 1 million requests, about $6.62 in total. Without WAF, the line stays the CloudFront and S3 estimate of about $0.02. When it is attached, the command prints `WAF attached: AWSManagedRulesCommonRuleSet`. `--waf` is still accepted and means the same as the default.
 
 `--domain` requests or reuses an ACM certificate in `us-east-1` and, once it is issued, attaches that hostname as an alternate domain name. You must control DNS for the domain. CloudEase does not change DNS records for you, does not add `www` on its own, and does not call Route 53. Public ACM certificates are free. A run without `--domain` keeps the default `*.cloudfront.net` certificate and does not remove an alias that is already attached.
 
@@ -57,7 +57,7 @@ The credentials need permission for:
 - `sts:GetCallerIdentity`
 - `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`
 - `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
-- `wafv2:CreateWebACL`, `wafv2:GetWebACL` when you pass `--waf`
+- `wafv2:CreateWebACL`, `wafv2:GetWebACL` unless you pass `--no-waf`
 - `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
@@ -101,7 +101,7 @@ The bucket name and distribution id are in the site folder's `.cloudease.json`.
 aws s3 rb s3://BUCKET --force
 ```
 
-4. If you used `--waf`, delete that web ACL in `us-east-1` after the distribution is gone. Its name and id are in `.cloudease.json`.
+4. If `.cloudease.json` lists a web ACL, delete it in `us-east-1` after the distribution is gone. `--no-waf` does not create one.
 5. If you used `--domain`, delete that certificate in `us-east-1` after the distribution no longer uses it. The certificate ARN is in `.cloudease.json`.
 
 ## CI
