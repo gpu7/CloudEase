@@ -10,6 +10,9 @@ pip install boto3
 python deploy.py /path/to/folder
 python deploy.py /path/to/folder --waf
 python deploy.py /path/to/folder --domain example.com
+python deploy.py /path/to/folder \
+  --role-arn arn:aws:iam::123456789012:role/CloudEaseDeploy \
+  --external-id your-external-id
 python deploy.py --ui
 ```
 
@@ -82,7 +85,7 @@ The role can create and update `cloudease-*` buckets, CloudFront distributions, 
 
 There is no `iam:*` permission. Deploy never calls IAM. The only identity call is `sts:GetCallerIdentity`, which supplies the account id for the bucket policy. CloudFront, WAF, and ACM are limited to `us-east-1`, which is where those clients are created. S3 follows the customer's region.
 
-`python deploy.py` does not assume this role yet. The local command still uses `aws configure` or the environment keys in the section above.
+`--role-arn` assumes that role and uses the temporary credentials for S3, CloudFront, WAF, and ACM. `--external-id` is the value in the trust policy. The caller must be allowed to assume the role. Without `--role-arn`, the command still uses `aws configure` or the environment keys in the section above.
 
 ## Remove a deployment
 

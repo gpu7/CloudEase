@@ -319,10 +319,151 @@ def test_main_rejects_bad_arguments(
         deploy.main(["--domain", "a.example", "--domain", "b.example", str(tmp_path)])
         == 2
     )
-    assert deploy.parse_cli(["--ui"]) == (None, False, None, True)
+    assert deploy.parse_cli(["--ui"]) == (None, False, None, True, None, None)
     assert deploy.main(["--ui", str(tmp_path)]) == 2
     assert deploy.main(["--ui", "--waf"]) == 2
     assert deploy.main(["--domain", "example.com", "--ui"]) == 2
+    assert deploy.main(["--ui", "--role-arn", _ROLE_ARN]) == 2
+    assert deploy.main(["--external-id", "ext", "--ui"]) == 2
+    assert deploy.main(["--role-arn", "not-an-arn", str(tmp_path)]) == 2
+    assert "Role ARN" in capsys.readouterr().err
+
+
+_ROLE_ARN = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
+
+
+def test_parse_role_flags() -> None:
+    parsed = deploy.parse_cli(
+        ["--role-arn", _ROLE_ARN, "--external-id", "ext-id", "site"]
+    )
+    assert parsed == (Path("site"), False, None, False, _ROLE_ARN, "ext-id")
+    parsed = deploy.parse_cli(
+        [f"--role-arn={_ROLE_ARN}", "--external-id=ext-id", "--waf", "site"]
+    )
+    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id")
+    path_arn = "arn:aws:iam::123456789012:role/team/CloudEaseDeploy"
+    assert deploy.normalize_role_arn(path_arn) == path_arn
+    assert deploy.parse_cli(["--role-arn"]) is None
+    assert deploy.parse_cli(["--role-arn="]) is None
+    assert deploy.parse_cli(["--role-arn", "--waf", "site"]) is None
+    assert deploy.parse_cli(["--external-id", "ext-id", "site"]) is None
+    assert (
+        deploy.parse_cli(["--role-arn", _ROLE_ARN, "--role-arn", _ROLE_ARN, "site"])
+        is None
+    )
+    assert (
+        deploy.parse_cli(["--external-id", "a", "--external-id", "b", "site"]) is None
+    )
+    with pytest.raises(deploy.DeployError):
+        deploy.normalize_role_arn("arn:aws:iam::123:role/CloudEaseDeploy")
+
+
+def test_assume_role_builds_session_from_temporary_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with_external = {
+        "RoleArn": _ROLE_ARN,
+        "RoleSessionName": "cloudease-deploy",
+        "ExternalId": "ext-id",
+    }
+    without_external = {
+        "RoleArn": _ROLE_ARN,
+        "RoleSessionName": "cloudease-deploy",
+    }
+    _assert_api_shape("sts", "AssumeRole", with_external)
+    _assert_api_shape("sts", "AssumeRole", without_external)
+
+    source = FakeSession(region_name="us-west-2")
+    calls: list[dict] = []
+
+    def assume_role(**kwargs):
+        calls.append(kwargs)
+        return {
+            "Credentials": {
+                "AccessKeyId": "ASIAEXAMPLE",
+                "SecretAccessKey": "secret",
+                "SessionToken": "token",
+            }
+        }
+
+    source.sts.assume_role = assume_role
+    created: list[dict] = []
+
+    def fake_session(**kwargs):
+        created.append(kwargs)
+        return FakeSession(region_name=kwargs.get("region_name"))
+
+    monkeypatch.setattr(deploy.boto3, "Session", fake_session)
+    assumed = deploy.assume_role(source, _ROLE_ARN, "ext-id", "us-west-2")
+    assert calls == [with_external]
+    assert created == [
+        {
+            "aws_access_key_id": "ASIAEXAMPLE",
+            "aws_secret_access_key": "secret",
+            "aws_session_token": "token",
+            "region_name": "us-west-2",
+        }
+    ]
+    assert assumed.region_name == "us-west-2"
+    assert source.clients == [("sts", "us-west-2")]
+
+    calls.clear()
+    created.clear()
+    deploy.assume_role(source, _ROLE_ARN, None, "us-east-1")
+    assert calls == [without_external]
+
+
+def test_deploy_uses_assumed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    caller = FakeSession()
+    assumed = FakeSession()
+    assumed.sts.get_caller_identity = lambda: {"Account": "999988887777"}
+    seen: dict = {}
+
+    def fake_assume(session, role_arn, external_id, region):
+        seen["session"] = session
+        seen["role_arn"] = role_arn
+        seen["external_id"] = external_id
+        seen["region"] = region
+        return assumed
+
+    monkeypatch.setattr(deploy, "assume_role", fake_assume)
+    deploy.deploy(
+        site,
+        session=caller,
+        sleep=lambda _seconds: None,
+        role_arn=_ROLE_ARN,
+        external_id="ext-id",
+    )
+    assert seen == {
+        "session": caller,
+        "role_arn": _ROLE_ARN,
+        "external_id": "ext-id",
+        "region": "us-east-1",
+    }
+    assert caller.s3.created == []
+    assert assumed.s3.created
+    _bucket, policy = assumed.s3.policies[0]
+    assert "arn:aws:cloudfront::999988887777:distribution/" in policy
+    assert "123456789012" not in policy
+
+
+def test_deploy_without_role_does_not_assume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("assume_role should not be called")
+
+    monkeypatch.setattr(deploy, "assume_role", fail)
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    assert session.s3.created
 
 
 def test_empty_folder_stops_before_aws(
@@ -481,6 +622,8 @@ def test_main_prints_waf_confirmation(
         now=None,
         waf: bool = False,
         domain: str | None = None,
+        role_arn: str | None = None,
+        external_id: str | None = None,
     ) -> str:
         seen["waf"] = waf
         return "https://d111.cloudfront.net"
@@ -799,6 +942,8 @@ def test_main_prints_custom_domain(
         now=None,
         waf: bool = False,
         domain: str | None = None,
+        role_arn: str | None = None,
+        external_id: str | None = None,
     ) -> str:
         seen["waf"] = waf
         seen["domain"] = domain
