@@ -38,6 +38,8 @@ class FakeS3:
         self.public_access: list[tuple[str, dict]] = []
         self.uploads: list[tuple[str, str, str, dict]] = []
         self.policies: list[tuple[str, str]] = []
+        self.deleted_objects: list[dict] = []
+        self.deleted_buckets: list[str] = []
 
     def head_bucket(self, Bucket: str) -> None:
         if Bucket not in self.buckets:
@@ -61,6 +63,35 @@ class FakeS3:
     def put_bucket_policy(self, Bucket: str, Policy: str) -> None:
         self.policies.append((Bucket, Policy))
 
+    def list_objects_v2(
+        self, Bucket: str, ContinuationToken: str | None = None
+    ) -> dict:
+        if Bucket not in self.buckets:
+            raise _client_error("NoSuchBucket", "ListObjectsV2", 404)
+        keys = [
+            key for _filename, bucket, key, _extra in self.uploads if bucket == Bucket
+        ]
+        return {
+            "Contents": [{"Key": key} for key in keys],
+            "IsTruncated": False,
+            "ContinuationToken": ContinuationToken,
+        }
+
+    def delete_objects(self, Bucket: str, Delete: dict) -> dict:
+        params = {"Bucket": Bucket, "Delete": Delete}
+        self.deleted_objects.append(params)
+        names = {item["Key"] for item in Delete["Objects"]}
+        self.uploads = [
+            row for row in self.uploads if not (row[1] == Bucket and row[2] in names)
+        ]
+        return {"Deleted": [{"Key": name} for name in names]}
+
+    def delete_bucket(self, Bucket: str) -> None:
+        if Bucket not in self.buckets:
+            raise _client_error("NoSuchBucket", "DeleteBucket", 404)
+        self.deleted_buckets.append(Bucket)
+        self.buckets.remove(Bucket)
+
 
 class FakeCloudFront:
     def __init__(self) -> None:
@@ -68,6 +99,8 @@ class FakeCloudFront:
         self.distributions: dict[str, dict] = {}
         self.invalidations: list[tuple[str, dict]] = []
         self.updates: list[tuple[str, str, dict]] = []
+        self.deleted: list[tuple[str, str]] = []
+        self.deleted_oacs: list[tuple[str, str]] = []
         self._seq = 0
 
     def create_origin_access_control(self, OriginAccessControlConfig: dict) -> dict:
@@ -81,7 +114,15 @@ class FakeCloudFront:
             raise _client_error(
                 "NoSuchOriginAccessControl", "GetOriginAccessControl", 404
             )
-        return {"OriginAccessControl": {"Id": Id}}
+        return {"ETag": "oac-etag", "OriginAccessControl": {"Id": Id}}
+
+    def delete_origin_access_control(self, Id: str, IfMatch: str) -> None:
+        if Id not in self.oacs:
+            raise _client_error(
+                "NoSuchOriginAccessControl", "DeleteOriginAccessControl", 404
+            )
+        self.deleted_oacs.append((Id, IfMatch))
+        del self.oacs[Id]
 
     def create_distribution(self, DistributionConfig: dict) -> dict:
         self._seq += 1
@@ -112,9 +153,10 @@ class FakeCloudFront:
     def get_distribution_config(self, Id: str) -> dict:
         if Id not in self.distributions:
             raise _client_error("NoSuchDistribution", "GetDistributionConfig", 404)
+        dist = self.distributions[Id]
         return {
-            "ETag": "etag-1",
-            "DistributionConfig": dict(self.distributions[Id]["Config"]),
+            "ETag": dist.get("ETag", "etag-1"),
+            "DistributionConfig": dict(dist["Config"]),
         }
 
     def update_distribution(
@@ -124,6 +166,7 @@ class FakeCloudFront:
             raise _client_error("NoSuchDistribution", "UpdateDistribution", 404)
         self.updates.append((Id, IfMatch, DistributionConfig))
         self.distributions[Id]["Config"] = DistributionConfig
+        self.distributions[Id]["ETag"] = "etag-2"
         self.distributions[Id]["Status"] = "Deployed"
         dist = self.distributions[Id]
         return {
@@ -142,11 +185,18 @@ class FakeCloudFront:
     def get_invalidation(self, DistributionId: str, Id: str) -> dict:
         return {"Invalidation": {"Id": Id, "Status": "Completed"}}
 
+    def delete_distribution(self, Id: str, IfMatch: str) -> None:
+        if Id not in self.distributions:
+            raise _client_error("NoSuchDistribution", "DeleteDistribution", 404)
+        self.deleted.append((Id, IfMatch))
+        del self.distributions[Id]
+
 
 class FakeWAF:
     def __init__(self) -> None:
         self.created: list[dict] = []
         self.acls: dict[tuple[str, str], dict] = {}
+        self.deleted: list[dict] = []
 
     def create_web_acl(self, **kwargs) -> dict:
         self.created.append(kwargs)
@@ -163,7 +213,14 @@ class FakeWAF:
         summary = self.acls.get((Name, Id))
         if summary is None or Scope != "CLOUDFRONT":
             raise _client_error("WAFNonexistentItemException", "GetWebACL", 404)
-        return {"WebACL": summary}
+        return {"LockToken": "lock-1", "WebACL": summary}
+
+    def delete_web_acl(self, Name: str, Scope: str, Id: str, LockToken: str) -> None:
+        if (Name, Id) not in self.acls or Scope != "CLOUDFRONT":
+            raise _client_error("WAFNonexistentItemException", "DeleteWebACL", 404)
+        params = {"Name": Name, "Scope": Scope, "Id": Id, "LockToken": LockToken}
+        self.deleted.append(params)
+        del self.acls[(Name, Id)]
 
 
 class FakeACM:
@@ -171,6 +228,8 @@ class FakeACM:
         self.requested: list[dict] = []
         self.listed: list[dict] = []
         self.certs: dict[str, dict] = {}
+        self.deleted: list[str] = []
+        self.in_use = False
         self.next_status = "ISSUED"
         self._seq = 0
 
@@ -203,6 +262,14 @@ class FakeACM:
                 }
             )
         return {"CertificateSummaryList": summaries}
+
+    def delete_certificate(self, CertificateArn: str) -> None:
+        if CertificateArn not in self.certs:
+            raise _client_error("ResourceNotFoundException", "DeleteCertificate", 400)
+        if self.in_use:
+            raise _client_error("ResourceInUseException", "DeleteCertificate", 400)
+        self.deleted.append(CertificateArn)
+        del self.certs[CertificateArn]
 
 
 def _certificate(arn: str, domain: str, status: str) -> dict:
@@ -321,7 +388,12 @@ def test_main_rejects_bad_arguments(
         deploy.main(["--domain", "a.example", "--domain", "b.example", str(tmp_path)])
         == 2
     )
-    assert deploy.parse_cli(["--ui"]) == (None, False, None, True, None, None)
+    assert deploy.parse_cli(["--ui"]) == (None, False, None, True, None, None, False)
+    assert deploy.main(["--destroy"]) == 2
+    assert deploy.main(["--destroy", "--destroy", str(tmp_path)]) == 2
+    assert deploy.main(["--destroy", "--ui"]) == 2
+    assert deploy.main(["--destroy", "--no-waf", str(tmp_path)]) == 2
+    assert deploy.main(["--destroy", "--domain", "example.com", str(tmp_path)]) == 2
     assert deploy.main(["--ui", str(tmp_path)]) == 2
     assert deploy.main(["--ui", "--waf"]) == 2
     assert deploy.main(["--domain", "example.com", "--ui"]) == 2
@@ -338,13 +410,15 @@ def test_parse_role_flags() -> None:
     parsed = deploy.parse_cli(
         ["--role-arn", _ROLE_ARN, "--external-id", "ext-id", "site"]
     )
-    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id")
+    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id", False)
     parsed = deploy.parse_cli(
         [f"--role-arn={_ROLE_ARN}", "--external-id=ext-id", "--waf", "site"]
     )
-    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id")
+    assert parsed == (Path("site"), True, None, False, _ROLE_ARN, "ext-id", False)
     parsed = deploy.parse_cli(["--no-waf", "site"])
-    assert parsed == (Path("site"), False, None, False, None, None)
+    assert parsed == (Path("site"), False, None, False, None, None, False)
+    parsed = deploy.parse_cli(["--destroy", "--role-arn", _ROLE_ARN, "site"])
+    assert parsed == (Path("site"), False, None, False, _ROLE_ARN, None, True)
     assert deploy.parse_cli(["--waf", "--no-waf", "site"]) is None
     path_arn = "arn:aws:iam::123456789012:role/team/CloudEaseDeploy"
     assert deploy.normalize_role_arn(path_arn) == path_arn
@@ -1402,3 +1476,221 @@ def test_main_explains_port_in_use(
     err = capsys.readouterr().err
     assert "already in use" in err
     assert "Stop the other" in err
+
+
+def test_destroy_removes_the_stack(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    state = deploy.load_state(site)
+    bucket = state["bucket"]
+    dist_id = state["distribution_id"]
+    oac_id = state["oac_id"]
+    capsys.readouterr()
+
+    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+
+    update_id, update_etag, config = session.cloudfront.updates[-1]
+    assert update_id == dist_id
+    assert update_etag == "etag-1"
+    assert config["Enabled"] is False
+    assert config["WebACLId"] == ""
+    assert session.cloudfront.deleted == [(dist_id, "etag-2")]
+    assert session.cloudfront.distributions == {}
+    assert session.waf.deleted[0]["Name"] == state["web_acl_name"]
+    assert session.waf.deleted[0]["Id"] == state["web_acl_id"]
+    assert session.waf.deleted[0]["Scope"] == "CLOUDFRONT"
+    assert session.waf.deleted[0]["LockToken"] == "lock-1"
+    assert session.waf.acls == {}
+    assert session.cloudfront.deleted_oacs == [(oac_id, "oac-etag")]
+    keys = [item["Key"] for item in session.s3.deleted_objects[0]["Delete"]["Objects"]]
+    assert keys == ["assets/app.css", "assets/app.js", "index.html"]
+    assert session.s3.deleted_buckets == [bucket]
+    assert bucket not in session.s3.buckets
+    assert not (site / ".cloudease.json").exists()
+    assert (site / "index.html").is_file()
+    assert (
+        capsys.readouterr().out.strip()
+        == f"Removed the deployment for {site.resolve()}."
+    )
+    _assert_api_shape(
+        "cloudfront",
+        "UpdateDistribution",
+        {"DistributionConfig": config, "Id": dist_id, "IfMatch": "etag-1"},
+    )
+    _assert_api_shape(
+        "cloudfront",
+        "DeleteDistribution",
+        {"Id": dist_id, "IfMatch": "etag-2"},
+    )
+    _assert_api_shape("wafv2", "DeleteWebACL", session.waf.deleted[0])
+    _assert_api_shape(
+        "cloudfront",
+        "DeleteOriginAccessControl",
+        {"Id": oac_id, "IfMatch": "oac-etag"},
+    )
+    _assert_api_shape("s3", "ListObjectsV2", {"Bucket": bucket})
+    _assert_api_shape("s3", "DeleteObjects", session.s3.deleted_objects[0])
+    _assert_api_shape("s3", "DeleteBucket", {"Bucket": bucket})
+
+    again = FakeSession()
+    with pytest.raises(deploy.DeployError, match="No deployment state"):
+        deploy.destroy(site, session=again, sleep=lambda _seconds: None)
+    assert again.clients == []
+
+
+def test_destroy_deletes_the_saved_certificate(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    arn = deploy.load_state(site)["certificate_arn"]
+
+    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+
+    assert session.acm.deleted == [arn]
+    assert arn not in session.acm.certs
+    assert not (site / ".cloudease.json").exists()
+    _assert_api_shape("acm", "DeleteCertificate", {"CertificateArn": arn})
+
+
+def test_destroy_skips_resources_that_are_already_gone(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    session.cloudfront.distributions.clear()
+    session.cloudfront.oacs.clear()
+    session.waf.acls.clear()
+    session.acm.certs.clear()
+    session.s3.buckets.clear()
+
+    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+
+    assert session.cloudfront.deleted == []
+    assert session.cloudfront.deleted_oacs == []
+    assert session.waf.deleted == []
+    assert session.acm.deleted == []
+    assert session.s3.deleted_buckets == []
+    assert not (site / ".cloudease.json").exists()
+
+
+def test_destroy_keeps_state_when_the_certificate_is_in_use(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    session.acm.in_use = True
+
+    with pytest.raises(ClientError):
+        deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+
+    assert (site / ".cloudease.json").is_file()
+    assert session.acm.deleted == []
+    assert (site / "index.html").is_file()
+
+
+def test_destroy_skips_disable_when_the_distribution_is_off(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    dist = next(iter(session.cloudfront.distributions.values()))
+    dist["Config"]["Enabled"] = False
+    dist["Config"]["WebACLId"] = ""
+    session.cloudfront.updates.clear()
+
+    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+
+    assert session.cloudfront.updates == []
+    assert session.cloudfront.deleted[0][1] == "etag-1"
+    assert not (site / ".cloudease.json").exists()
+
+
+def test_destroy_with_only_a_bucket_calls_s3(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / ".cloudease.json").write_text(
+        '{"bucket": "cloudease-abcd", "region": "us-east-1"}\n'
+    )
+    session = FakeSession()
+    session.s3.buckets.add("cloudease-abcd")
+
+    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+
+    assert [name for name, _region in session.clients] == ["s3"]
+    assert session.s3.deleted_buckets == ["cloudease-abcd"]
+    assert session.s3.deleted_objects == []
+    assert not (site / ".cloudease.json").exists()
+
+
+def test_destroy_uses_assumed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    caller = FakeSession()
+    assumed = FakeSession()
+    deploy.deploy(site, session=assumed, sleep=lambda _seconds: None)
+    seen: dict[str, object] = {}
+
+    def fake_assume(session, role_arn, external_id, region):
+        seen["session"] = session
+        seen["role_arn"] = role_arn
+        seen["external_id"] = external_id
+        seen["region"] = region
+        return assumed
+
+    monkeypatch.setattr(deploy, "assume_role", fake_assume)
+    deploy.destroy(
+        site,
+        session=caller,
+        sleep=lambda _seconds: None,
+        role_arn=_ROLE_ARN,
+        external_id="ext-id",
+    )
+
+    assert seen["session"] is caller
+    assert seen["role_arn"] == _ROLE_ARN
+    assert seen["external_id"] == "ext-id"
+    assert seen["region"] == "us-east-1"
+    assert assumed.s3.deleted_buckets
+    assert caller.s3.deleted_buckets == []
+    assert not (site / ".cloudease.json").exists()
+
+
+def test_main_destroy_does_not_open_the_account_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = tmp_path / "notes"
+    site.mkdir()
+    calls: list[Path] = []
+
+    def boom() -> Path:
+        raise AssertionError("account file should stay closed")
+
+    def fake_destroy(folder: Path, **_kwargs: object) -> None:
+        calls.append(folder)
+        print(f"Removed the deployment for {folder}.")
+
+    monkeypatch.setattr(deploy, "default_db_path", boom)
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    assert deploy.main(["--destroy", str(site)]) == 0
+    assert calls == [Path(str(site))]
+    assert f"Removed the deployment for {site}." in capsys.readouterr().out
+
+    def fail_destroy(_folder: Path, **_kwargs: object) -> None:
+        raise deploy.DeployError("still in use")
+
+    monkeypatch.setattr(deploy, "destroy", fail_destroy)
+    assert deploy.main(["--destroy", str(site)]) == 1
+    assert "still in use" in capsys.readouterr().err
