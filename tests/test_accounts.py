@@ -1025,6 +1025,19 @@ def test_destroy_button_removes_the_saved_site(
         store,
     )
     assert status == 200
+    assert calls == []
+    assert page.split('id="confirm-site">', 1)[1].split("</p>", 1)[0] == "notes"
+    assert "Delete this deployment" in page
+    assert store.list_deploys(user_id)
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/destroy",
+        _body({"deploy_id": deploy_id, "confirm": "yes"}, token),
+        _cookie(token),
+        store,
+    )
+    assert status == 200
     assert page.split("<p>", 3)[3].split("</p>", 1)[0] == "Removed the deployment."
     assert "No sites yet." in page
     assert calls == [
@@ -1053,7 +1066,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        _body({"deploy_id": str(saved_id)}, token),
+        _body({"deploy_id": str(saved_id), "confirm": "yes"}, token),
         _cookie(token),
         store,
     )
@@ -1097,7 +1110,7 @@ def test_destroy_button_removes_the_saved_site(
     status, page, _headers = deploy.ui_request(
         "POST",
         "/destroy",
-        _body({"deploy_id": str(saved_id)}, token),
+        _body({"deploy_id": str(saved_id), "confirm": "yes"}, token),
         _cookie(token),
         store,
     )
@@ -1130,7 +1143,7 @@ def test_destroy_button_removes_the_saved_site(
         status, page, _headers = deploy.ui_request(
             "POST",
             "/destroy",
-            _body({"deploy_id": str(locked_id)}, token),
+            _body({"deploy_id": str(locked_id), "confirm": "yes"}, token),
             _cookie(token),
             store,
         )
