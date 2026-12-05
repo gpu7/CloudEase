@@ -38,7 +38,7 @@ While the command waits, it prints a validation CNAME. Add that record at your D
 
 After the certificate is issued, the command prints the CloudFront hostname. Point the domain at that hostname with a CNAME. A name at the zone apex, such as `example.com`, cannot be a CNAME. Use an ALIAS or ANAME record there instead. The site remains available at the `*.cloudfront.net` URL. A folder stays bound to the first domain you pass. Delete `.cloudease.json` before using a different name.
 
-The site root URL serves `index.html`. A second run of the same folder reuses the bucket and distribution, uploads the files again, and invalidates `/*`. Reuse state is stored in `.cloudease.json` inside that folder and is not uploaded. If the saved bucket or distribution is gone, delete `.cloudease.json` before deploying again.
+The site root URL serves `index.html`. A second run of the same folder reuses the bucket and distribution, uploads the files again, deletes objects that are no longer in the folder, and invalidates `/*`. The bucket itself is not deleted. Reuse state is stored in `.cloudease.json` inside that folder and is not uploaded. If the saved bucket or distribution is gone, delete `.cloudease.json` before deploying again.
 
 ## AWS credentials
 
@@ -61,7 +61,7 @@ The bucket is created in that region. If no region is set, the bucket is created
 The credentials need permission for:
 
 - `sts:GetCallerIdentity`
-- `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`
+- `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`
 - `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
 - `wafv2:CreateWebACL`, `wafv2:GetWebACL` unless you pass `--no-waf`
 - `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
