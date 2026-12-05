@@ -2,6 +2,7 @@ import http.client
 import os
 import sqlite3
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -666,3 +667,260 @@ def test_http_register_and_logout(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def _plan_text(page: str) -> str:
+    return page.split('id="plan">', 1)[1].split("</p>", 1)[0]
+
+
+def _trial_window(trial_ends: str) -> timedelta:
+    ends = datetime.strptime(trial_ends, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC)
+    return ends - datetime.now(UTC)
+
+
+def test_new_user_starts_on_a_trial(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, _username = _user(store, token)
+    plan = store.plan_for(user_id)
+    assert plan.status == "trial"
+    assert plan.expired is False
+    assert store.can_deploy(user_id)
+    window = _trial_window(plan.trial_ends)
+    assert timedelta(days=6, hours=23) < window < timedelta(days=7, minutes=1)
+
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert status == 200
+    assert _plan_text(page) == accounts.plan_label(plan)
+    assert 'name="plan" value="trial"' in page
+    assert 'name="plan" value="active"' in page
+    assert 'name="plan" value="inactive"' in page
+    status, page, _headers = deploy.ui_request("GET", "/", "", _cookie(token), store)
+    assert status == 200
+    deploy_form = page.split('action="/"', 1)[1].split("</form>", 1)[0]
+    assert '<button type="submit">Deploy</button>' in deploy_form
+    assert "disabled" not in deploy_form
+
+
+def test_inactive_plan_blocks_deploy_and_redeploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, username = _user(store, token)
+    calls: list[Path] = []
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        calls.append(folder)
+        print("uploaded")
+        return DEPLOY_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    body = urlencode({"folder": str(site), "waf": "1"})
+    status, _page = deploy.form_response(
+        "POST", body, user_id=user_id, username=username, store=store
+    )
+    assert status == 200
+    assert len(calls) == 1
+    deploy_id = store.list_deploys(user_id)[0].id
+
+    status, _page, headers = deploy.ui_request(
+        "POST", "/plan", urlencode({"plan": "inactive"}), _cookie(token), store
+    )
+    assert status == 303
+    assert dict(headers)["Location"] == "/account"
+    plan = store.plan_for(user_id)
+    assert plan.status == "inactive"
+    assert plan.expired is False
+    assert plan.trial_ends == ""
+
+    status, page, _headers = deploy.ui_request("GET", "/", "", _cookie(token), store)
+    assert status == 200
+    assert '<button type="submit" disabled>Deploy</button>' in page
+    assert page.split('id="plan-block">', 1)[1].split("</p>", 1)[0] == (
+        accounts.INACTIVE_MESSAGE
+    )
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert _plan_text(page) == accounts.plan_label(plan)
+    assert '<button type="submit" disabled>Redeploy</button>' in page
+
+    before = len(calls)
+    status, page = deploy.form_response(
+        "POST", body, user_id=user_id, username=username, store=store
+    )
+    assert status == 400
+    assert page.split('id="plan-block">', 1)[1].split("</p>", 1)[0] == (
+        accounts.INACTIVE_MESSAGE
+    )
+    assert '<button type="submit" disabled>Deploy</button>' in page
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/redeploy",
+        urlencode({"deploy_id": str(deploy_id)}),
+        _cookie(token),
+        store,
+    )
+    assert status == 400
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == accounts.INACTIVE_MESSAGE
+    assert len(calls) == before
+
+    status, page = deploy.form_response("POST", body)
+    assert status == 200
+    assert len(calls) == before + 1
+
+    status, _page, headers = deploy.ui_request(
+        "POST", "/plan", urlencode({"plan": "active"}), _cookie(token), store
+    )
+    assert status == 303
+    assert dict(headers)["Location"] == "/account"
+    active = store.plan_for(user_id)
+    assert active.status == "active"
+    assert active.trial_ends == ""
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert _plan_text(page) == accounts.plan_label(active)
+    assert '<button type="submit">Redeploy</button>' in page
+    status, _page = deploy.form_response(
+        "POST", body, user_id=user_id, username=username, store=store
+    )
+    assert status == 200
+    assert len(calls) == before + 2
+
+    status, _page, headers = deploy.ui_request(
+        "POST", "/plan", urlencode({"plan": "trial"}), _cookie(token), store
+    )
+    assert status == 303
+    assert dict(headers)["Location"] == "/account"
+    renewed = store.plan_for(user_id)
+    assert renewed.status == "trial"
+    assert renewed.expired is False
+    renewed_window = _trial_window(renewed.trial_ends)
+    assert timedelta(days=6, hours=23) < renewed_window < timedelta(days=7, minutes=1)
+
+
+def test_expired_trial_is_inactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    site = _site(tmp_path, monkeypatch)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, username = _user(store, token)
+    ended = "2000-01-01 00:00:00 UTC"
+    connection = sqlite3.connect(store.path)
+    connection.execute(
+        "UPDATE users SET trial_ends = ? WHERE id = ?",
+        (ended, user_id),
+    )
+    connection.commit()
+    connection.close()
+
+    plan = store.plan_for(user_id)
+    assert plan.status == "inactive"
+    assert plan.expired is True
+    assert plan.trial_ends == ended
+    assert store.can_deploy(user_id) is False
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert _plan_text(page) == accounts.plan_label(plan)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("expired trial must not deploy")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        urlencode({"folder": str(site)}),
+        user_id=user_id,
+        username=username,
+        store=store,
+    )
+    assert status == 400
+    assert page.split('id="plan-block">', 1)[1].split("</p>", 1)[0] == (
+        accounts.INACTIVE_MESSAGE
+    )
+
+
+def test_plan_choice_must_be_known(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD)
+    user_id, _username = _user(store, token)
+    before = store.plan_for(user_id)
+    status, page, _headers = deploy.ui_request(
+        "POST", "/plan", urlencode({"plan": "paid"}), _cookie(token), store
+    )
+    assert status == 400
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == (
+        "Plan must be trial, active, or inactive."
+    )
+    assert store.plan_for(user_id) == before
+    status, page, _headers = deploy.ui_request(
+        "GET", "/plan", "", _cookie(token), store
+    )
+    assert status == 404
+    assert page.split("<p>", 1)[1].split("</p>", 1)[0] == "Not found."
+
+
+def test_anonymous_plan_post_asks_for_login(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    status, page, headers = deploy.ui_request(
+        "POST", "/plan", urlencode({"plan": "active"}), None, store
+    )
+    assert status == 200
+    assert headers == []
+    assert _message(page) == "Log in to see your account."
+
+
+def test_cli_does_not_open_the_account_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = tmp_path / "notes"
+    site.mkdir()
+    calls: list[Path] = []
+
+    def boom() -> Path:
+        raise AssertionError("account file should stay closed")
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        calls.append(folder)
+        return DEPLOY_URL
+
+    monkeypatch.setattr(deploy, "default_db_path", boom)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    assert deploy.main([str(site)]) == 0
+    assert calls == [site]
+
+
+def test_old_user_rows_start_a_trial(tmp_path: Path) -> None:
+    path = tmp_path / "accounts.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO users (username, salt, password_hash)
+        VALUES ('ada', 'aa', 'bb')
+        """
+    )
+    connection.commit()
+    connection.close()
+    store = accounts.AccountStore(path)
+    plan = store.plan_for(1)
+    assert plan.status == "trial"
+    assert plan.expired is False
+    window = _trial_window(plan.trial_ends)
+    assert timedelta(days=6, hours=23) < window < timedelta(days=7, minutes=1)

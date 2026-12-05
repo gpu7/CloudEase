@@ -11,11 +11,17 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
+TRIAL_DAYS = 7
+PLAN_PRICE = "$7/month"
+INACTIVE_MESSAGE = (
+    "This account is inactive. Deploy and redeploy need a trial or active plan."
+)
+_PLANS = frozenset({"trial", "active", "inactive"})
 _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 _LOGIN_FAILED = "Unknown username or password."
 _REGISTER_FAILED = "Could not register that username."
@@ -23,6 +29,13 @@ _REGISTER_FAILED = "Could not register that username."
 
 class AccountError(Exception):
     """A registration, login, or saved-role request that should be shown."""
+
+
+@dataclass(frozen=True)
+class Plan:
+    status: str
+    trial_ends: str
+    expired: bool
 
 
 @dataclass(frozen=True)
@@ -106,7 +119,9 @@ class AccountStore:
                     id INTEGER PRIMARY KEY,
                     username TEXT NOT NULL UNIQUE,
                     salt TEXT NOT NULL,
-                    password_hash TEXT NOT NULL
+                    password_hash TEXT NOT NULL,
+                    plan TEXT NOT NULL DEFAULT 'trial',
+                    trial_ends TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -155,8 +170,13 @@ class AccountStore:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
-                    (name, salt.hex(), digest),
+                    """
+                    INSERT INTO users (
+                        username, salt, password_hash, plan, trial_ends
+                    )
+                    VALUES (?, ?, ?, 'trial', ?)
+                    """,
+                    (name, salt.hex(), digest, _trial_end()),
                 )
         except sqlite3.IntegrityError as exc:
             raise AccountError(_REGISTER_FAILED) from exc
@@ -209,6 +229,36 @@ class AccountStore:
         if row is None:
             return None
         return int(row["id"]), str(row["username"])
+
+    def plan_for(self, user_id: int) -> Plan:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT plan, trial_ends FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return Plan("inactive", "", False)
+        stored = str(row["plan"])
+        ends = str(row["trial_ends"])
+        if stored == "trial" and ends and ends <= _format_time(datetime.now(UTC)):
+            return Plan("inactive", ends, True)
+        if stored not in _PLANS:
+            return Plan("inactive", ends, False)
+        return Plan(stored, ends, False)
+
+    def can_deploy(self, user_id: int) -> bool:
+        return self.plan_for(user_id).status in {"trial", "active"}
+
+    def set_plan(self, user_id: int, plan: str) -> None:
+        choice = plan.strip()
+        if choice not in _PLANS:
+            raise AccountError("Plan must be trial, active, or inactive.")
+        ends = _trial_end() if choice == "trial" else ""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET plan = ?, trial_ends = ? WHERE id = ?",
+                (choice, ends, user_id),
+            )
 
     def add_role(self, user_id: int, name: str, role_arn: str, external_id: str) -> int:
         label = name.strip()
@@ -280,6 +330,22 @@ class AccountStore:
         for name, declaration in additions:
             if name not in columns:
                 conn.execute(f"ALTER TABLE deploys ADD COLUMN {name} {declaration}")
+        user_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(users)")}
+        user_additions = (
+            ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
+            ("trial_ends", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, declaration in user_additions:
+            if name not in user_columns:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
+        conn.execute(
+            """
+            UPDATE users
+            SET trial_ends = ?
+            WHERE plan = 'trial' AND trial_ends = ''
+            """,
+            (_trial_end(),),
+        )
 
     def record_deploy(
         self,
@@ -429,6 +495,23 @@ def register_page(message: str = "", username: str = "") -> str:
     )
 
 
+def _format_time(when: datetime) -> str:
+    return when.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _trial_end() -> str:
+    return _format_time(datetime.now(UTC) + timedelta(days=TRIAL_DAYS))
+
+
+def plan_label(plan: Plan) -> str:
+    price = f"({PLAN_PRICE}, test mode, no charge)"
+    if plan.status == "trial":
+        return f"Plan: trial until {plan.trial_ends} {price}."
+    if plan.expired:
+        return f"Plan: inactive (trial ended {plan.trial_ends}) {price}."
+    return f"Plan: {plan.status} {price}."
+
+
 def _deploy_record(row: sqlite3.Row) -> DeployRecord:
     return DeployRecord(
         int(row["id"]),
@@ -458,8 +541,20 @@ def account_page(
     role_name: str = "",
     role_arn: str = "",
     external_id: str = "",
+    plan: Plan | None = None,
 ) -> str:
     note = f"<p>{html.escape(message)}</p>" if message else ""
+    allow_deploy = plan is None or plan.status != "inactive"
+    plan_html = ""
+    if plan is not None:
+        plan_html = (
+            f'<h2>Plan</h2><p id="plan">{html.escape(plan_label(plan))}</p>'
+            '<form method="post" action="/plan">'
+            '<p><button type="submit" name="plan" value="trial">Trial</button> '
+            '<button type="submit" name="plan" value="active">Active</button> '
+            '<button type="submit" name="plan" value="inactive">Inactive</button></p>'
+            "</form>"
+        )
     role_rows = ""
     if roles:
         items = []
@@ -481,10 +576,11 @@ def account_page(
             waf_label = "WAF on" if record.waf else "WAF off"
             button = ""
             if record.folder:
+                disabled = "" if allow_deploy else " disabled"
                 button = (
                     '<form method="post" action="/redeploy">'
                     f'<input type="hidden" name="deploy_id" value="{record.id}">'
-                    '<button type="submit">Redeploy</button></form>'
+                    f'<button type="submit"{disabled}>Redeploy</button></form>'
                 )
             items.append(
                 "<li>"
@@ -503,6 +599,7 @@ def account_page(
         "Account",
         f"""<p>Logged in as {html.escape(username)}.</p>
 {note}
+{plan_html}
 <h2>Saved roles</h2>
 {role_rows}
 <form method="post" action="/account" autocomplete="off">
