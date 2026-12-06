@@ -70,8 +70,7 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
     }
     assert by_sid["WebAclManagedRuleGroup"]["Action"] == "wafv2:CreateWebACL"
     assert by_sid["WebAclManagedRuleGroup"]["Resource"] == (
-        "arn:aws:wafv2:us-east-1:aws:global/managedruleset/"
-        "AWSManagedRulesCommonRuleSet/*"
+        "arn:aws:wafv2:us-east-1:CUSTOMER_ACCOUNT_ID:global/managedruleset/*/*"
     )
     assert by_sid["CertificateRead"]["Resource"] == (
         "arn:aws:acm:us-east-1:CUSTOMER_ACCOUNT_ID:certificate/*"
@@ -248,8 +247,7 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
     assert "wafv2:TagResource" in deploy_text
     assert "wafv2:TagResource" not in teardown_text
     assert (
-        "arn:aws:wafv2:us-east-1:aws:global/managedruleset/"
-        "AWSManagedRulesCommonRuleSet/*"
+        "arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/managedruleset/*/*"
     ) in deploy_text
     teardown = policies["CloudEaseTeardown"]["PolicyDocument"]["Statement"]
     teardown_by_sid = {item["Sid"]: item for item in teardown}

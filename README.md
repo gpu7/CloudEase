@@ -111,7 +111,7 @@ The credentials need permission for:
 - `sts:GetCallerIdentity`
 - `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`, `s3:PutBucketTagging`
 - `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
-- `wafv2:CreateWebACL`, `wafv2:GetWebACL`, and `wafv2:TagResource` unless you pass `--no-waf`. `CreateWebACL` is also allowed on the AWS managed rule group `AWSManagedRulesCommonRuleSet`. Deploy does not call `wafv2:ListWebACLs`.
+- `wafv2:CreateWebACL`, `wafv2:GetWebACL`, and `wafv2:TagResource` unless you pass `--no-waf`. `CreateWebACL` is also allowed on `managedruleset/*/*` in this account, which is the resource IAM checks when the web ACL uses an AWS managed rule group. Deploy does not call `wafv2:ListWebACLs`.
 - `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
@@ -162,7 +162,7 @@ In the trust policy, replace `REPLACE_WITH_CLOUDEASE_DEPLOYER_ROLE_ARN` with the
 
 In the deploy policy, replace every `CUSTOMER_ACCOUNT_ID` with the 12-digit id of this account, the account where you create the role. That account owns the bucket and the distribution. Use the CloudEase account id there only when you are deploying inside the CloudEase account.
 
-`distribution/*` and `origin-access-control/*` cover those resources in this account. CloudFront assigns the id when it creates the resource, so the role cannot name one distribution ahead of time. `cloudfront:CreateDistribution` and `cloudfront:CreateOriginAccessControl` stay on `*` because those actions have no resource ARN. `acm:RequestCertificate` and `acm:ListCertificates` stay on `*` for the same reason. Web ACLs stay limited to names that start with `cloudease-` in `us-east-1` global. Creating one also allows `wafv2:CreateWebACL` on `arn:aws:wafv2:us-east-1:aws:global/managedruleset/AWSManagedRulesCommonRuleSet/*`, because the web ACL uses that AWS managed rule group. `wafv2:TagResource` is on the same `cloudease-*` web ACL ARN, because create sends the `cloudease=true` tag. `wafv2:ListWebACLs` is omitted. That action has no resource ARN, and deploy does not list web ACLs.
+`distribution/*` and `origin-access-control/*` cover those resources in this account. CloudFront assigns the id when it creates the resource, so the role cannot name one distribution ahead of time. `cloudfront:CreateDistribution` and `cloudfront:CreateOriginAccessControl` stay on `*` because those actions have no resource ARN. `acm:RequestCertificate` and `acm:ListCertificates` stay on `*` for the same reason. Web ACLs stay limited to names that start with `cloudease-` in `us-east-1` global. Creating one also allows `wafv2:CreateWebACL` on `arn:aws:wafv2:us-east-1:<account>:global/managedruleset/*/*`. IAM authorizes that wildcard when the web ACL references an AWS managed rule group. `wafv2:TagResource` is on the same `cloudease-*` web ACL ARN, because create sends the `cloudease=true` tag. `wafv2:ListWebACLs` is omitted. That action has no resource ARN, and deploy does not list web ACLs.
 
 Editing these files does not change a role you already attached. `--role-arn` and `--external-id` work the same way.
 

@@ -962,6 +962,9 @@ def _run_deploy(
     hidden = (secrets[0], secrets[1])
     try:
         deploy.report("starting deploy", record)
+        role_name = _role_name(secrets[0])
+        if role_name:
+            deploy.report(f"using role {role_name}", record)
         if refresh and site.source_kind == "git":
             refresh_source(folder, site.source)
         if not store.can_deploy(user_id):
@@ -1347,10 +1350,24 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
     return "".join(parts)
 
 
+def _role_name(role_arn: str) -> str:
+    """Last path segment of a role ARN, when it is a normal IAM name."""
+    name = role_arn.rsplit("/", 1)[-1]
+    if re.fullmatch(r"[\w+=,.@-]+", name):
+        return name
+    return ""
+
+
 def _connect_html(store: AccountStore, user_id: int, token: str) -> str:
     account_id = store.connected_account_id(user_id)
     if account_id:
+        secrets = store.connection_secrets(user_id)
+        role_name = _role_name(secrets[0]) if secrets else ""
+        role_line = (
+            f'<p id="role">Role {html.escape(role_name)}.</p>' if role_name else ""
+        )
         return f"""<p id="account">AWS account {account_id} is connected.</p>
+{role_line}
 <form method="post" action="/disconnect">
 {csrf_input(token)}
 <p><button id="disconnect" type="submit">Disconnect AWS</button></p>
