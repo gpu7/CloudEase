@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir . \
     && chmod 755 /app/entrypoint.sh
 
 ENV PORT=8080
+ENV PYTHONUNBUFFERED=1
 ENV CLOUDEASE_CONTROL_DB=/var/lib/cloudease/control.sqlite
 EXPOSE 8080
 CMD ["/app/entrypoint.sh"]

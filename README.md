@@ -266,6 +266,8 @@ The stack must be launched in the account that will own the bucket and the distr
 
 WAF is on for every hosted deploy. There is no custom-domain field in this slice. Upload a folder of static files, such as index.html, CSS, JavaScript, and images. If you also paste a Git URL, the folder is deployed. Git URLs must be `https` on `github.com` or `gitlab.com`.
 
+A hosted deploy writes one progress line per step. Each line starts with a UTC timestamp, for example `2026-12-06T19:53:08Z waiting for distribution status`. An upload line includes the file count. The lines do not include a role ARN, an external ID, or an access key. The job page still shows running, done, or error. From `controlplane/`, run `npx wrangler tail` while that page is open. A change to this logging needs `npx wrangler deploy` from `controlplane/`.
+
 The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentials.
 
 ## Releases
