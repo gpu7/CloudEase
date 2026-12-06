@@ -72,7 +72,7 @@ Put the `whsec_` secret it prints in `CLOUDEASE_STRIPE_WEBHOOK_SECRET` and resta
 
 `python deploy.py /path/to/folder`, `python deploy.py --status /path/to/folder`, and `python deploy.py --destroy --yes /path/to/folder` never read `accounts.sqlite` and never look at trial, active, or inactive. Anyone who can run the command on this machine can deploy while every account is inactive. That bypass is intentional.
 
-The command prints the HTTPS URL when the distribution is deployed, then a rough monthly cost estimate for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). When WAF is attached, that line also includes the web ACL, the managed rule group, and request inspection. That figure is an estimate, not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
+The command prints the HTTPS URL when the distribution is deployed, then one cost line for a small site (10 GB transfer, 1 million requests, and 1 GB of S3 storage). The line starts with `Estimated monthly cost (estimate only, not a bill):`. The form shows that same sentence. When WAF is attached, the line also includes the web ACL, the managed rule group, and request inspection. The figure is an estimate, not a quote and not a bill. The first deploy usually takes several minutes. The distribution uses price class 100 (United States, Canada, and Europe). CloudFront charges apply until you delete it.
 
 A deploy creates or reuses a WAFv2 web ACL in `us-east-1` and attaches it to the distribution. Pass `--no-waf`, or clear Enable WAF on the form, to leave it off. On a folder that already has an ACL, that detaches it from the distribution and does not delete it. The name and ARN stay in `.cloudease.json`, and the next deploy without `--no-waf` attaches that same ACL. `--destroy` deletes it. The ACL allows requests by default and includes the AWS managed rule group `AWSManagedRulesCommonRuleSet`. A web ACL costs about $5 per month, the rule group about $1 per month, and request inspection about $0.60 per million requests. Those monthly ACL and rule charges continue while the ACL exists, including after it is detached. Request inspection stops while it is detached. With WAF attached, the cost line includes those amounts for the assumed 1 million requests, about $6.62 in total. Without WAF, the line stays the CloudFront and S3 estimate of about $0.02 and does not include a detached ACL. When it is attached, the command prints `WAF attached: AWSManagedRulesCommonRuleSet`. `--waf` is still accepted and means the same as the default.
 
@@ -219,7 +219,7 @@ Do not tag a commit whose `project.version` does not match the tag.
 
 ## CI
 
-Pushes and pull requests to `main` run on Python 3.12 with [uv](https://docs.astral.sh/uv/): `ruff check`, `ruff format --check`, and `pytest`.
+Pushes and pull requests to `main` run on Python 3.12 with [uv](https://docs.astral.sh/uv/): `ruff check`, `ruff format --check`, and `pytest`. That default test run does not install moto and does not need AWS credentials.
 
 ```bash
 uv sync --python 3.12 --dev
@@ -228,4 +228,15 @@ uv run ruff format --check .
 uv run pytest
 ```
 
+An opt-in test runs the core deploy, redeploy, and destroy flow against [moto](https://docs.getmoto.org/), a local AWS mock. It does not call live AWS. botocore's `CreateDistribution` input does not accept `Tags`, so that test translates the one call to `CreateDistributionWithTags` and leaves `deploy.py` unchanged. Set `CLOUDEASE_MOTO=1` or the file stays skipped:
+
+```bash
+uv sync --group moto
+CLOUDEASE_MOTO=1 uv run --group moto pytest tests/test_moto_deploy.py
+```
+
 The same Ruff checks are in `.pre-commit-config.yaml`. Security reports go to the contact in [SECURITY.md](SECURITY.md). Do not open a public issue.
+
+## Draft terms and privacy
+
+[TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md) are drafts for this prototype. They are not legal advice and they are not policies for a launched service.

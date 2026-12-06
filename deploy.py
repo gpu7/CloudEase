@@ -1325,7 +1325,7 @@ def monthly_cost_line(waf: bool = False) -> str:
             + (ASSUMED_REQUESTS / 1_000_000) * WAF_USD_PER_MILLION
         )
         detail += ", plus WAF"
-    return f"Estimated monthly cost: ~${cost:.2f} {detail})"
+    return f"Estimated monthly cost (estimate only, not a bill): ~${cost:.2f} {detail})"
 
 
 def report_success(
@@ -1372,7 +1372,7 @@ def _outcome_lines(text: str) -> tuple[str | None, str | None]:
     for line in text.splitlines():
         if url is None and line.startswith("https://") and " " not in line:
             url = line
-        if cost is None and line.startswith("Estimated monthly cost:"):
+        if cost is None and line.startswith("Estimated monthly cost"):
             cost = line
     return url, cost
 
