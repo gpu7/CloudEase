@@ -50,7 +50,25 @@ Register and log in from that page to keep roles and deploy history on this mach
 
 A login lasts 24 hours. Set `CLOUDEASE_SESSION_HOURS` to a whole number from 1 to 168 before starting the form to change that. When the time is up, the form asks you to log in again. Each form post includes a hidden token tied to that login. If the token is missing or stale, reload the page and submit again.
 
-The plan is a local test stub priced at $7/month. It does not charge a card. A new account starts on a 7-day trial. The account page can switch that account to trial or inactive. Trial and active can deploy. Inactive disables Deploy and Redeploy on the form, and the server refuses those posts. Destroy stays available. The Active button is hidden unless you start the form with `CLOUDEASE_PLAN_OVERRIDE=1` or `CLOUDEASE_PLAN_OVERRIDE=true`. That override is a local test switch. It does not charge a card.
+The $7/month plan is a Stripe subscription in test mode. A new account starts on a 7-day trial. Deploy and Redeploy need a trial or an active plan. Inactive disables those buttons on the form, and the server refuses those posts. Destroy stays available. Subscribe on the account page opens Stripe Checkout. Coming back from Checkout marks the plan active when the payment is paid. Manage billing opens the Stripe Customer Portal once a customer id is stored.
+
+Use a test secret key. Live keys are refused and no request is sent. Before `python deploy.py --ui`:
+
+```bash
+export CLOUDEASE_STRIPE_SECRET_KEY=sk_test_...
+```
+
+The value must start with `sk_test_`. A key that starts with `sk_live_` or `rk_live_` is rejected. Optionally set `CLOUDEASE_STRIPE_PRICE_ID` to a test price id that starts with `price_`. Without it, Checkout uses a $7 monthly price named CloudEase. Pay with the test card `4242 4242 4242 4242`, any future expiry, and any CVC. Keep the form at <http://127.0.0.1:8765>. Checkout returns to that address.
+
+Coming back from Checkout updates the plan without a webhook. Cancel, renewal, and a failed payment need the Stripe CLI:
+
+```bash
+stripe listen --forward-to localhost:8765/stripe/webhook
+```
+
+Put the `whsec_` secret it prints in `CLOUDEASE_STRIPE_WEBHOOK_SECRET` and restart the form. Opening the account page also reads a stored subscription and updates the plan. In the Stripe test dashboard, turn on the customer portal once (Settings, Billing, Customer portal). Until you do, Manage billing shows Stripe's error on the account page.
+
+`CLOUDEASE_PLAN_OVERRIDE=1` or `CLOUDEASE_PLAN_OVERRIDE=true` shows Trial, Active, and Inactive instead of Subscribe. That switch does not call Stripe and does not charge a card. The command line does not charge a card either.
 
 `python deploy.py /path/to/folder`, `python deploy.py --status /path/to/folder`, and `python deploy.py --destroy --yes /path/to/folder` never read `accounts.sqlite` and never look at trial, active, or inactive. Anyone who can run the command on this machine can deploy while every account is inactive. That bypass is intentional.
 

@@ -25,7 +25,7 @@ SESSION_HOURS_MAX = 168
 CSRF_FIELD = "csrf"
 CSRF_EXPIRED = "The form expired. Reload the page and try again."
 PLAN_OVERRIDE_DENIED = (
-    "Active is only available when the local plan override is turned on."
+    "Plan changes are only available when the local plan override is turned on."
 )
 INACTIVE_MESSAGE = (
     "This account is inactive. Deploy and redeploy need a trial or active plan."
@@ -45,6 +45,7 @@ class Plan:
     status: str
     trial_ends: str
     expired: bool
+    stripe_customer_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,9 @@ class AccountStore:
                     salt TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
                     plan TEXT NOT NULL DEFAULT 'trial',
-                    trial_ends TEXT NOT NULL DEFAULT ''
+                    trial_ends TEXT NOT NULL DEFAULT '',
+                    stripe_customer_id TEXT NOT NULL DEFAULT '',
+                    stripe_subscription_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -329,18 +332,22 @@ class AccountStore:
     def plan_for(self, user_id: int) -> Plan:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT plan, trial_ends FROM users WHERE id = ?",
+                """
+                SELECT plan, trial_ends, stripe_customer_id
+                FROM users WHERE id = ?
+                """,
                 (user_id,),
             ).fetchone()
         if row is None:
-            return Plan("inactive", "", False)
+            return Plan("inactive", "", False, "")
         stored = str(row["plan"])
         ends = str(row["trial_ends"])
+        customer = str(row["stripe_customer_id"] or "")
         if stored == "trial" and ends and ends <= _format_time(datetime.now(UTC)):
-            return Plan("inactive", ends, True)
+            return Plan("inactive", ends, True, customer)
         if stored not in _PLANS:
-            return Plan("inactive", ends, False)
-        return Plan(stored, ends, False)
+            return Plan("inactive", ends, False, customer)
+        return Plan(stored, ends, False, customer)
 
     def can_deploy(self, user_id: int) -> bool:
         return self.plan_for(user_id).status in {"trial", "active"}
@@ -354,6 +361,70 @@ class AccountStore:
             conn.execute(
                 "UPDATE users SET plan = ?, trial_ends = ? WHERE id = ?",
                 (choice, ends, user_id),
+            )
+
+    def stripe_ids(self, user_id: int) -> tuple[str, str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT stripe_customer_id, stripe_subscription_id
+                FROM users WHERE id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return "", ""
+        return (
+            str(row["stripe_customer_id"] or ""),
+            str(row["stripe_subscription_id"] or ""),
+        )
+
+    def user_exists(self, user_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        return row is not None
+
+    def user_for_stripe_customer(self, customer_id: str) -> int | None:
+        if not customer_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE stripe_customer_id = ?",
+                (customer_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["id"])
+
+    def set_stripe_billing(
+        self,
+        user_id: int,
+        *,
+        customer_id: str,
+        subscription_id: str,
+        plan: str,
+    ) -> None:
+        if plan not in {"active", "inactive"}:
+            raise AccountError("Plan must be trial, active, or inactive.")
+        current_customer, current_subscription = self.stripe_ids(user_id)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET plan = ?, trial_ends = ?, stripe_customer_id = ?,
+                    stripe_subscription_id = ?
+                WHERE id = ?
+                """,
+                (
+                    plan,
+                    "",
+                    customer_id or current_customer,
+                    subscription_id or current_subscription,
+                    user_id,
+                ),
             )
 
     def add_role(self, user_id: int, name: str, role_arn: str, external_id: str) -> int:
@@ -430,6 +501,8 @@ class AccountStore:
         user_additions = (
             ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
             ("trial_ends", "TEXT NOT NULL DEFAULT ''"),
+            ("stripe_customer_id", "TEXT NOT NULL DEFAULT ''"),
+            ("stripe_subscription_id", "TEXT NOT NULL DEFAULT ''"),
         )
         for name, declaration in user_additions:
             if name not in user_columns:
@@ -629,7 +702,7 @@ def _trial_end() -> str:
 
 
 def plan_label(plan: Plan) -> str:
-    price = f"({PLAN_PRICE}, test mode, no charge)"
+    price = f"({PLAN_PRICE}, Stripe test mode)"
     if plan.status == "trial":
         return f"Plan: trial until {plan.trial_ends} {price}."
     if plan.expired:
@@ -677,26 +750,29 @@ def account_page(
     csrf = csrf_input(session_token)
     plan_html = ""
     if plan is not None:
-        active_button = ""
+        label = f'<h2>Plan</h2><p id="plan">{html.escape(plan_label(plan))}</p>'
         if allow_active:
-            active_button = (
+            plan_html = (
+                f"{label}"
+                "<p>Plan override is on. Active does not charge a card.</p>"
+                f'<form method="post" action="/plan">{csrf}'
+                '<p><button type="submit" name="plan" value="trial">Trial</button> '
                 '<button type="submit" name="plan" value="active">Active</button> '
+                '<button type="submit" name="plan" value="inactive">'
+                "Inactive</button></p>"
+                "</form>"
             )
-            override_note = "<p>Plan override is on. Active does not charge a card.</p>"
         else:
-            override_note = (
-                "<p>Active needs the local plan override. "
-                "Start the form with CLOUDEASE_PLAN_OVERRIDE=1.</p>"
-            )
-        plan_html = (
-            f'<h2>Plan</h2><p id="plan">{html.escape(plan_label(plan))}</p>'
-            f"{override_note}"
-            f'<form method="post" action="/plan">{csrf}'
-            '<p><button type="submit" name="plan" value="trial">Trial</button> '
-            f"{active_button}"
-            '<button type="submit" name="plan" value="inactive">Inactive</button></p>'
-            "</form>"
-        )
+            links = ""
+            if plan.stripe_customer_id:
+                links += '<p><a href="/billing/portal">Manage billing</a></p>'
+            if plan.status != "active":
+                links += (
+                    f'<form method="post" action="/billing/checkout">{csrf}'
+                    '<p><button type="submit">Subscribe</button></p>'
+                    "</form>"
+                )
+            plan_html = f"{label}{links}"
     role_rows = ""
     if roles:
         items = []
