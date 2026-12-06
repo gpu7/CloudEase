@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
+from botocore.exceptions import ClientError
 
 import accounts
 import billing
@@ -553,6 +554,49 @@ def test_hosted_deploy_error_log_redacts_secrets(
         assert ROLE not in text
         assert EXTERNAL not in text
         assert "AKIA" not in text
+
+
+def test_hosted_aws_error_fails_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise ClientError(
+            {
+                "Error": {
+                    "Code": "AccessDeniedException",
+                    "Message": f"User {ROLE} with {EXTERNAL} was denied",
+                },
+                "ResponseMetadata": {"HTTPStatusCode": 400},
+            },
+            "CreateWebACL",
+        )
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>")
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    status, page, job_headers = controlplane.control_request(
+        "GET", _location(response_headers), b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "error"
+    message = html.unescape(page.split('id="message">', 1)[1].split("<", 1)[0])
+    logged = capsys.readouterr().err
+    progress = _progress_text(job_headers)
+    assert "AccessDeniedException" in message
+    assert "CreateWebACL" in message
+    for text in (message, logged, progress):
+        assert "error:" in text
+        assert ROLE not in text
+        assert EXTERNAL not in text
 
 
 def test_inactive_deploy_does_not_call_deploy(

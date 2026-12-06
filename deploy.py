@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import fcntl
 import hashlib
@@ -27,7 +28,7 @@ from urllib.parse import parse_qs
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 import billing
 from accounts import (
@@ -230,7 +231,7 @@ def report(message: str, progress: Callable[[str], None] | None = None) -> None:
 def redact_text(message: str, *hidden: str) -> str:
     """Remove ARNs, access keys, and caller-supplied secrets."""
     text = _SECRET_TEXT.sub("[redacted]", _ARN_TEXT.sub("[redacted]", message))
-    for value in hidden:
+    for value in (*hidden, *_HIDDEN_TEXT.get()):
         if value:
             text = text.replace(value, "[redacted]")
     text = " ".join(text.split())
@@ -245,6 +246,60 @@ def public_failure(exc: BaseException, *hidden: str) -> str:
     if detail:
         return f"error: {type(exc).__name__}: {detail}"
     return f"error: {type(exc).__name__}"
+
+
+_HIDDEN_TEXT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "cloudease_hidden_log_text",
+    default=(),
+)
+
+
+def _aws_summary(operation: str, exc: BaseException, code: str) -> str:
+    if isinstance(exc, ClientError):
+        raw = str(exc.response.get("Error", {}).get("Message", ""))
+    else:
+        raw = str(exc)
+    detail = redact_text(raw)
+    summary = f"{operation} failed: {code}"
+    if detail and detail != code:
+        summary = f"{summary}: {detail}"
+    return summary
+
+
+def _aws_deploy_error(
+    operation: str,
+    exc: BaseException,
+    progress: Callable[[str], None] | None,
+    code: str,
+) -> DeployError:
+    summary = _aws_summary(operation, exc, code)
+    report(f"error: {type(exc).__name__}: {summary}", progress)
+    return DeployError(summary)
+
+
+def aws_call[T](
+    operation: str,
+    fn: Callable[[], T],
+    progress: Callable[[str], None] | None = None,
+    *,
+    absent: frozenset[str] = frozenset(),
+    log_finished: bool = True,
+) -> T:
+    """Log one AWS call, then return its result or raise ``DeployError``."""
+    report(f"calling {operation}", progress)
+    try:
+        result = fn()
+    except ClientError as exc:
+        code = _error_code(exc) or "error"
+        if code in absent:
+            report(f"error: ClientError: {operation} failed: {code}", progress)
+            raise
+        raise _aws_deploy_error(operation, exc, progress, code) from exc
+    except BotoCoreError as exc:
+        raise _aws_deploy_error(operation, exc, progress, type(exc).__name__) from exc
+    if log_finished:
+        report(f"finished {operation}", progress)
+    return result
 
 
 def assume_role(session, role_arn: str, external_id: str | None, region: str):
@@ -381,26 +436,37 @@ def prune_stale_objects(s3, bucket: str, keep: set[str]) -> None:
             print(f"deleted {item['Key']}", file=sys.stderr)
 
 
-def ensure_oac(cloudfront, oac_id: str | None) -> str:
+def ensure_oac(
+    cloudfront,
+    oac_id: str | None,
+    progress: Callable[[str], None] | None = None,
+) -> str:
     if oac_id:
         try:
-            cloudfront.get_origin_access_control(Id=oac_id)
+            aws_call(
+                "GetOriginAccessControl",
+                lambda: cloudfront.get_origin_access_control(Id=oac_id),
+                progress,
+                absent=frozenset({"NoSuchOriginAccessControl", "404"}),
+            )
         except ClientError as exc:
-            if _error_code(exc) in {"NoSuchOriginAccessControl", "404"}:
-                raise DeployError(
-                    "Saved origin access control was not found. "
-                    "Delete .cloudease.json in the site folder to start over."
-                ) from exc
-            raise
+            raise DeployError(
+                "Saved origin access control was not found. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
         return oac_id
-    created = cloudfront.create_origin_access_control(
-        OriginAccessControlConfig={
-            "Name": f"cloudease-{secrets.token_hex(4)}",
-            "Description": "CloudEase S3 origin",
-            "SigningProtocol": "sigv4",
-            "SigningBehavior": "always",
-            "OriginAccessControlOriginType": "s3",
-        }
+    created = aws_call(
+        "CreateOriginAccessControl",
+        lambda: cloudfront.create_origin_access_control(
+            OriginAccessControlConfig={
+                "Name": f"cloudease-{secrets.token_hex(4)}",
+                "Description": "CloudEase S3 origin",
+                "SigningProtocol": "sigv4",
+                "SigningBehavior": "always",
+                "OriginAccessControlOriginType": "s3",
+            }
+        ),
+        progress,
     )
     return created["OriginAccessControl"]["Id"]
 
@@ -550,19 +616,26 @@ def _waf_visibility(metric_name: str) -> dict[str, object]:
     }
 
 
-def ensure_web_acl(waf, state: dict[str, str]) -> dict[str, str]:
+def ensure_web_acl(
+    waf,
+    state: dict[str, str],
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, str]:
     name = state.get("web_acl_name")
     acl_id = state.get("web_acl_id")
     if name and acl_id:
         try:
-            current = waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=acl_id)
+            current = aws_call(
+                "GetWebACL",
+                lambda: waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=acl_id),
+                progress,
+                absent=frozenset({"WAFNonexistentItemException", "404"}),
+            )
         except ClientError as exc:
-            if _error_code(exc) in {"WAFNonexistentItemException", "404"}:
-                raise DeployError(
-                    "Saved web ACL was not found. "
-                    "Delete .cloudease.json in the site folder to start over."
-                ) from exc
-            raise
+            raise DeployError(
+                "Saved web ACL was not found. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
         acl = current["WebACL"]
         return {
             "web_acl_name": acl["Name"],
@@ -571,27 +644,31 @@ def ensure_web_acl(waf, state: dict[str, str]) -> dict[str, str]:
         }
 
     created_name = f"cloudease-{secrets.token_hex(4)}"
-    created = waf.create_web_acl(
-        Name=created_name,
-        Scope="CLOUDFRONT",
-        DefaultAction={"Allow": {}},
-        Description="CloudEase CloudFront web ACL",
-        Rules=[
-            {
-                "Name": MANAGED_RULE_GROUP,
-                "Priority": 0,
-                "Statement": {
-                    "ManagedRuleGroupStatement": {
-                        "VendorName": "AWS",
-                        "Name": MANAGED_RULE_GROUP,
-                    }
-                },
-                "OverrideAction": {"None": {}},
-                "VisibilityConfig": _waf_visibility("cloudeaseCommonRules"),
-            }
-        ],
-        VisibilityConfig=_waf_visibility("cloudeaseWebAcl"),
-        Tags=[{"Key": TAG_KEY, "Value": TAG_VALUE}],
+    created = aws_call(
+        "CreateWebACL",
+        lambda: waf.create_web_acl(
+            Name=created_name,
+            Scope="CLOUDFRONT",
+            DefaultAction={"Allow": {}},
+            Description="CloudEase CloudFront web ACL",
+            Rules=[
+                {
+                    "Name": MANAGED_RULE_GROUP,
+                    "Priority": 0,
+                    "Statement": {
+                        "ManagedRuleGroupStatement": {
+                            "VendorName": "AWS",
+                            "Name": MANAGED_RULE_GROUP,
+                        }
+                    },
+                    "OverrideAction": {"None": {}},
+                    "VisibilityConfig": _waf_visibility("cloudeaseCommonRules"),
+                }
+            ],
+            VisibilityConfig=_waf_visibility("cloudeaseWebAcl"),
+            Tags=[{"Key": TAG_KEY, "Value": TAG_VALUE}],
+        ),
+        progress,
     )
     summary = created["Summary"]
     return {
@@ -671,18 +748,22 @@ def ensure_distribution(
     web_acl_arn: str | None = None,
     alias_domain: str | None = None,
     certificate_arn: str | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> tuple[str, str, bool]:
     """Return distribution id, domain name, and whether an existing one was reused."""
     if distribution_id:
         try:
-            current = cloudfront.get_distribution(Id=distribution_id)
+            current = aws_call(
+                "GetDistribution",
+                lambda: cloudfront.get_distribution(Id=distribution_id),
+                progress,
+                absent=frozenset({"NoSuchDistribution", "404"}),
+            )
         except ClientError as exc:
-            if _error_code(exc) in {"NoSuchDistribution", "404"}:
-                raise DeployError(
-                    "Saved CloudFront distribution was not found. "
-                    "Delete .cloudease.json in the site folder to start over."
-                ) from exc
-            raise
+            raise DeployError(
+                "Saved CloudFront distribution was not found. "
+                "Delete .cloudease.json in the site folder to start over."
+            ) from exc
         distribution = current["Distribution"]
         return distribution["Id"], distribution["DomainName"], True
 
@@ -724,9 +805,13 @@ def ensure_distribution(
     config["CustomErrorResponses"] = _spa_error_responses()
     if web_acl_arn:
         config["WebACLId"] = web_acl_arn
-    created = cloudfront.create_distribution(
-        DistributionConfig=config,
-        Tags={"Items": [{"Key": TAG_KEY, "Value": TAG_VALUE}]},
+    created = aws_call(
+        "CreateDistribution",
+        lambda: cloudfront.create_distribution(
+            DistributionConfig=config,
+            Tags={"Items": [{"Key": TAG_KEY, "Value": TAG_VALUE}]},
+        ),
+        progress,
     )
     distribution = created["Distribution"]
     return distribution["Id"], distribution["DomainName"], False
@@ -739,9 +824,14 @@ def sync_distribution(
     alias_domain: str | None = None,
     certificate_arn: str | None = None,
     detach_waf: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     """Apply SPA errors, a web ACL change, and an alternate domain in one update."""
-    current = cloudfront.get_distribution_config(Id=distribution_id)
+    current = aws_call(
+        "GetDistributionConfig",
+        lambda: cloudfront.get_distribution_config(Id=distribution_id),
+        progress,
+    )
     config = current["DistributionConfig"]
     changed = False
     if not _has_spa_errors(config):
@@ -764,14 +854,24 @@ def sync_distribution(
         changed = True
     if not changed:
         return
-    cloudfront.update_distribution(
-        DistributionConfig=config,
-        Id=distribution_id,
-        IfMatch=current["ETag"],
+    aws_call(
+        "UpdateDistribution",
+        lambda: cloudfront.update_distribution(
+            DistributionConfig=config,
+            Id=distribution_id,
+            IfMatch=current["ETag"],
+        ),
+        progress,
     )
 
 
-def put_bucket_policy(s3, bucket: str, account_id: str, distribution_id: str) -> None:
+def put_bucket_policy(
+    s3,
+    bucket: str,
+    account_id: str,
+    distribution_id: str,
+    progress: Callable[[str], None] | None = None,
+) -> None:
     source_arn = f"arn:aws:cloudfront::{account_id}:distribution/{distribution_id}"
     policy = {
         "Version": "2012-10-17",
@@ -786,7 +886,11 @@ def put_bucket_policy(s3, bucket: str, account_id: str, distribution_id: str) ->
             }
         ],
     }
-    s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
+    aws_call(
+        "PutBucketPolicy",
+        lambda: s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy)),
+        progress,
+    )
 
 
 def wait_until_deployed(
@@ -799,9 +903,15 @@ def wait_until_deployed(
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     report("waiting for distribution status", progress)
     while True:
-        current = cloudfront.get_distribution(Id=distribution_id)
+        current = aws_call(
+            "GetDistribution",
+            lambda: cloudfront.get_distribution(Id=distribution_id),
+            progress,
+            log_finished=False,
+        )
         status = current["Distribution"]["Status"]
         report(f"distribution {distribution_id} status {status}", progress)
+        report("finished GetDistribution", progress)
         if status == "Deployed":
             return
         if now() >= deadline:
@@ -818,23 +928,33 @@ def invalidate_and_wait(
     now=time.monotonic,
     progress: Callable[[str], None] | None = None,
 ) -> None:
-    created = cloudfront.create_invalidation(
-        DistributionId=distribution_id,
-        InvalidationBatch={
-            "Paths": {"Quantity": 1, "Items": ["/*"]},
-            "CallerReference": f"cloudease-{secrets.token_hex(8)}",
-        },
+    created = aws_call(
+        "CreateInvalidation",
+        lambda: cloudfront.create_invalidation(
+            DistributionId=distribution_id,
+            InvalidationBatch={
+                "Paths": {"Quantity": 1, "Items": ["/*"]},
+                "CallerReference": f"cloudease-{secrets.token_hex(8)}",
+            },
+        ),
+        progress,
     )
     invalidation_id = created["Invalidation"]["Id"]
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     report("waiting for invalidation", progress)
     while True:
-        current = cloudfront.get_invalidation(
-            DistributionId=distribution_id,
-            Id=invalidation_id,
+        current = aws_call(
+            "GetInvalidation",
+            lambda: cloudfront.get_invalidation(
+                DistributionId=distribution_id,
+                Id=invalidation_id,
+            ),
+            progress,
+            log_finished=False,
         )
         status = current["Invalidation"]["Status"]
         report(f"invalidation {invalidation_id} status {status}", progress)
+        report("finished GetInvalidation", progress)
         if status == "Completed":
             return
         if now() >= deadline:
@@ -855,21 +975,25 @@ def deploy(
     external_id: str | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> str:
-    root = folder.resolve()
-    if not root.is_dir():
-        raise DeployError(f"Not a directory: {folder}")
-    with _folder_lock(root):
-        return _deploy_locked(
-            root,
-            session=session,
-            sleep=sleep,
-            now=now,
-            waf=waf,
-            domain=domain,
-            role_arn=role_arn,
-            external_id=external_id,
-            progress=progress,
-        )
+    token = _HIDDEN_TEXT.set(tuple(value for value in (role_arn, external_id) if value))
+    try:
+        root = folder.resolve()
+        if not root.is_dir():
+            raise DeployError(f"Not a directory: {folder}")
+        with _folder_lock(root):
+            return _deploy_locked(
+                root,
+                session=session,
+                sleep=sleep,
+                now=now,
+                waf=waf,
+                domain=domain,
+                role_arn=role_arn,
+                external_id=external_id,
+                progress=progress,
+            )
+    finally:
+        _HIDDEN_TEXT.reset(token)
 
 
 def _deploy_locked(
@@ -920,7 +1044,7 @@ def _deploy_locked(
     if saved_bucket:
         prune_stale_objects(s3, bucket, {key for _path, key in files})
 
-    oac_id = ensure_oac(cloudfront, state.get("oac_id"))
+    oac_id = ensure_oac(cloudfront, state.get("oac_id"), progress)
     state["oac_id"] = oac_id
     save_state(root, state)
 
@@ -943,7 +1067,7 @@ def _deploy_locked(
     if waf:
         report("preparing web ACL", progress)
         waf_client = aws_client(session, "wafv2", "us-east-1")
-        state.update(ensure_web_acl(waf_client, state))
+        state.update(ensure_web_acl(waf_client, state, progress))
         save_state(root, state)
         web_acl_arn = state["web_acl_arn"]
 
@@ -960,12 +1084,13 @@ def _deploy_locked(
         web_acl_arn,
         domain,
         certificate_arn,
+        progress,
     )
     state["distribution_id"] = distribution_id
     save_state(root, state)
 
     account_id = sts.get_caller_identity()["Account"]
-    put_bucket_policy(s3, bucket, account_id, distribution_id)
+    put_bucket_policy(s3, bucket, account_id, distribution_id, progress)
     if reused:
         sync_distribution(
             cloudfront,
@@ -974,6 +1099,7 @@ def _deploy_locked(
             domain,
             certificate_arn,
             detach_waf=not waf,
+            progress=progress,
         )
     wait_until_deployed(cloudfront, distribution_id, sleep=sleep, progress=progress)
     if reused:

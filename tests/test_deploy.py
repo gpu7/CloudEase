@@ -426,6 +426,10 @@ def test_wait_until_deployed_polls(capsys: pytest.CaptureFixture[str]) -> None:
     err = capsys.readouterr().err
     assert "Deployed" in err
     assert "waiting for distribution status" in err
+    assert "calling GetDistribution" in err
+    assert "finished GetDistribution" in err
+    assert "distribution E1 status InProgress" in err
+    assert "distribution E1 status Deployed" in err
     assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", err)
 
 
@@ -770,8 +774,16 @@ def test_deploy_progress_names_steps_without_secrets(
     assert "creating S3 bucket" in err
     assert "uploading files (3)" in err
     assert "preparing web ACL" in err
+    assert "calling CreateWebACL" in err
+    assert "finished CreateWebACL" in err
     assert "creating CloudFront distribution" in err
+    assert "calling CreateDistribution" in err
+    assert "finished CreateDistribution" in err
+    assert "calling PutBucketPolicy" in err
+    assert "finished PutBucketPolicy" in err
     assert "waiting for distribution status" in err
+    assert "calling GetDistribution" in err
+    assert "finished GetDistribution" in err
     assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z assuming role", err)
     assert role not in err
     assert external not in err
@@ -786,8 +798,15 @@ def test_deploy_progress_names_steps_without_secrets(
     )
     again = capsys.readouterr().err
     assert "updating S3 bucket" in again
+    assert "calling GetWebACL" in again
+    assert "finished GetWebACL" in again
     assert "updating CloudFront distribution" in again
+    assert "calling GetDistribution" in again
     assert "waiting for invalidation" in again
+    assert "calling CreateInvalidation" in again
+    assert "finished CreateInvalidation" in again
+    assert "calling GetInvalidation" in again
+    assert "finished GetInvalidation" in again
     assert role not in again
     assert external not in again
 
@@ -801,6 +820,53 @@ def test_deploy_progress_names_steps_without_secrets(
     assert external not in failure
     assert "AKIA" not in failure
     assert "[redacted]" in failure
+
+
+def test_create_web_acl_failure_is_logged_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    role = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
+    external = "ext-secret-value"
+
+    def boom(**_kwargs: object) -> None:
+        raise ClientError(
+            {
+                "Error": {
+                    "Code": "AccessDeniedException",
+                    "Message": (
+                        f"User {role} with {external} cannot create "
+                        "arn:aws:wafv2:us-east-1:123456789012:global/webacl/x/y"
+                    ),
+                },
+                "ResponseMetadata": {"HTTPStatusCode": 400},
+            },
+            "CreateWebACL",
+        )
+
+    session.waf.create_web_acl = boom
+    monkeypatch.setattr(deploy, "assume_role", lambda current, *_args: current)
+    with pytest.raises(deploy.DeployError) as caught:
+        deploy.deploy(
+            site,
+            session=session,
+            sleep=lambda _seconds: None,
+            role_arn=role,
+            external_id=external,
+        )
+    message = str(caught.value)
+    err = capsys.readouterr().err
+    assert message.startswith("CreateWebACL failed: AccessDeniedException")
+    assert "preparing web ACL" in err
+    assert "calling CreateWebACL" in err
+    assert "finished CreateWebACL" not in err
+    assert "error: ClientError: CreateWebACL failed: AccessDeniedException" in err
+    for text in (message, err):
+        assert role not in text
+        assert external not in text
+        assert "arn:aws:wafv2" not in text
 
 
 def test_deploy_without_role_does_not_assume(
