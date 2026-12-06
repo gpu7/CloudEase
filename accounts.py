@@ -600,6 +600,18 @@ class AccountStore:
             return None
         return str(row["role_arn"]), str(row["external_id"])
 
+    def disconnect_aws(self, user_id: int) -> None:
+        """Forget saved connect roles for this user. Sites stay."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE connections
+                SET role_arn = '', external_id = '', used = 1
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            )
+
     def connected_account_id(self, user_id: int) -> str:
         found = self.connection_secrets(user_id)
         if found is None:
