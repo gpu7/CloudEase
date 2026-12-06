@@ -55,6 +55,15 @@ def _upload(
     content: bytes,
     fields: dict[str, str] | None = None,
 ) -> tuple[bytes, dict[str, str]]:
+    return _upload_files(token, [(filename, content)], fields)
+
+
+def _upload_files(
+    token: str,
+    files: list[tuple[str, bytes]],
+    fields: dict[str, str] | None = None,
+    headers: list[str] | None = None,
+) -> tuple[bytes, dict[str, str]]:
     boundary = "bound"
     payload = dict(fields or {})
     payload[accounts.CSRF_FIELD] = accounts.issue_csrf(token)
@@ -67,15 +76,14 @@ def _upload(
                 f"{value}\r\n"
             ).encode()
         )
-    chunks.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="files"; filename="{filename}"\r\n'
-            "\r\n"
-        ).encode()
-        + content
-        + b"\r\n"
-    )
+    dispositions = headers or [
+        f'Content-Disposition: form-data; name="files"; filename="{name}"'
+        for name, _content in files
+    ]
+    for disposition, (_name, content) in zip(dispositions, files, strict=True):
+        chunks.append(
+            f"--{boundary}\r\n{disposition}\r\n\r\n".encode() + content + b"\r\n"
+        )
     chunks.append(f"--{boundary}--\r\n".encode())
     return b"".join(chunks), {
         "Content-Type": f"multipart/form-data; boundary={boundary}"
@@ -565,6 +573,168 @@ def test_upload_path_escape_is_rejected(
     message = page.split('id="message">', 1)[1].split("</p>", 1)[0]
     assert message == "Upload path is not allowed."
     assert store.list_hosted_sites(user_id) == []
+
+
+def test_folder_upload_deploys_static_files_at_the_site_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    calls: list[dict] = []
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"<h1>Hi</h1>"
+        assert (folder / "css" / "site.css").read_bytes() == b"body{}"
+        assert (folder / "js" / "app.js").read_bytes() == b"console.log(1)"
+        assert (folder / "images" / "logo.png").read_bytes() == b"png"
+        assert not (folder / ".cloudease.json").exists()
+        assert not (folder / "Site").exists()
+        calls.append({"folder": folder, **kwargs})
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload_files(
+        token,
+        [
+            ("Site/index.html", b"<h1>Hi</h1>"),
+            ("Site/css/site.css", b"body{}"),
+            ("Site/js/app.js", b"console.log(1)"),
+            ("Site/images/logo.png", b"png"),
+            ("Site/.cloudease.json", b"{}"),
+        ],
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert calls[0]["waf"] is True
+    assert calls[0]["role_arn"] == ROLE
+    assert calls[0]["external_id"] == EXTERNAL
+    assert store.list_hosted_sites(user_id)[0].name == "Site"
+
+
+def test_absolute_upload_prefix_is_stripped(tmp_path: Path) -> None:
+    root = tmp_path / "site"
+    label = controlplane.write_upload(
+        [
+            ("/Users/me/Site/index.html", b"home"),
+            ("/Users/me/Site/css/site.css", b"css"),
+            ("C:\\Users\\me\\Site\\js\\app.js", b"js"),
+            ("C:\\Users\\me\\Site\\.cloudease.lock", b"lock"),
+        ],
+        root,
+    )
+    assert label == "Site"
+    assert (root / "index.html").read_bytes() == b"home"
+    assert (root / "css" / "site.css").read_bytes() == b"css"
+    assert (root / "js" / "app.js").read_bytes() == b"js"
+    assert not (root / ".cloudease.lock").exists()
+    assert not (root / "Users").exists()
+
+
+def test_nested_relative_file_keeps_inner_directories(tmp_path: Path) -> None:
+    root = tmp_path / "site"
+    label = controlplane.write_upload([("Site/css/site.css", b"css")], root)
+    assert label == "Site"
+    assert (root / "css" / "site.css").read_bytes() == b"css"
+
+
+def test_tilde_and_symlink_uploads_stay_inside_the_folder(tmp_path: Path) -> None:
+    root = tmp_path / "site"
+    with pytest.raises(controlplane.ControlError, match="Upload path is not allowed."):
+        controlplane.write_upload([("~/secret.txt", b"no")], root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root.mkdir(exist_ok=True)
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(controlplane.ControlError, match="Upload path is not allowed."):
+        controlplane.write_upload(
+            [("ok.txt", b"a"), ("link/secret.txt", b"no")],
+            root,
+        )
+    assert not (outside / "secret.txt").exists()
+
+
+def test_upload_is_deployed_when_a_git_url_is_also_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+
+    def boom(_url: str, _dest: Path) -> None:
+        raise AssertionError("clone should not run")
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"hi"
+        return SITE_URL
+
+    monkeypatch.setattr(controlplane, "clone_repo", boom)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    for git in (
+        "https://evil.example/acme/site",
+        "https://github.com/acme/site.git",
+    ):
+        body, headers = _upload(token, "Site/index.html", b"hi", {"git": git})
+        headers.update(_cookie(token))
+        status, _page, response_headers = controlplane.control_request(
+            "POST", "/deploy", body, headers, store=store
+        )
+        assert status == 303
+        page = _job_page(store, token, response_headers)
+        assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_encoded_filename_keeps_the_folder_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"hi"
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload_files(
+        token,
+        [("ignored", b"hi")],
+        headers=[
+            (
+                'Content-Disposition: form-data; name="files"; filename=""; '
+                "filename*=UTF-8''Site%2Findex.html"
+            )
+        ],
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_deploy_form_sends_the_relative_folder_path(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    note = page.split('id="upload-note">', 1)[1].split("</p>", 1)[0]
+    assert "index.html" in note
+    assert "the folder is deployed" in note
+    assert "webkitRelativePath" in page
 
 
 def test_redeploy_and_destroy_use_the_saved_role(

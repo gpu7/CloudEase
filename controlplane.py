@@ -21,7 +21,7 @@ import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
 import boto3
 from botocore.config import Config
@@ -64,6 +64,8 @@ _BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{8,}")
 _DISPOSITION_NAME = re.compile(r"""name="([^"]*)\"""")
 _DISPOSITION_FILE = re.compile(r"""filename="([^"]*)\"""")
+_FILENAME_STAR = re.compile(r"""filename\*\s*=\s*([^;]+)""", re.IGNORECASE)
+_SKIP_UPLOAD = frozenset({".cloudease.json", ".cloudease.lock"})
 
 
 class ControlError(Exception):
@@ -724,20 +726,11 @@ def _deploy(
         return _dashboard(400, store, user_id, username, token, INACTIVE_MESSAGE)
     git_raw = fields.get("git", "").strip()
     parsed_git = ""
-    if git_raw:
+    if not files and git_raw:
         try:
             parsed_git = parse_git_url(git_raw)
         except ControlError as exc:
             return _dashboard(400, store, user_id, username, token, str(exc))
-    if parsed_git and files:
-        return _dashboard(
-            400,
-            store,
-            user_id,
-            username,
-            token,
-            "Choose a folder or a Git URL.",
-        )
     if not parsed_git and not files:
         return _dashboard(
             400,
@@ -1024,44 +1017,104 @@ def _require_job(user_id: int, job_id: str) -> Job:
 
 
 def write_upload(files: list[tuple[str, bytes]], root: Path) -> str:
-    """Write an uploaded folder. Rejects absolute paths and ``..``."""
+    """Write an uploaded folder under ``root``.
+
+    A shared folder prefix, including an absolute browser path, is removed
+    so ``index.html`` lands at the site root. Paths that escape ``root`` are
+    rejected. CloudEase state files in the folder are skipped.
+    """
     base = os.path.realpath(root)
     os.makedirs(base, exist_ok=True)
+    label, kept = _relative_uploads(files)
     total = 0
-    label = "upload"
-    for name, data in files:
-        parts = _safe_parts(name)
-        if parts is None:
-            raise ControlError("Upload path is not allowed.")
-        if label == "upload":
-            label = parts[0]
+    for parts, data in kept:
         total += len(data)
         if total > UPLOAD_LIMIT:
             raise ControlError("Upload is larger than 20 MB.")
         dest = os.path.realpath(os.path.join(base, *parts))
         if dest == base or not dest.startswith(base + os.sep):
             raise ControlError("Upload path is not allowed.")
-        parent = os.path.dirname(dest)
-        if parent == base or parent.startswith(base + os.sep):
-            os.makedirs(parent, exist_ok=True)
-            with open(dest, "wb") as handle:
-                handle.write(data)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        Path(dest).write_bytes(data)
     if total == 0:
         raise ControlError("Upload a folder or paste a Git URL.")
     return label
 
 
-def _safe_parts(name: str) -> tuple[str, ...] | None:
-    cleaned = name.replace("\\", "/").strip()
-    if not cleaned or cleaned.startswith(("/", "~")):
+def _filename_from_header(header: str) -> str:
+    """Quoted filename, or ``filename*`` when the quoted name is empty."""
+    quoted = _DISPOSITION_FILE.search(header)
+    if quoted and quoted.group(1):
+        return quoted.group(1)
+    star = _FILENAME_STAR.search(header)
+    if star is None:
+        return ""
+    raw = star.group(1).strip().strip('"')
+    _charset, sep, encoded = raw.partition("''")
+    if sep:
+        return unquote(encoded)
+    return unquote(raw)
+
+
+def _upload_segments(name: str) -> tuple[bool, tuple[str, ...]] | None:
+    """Relative segments, and whether the browser sent an absolute path."""
+    if "\x00" in name:
         return None
-    parts = [part for part in cleaned.split("/") if part not in ("", ".")]
+    cleaned = name.replace("\\", "/").strip()
+    if not cleaned or cleaned.startswith("~"):
+        return None
+    absolute = cleaned.startswith("/")
+    if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
+        absolute = True
+        cleaned = cleaned[2:]
+    parts = [part for part in cleaned.split("/") if part not in {"", "."}]
     if not parts or any(part == ".." for part in parts):
         return None
-    blocked = {".cloudease.json", ".cloudease.lock"}
-    if any(part in blocked for part in parts):
-        return None
-    return tuple(parts)
+    return absolute, tuple(parts)
+
+
+def _relative_uploads(
+    files: list[tuple[str, bytes]],
+) -> tuple[str, list[tuple[tuple[str, ...], bytes]]]:
+    parsed: list[tuple[bool, tuple[str, ...], bytes]] = []
+    for name, data in files:
+        found = _upload_segments(name)
+        if found is None:
+            raise ControlError("Upload path is not allowed.")
+        absolute, parts = found
+        if any(part in _SKIP_UPLOAD for part in parts):
+            continue
+        parsed.append((absolute, parts, data))
+    if not parsed:
+        raise ControlError("Upload a folder or paste a Git URL.")
+    label, relative = _strip_upload_prefix(parsed)
+    payloads = [data for _absolute, _parts, data in parsed]
+    return label, list(zip(relative, payloads, strict=True))
+
+
+def _strip_upload_prefix(
+    parsed: list[tuple[bool, tuple[str, ...], bytes]],
+) -> tuple[str, list[tuple[str, ...]]]:
+    paths = [parts for _absolute, parts, _data in parsed]
+    absolute = all(flag for flag, _parts, _data in parsed)
+    if absolute:
+        return _strip_shared_directories(paths)
+    shared = len({parts[0] for parts in paths}) == 1
+    if all(len(parts) >= 2 for parts in paths) and shared:
+        return paths[0][0], [parts[1:] for parts in paths]
+    return paths[0][0], paths
+
+
+def _strip_shared_directories(
+    paths: list[tuple[str, ...]],
+) -> tuple[str, list[tuple[str, ...]]]:
+    """Drop the directory prefix shared by every absolute upload."""
+    limit = min(len(path) for path in paths) - 1
+    shared = 0
+    while shared < limit and all(path[shared] == paths[0][shared] for path in paths):
+        shared += 1
+    label = paths[0][shared - 1] if shared else paths[0][0]
+    return label, [path[shared:] for path in paths]
 
 
 def _enforce_size(root: Path) -> None:
@@ -1164,9 +1217,9 @@ def _multipart(
         name_match = _DISPOSITION_NAME.search(header)
         if name_match is None:
             continue
-        file_match = _DISPOSITION_FILE.search(header)
-        if file_match is not None and file_match.group(1):
-            files.append((file_match.group(1), data))
+        file_name = _filename_from_header(header)
+        if file_name:
+            files.append((file_name, data))
         else:
             fields[name_match.group(1)] = data.decode("utf-8", "replace")
     return fields, files
@@ -1267,14 +1320,56 @@ def _connect_html(store: AccountStore, user_id: int) -> str:
     )
 
 
+_UPLOAD_SCRIPT = """
+<script>
+document.getElementById("deploy").addEventListener("submit", function (event) {
+  var form = event.currentTarget;
+  var input = form.querySelector('input[type="file"]');
+  if (!input || !input.files || !input.files.length) return;
+  event.preventDefault();
+  var data = new FormData();
+  for (var i = 0; i < form.elements.length; i++) {
+    var field = form.elements[i];
+    if (!field.name || field.type === "file" || field.type === "submit") continue;
+    data.append(field.name, field.value);
+  }
+  for (var j = 0; j < input.files.length; j++) {
+    var file = input.files[j];
+    data.append(input.name, file, file.webkitRelativePath || file.name);
+  }
+  fetch(form.action, {
+    method: "POST",
+    body: data,
+    credentials: "same-origin",
+    redirect: "follow"
+  }).then(function (response) {
+    if (response.redirected) {
+      window.location = response.url;
+      return;
+    }
+    response.text().then(function (html) {
+      document.open();
+      document.write(html);
+      document.close();
+    });
+  });
+});
+</script>
+"""
+
+
 def _deploy_form(token: str) -> str:
-    return f"""<form method="post" action="/deploy" enctype="multipart/form-data">
+    return f"""<form id="deploy" method="post" action="/deploy" enctype="multipart/form-data">
 {csrf_input(token)}
 <p><label>Site name <input name="name" autocomplete="off"></label></p>
 <p><label>Folder <input type="file" name="files" webkitdirectory multiple></label></p>
+<p id="upload-note">Upload a folder of static files, such as index.html,
+CSS, JavaScript, and images.
+If you also paste a Git URL, the folder is deployed.</p>
 <p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
 <p><button type="submit">Deploy</button></p>
 </form>
+{_UPLOAD_SCRIPT}
 """
 
 
