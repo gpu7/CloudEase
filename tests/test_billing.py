@@ -699,6 +699,18 @@ def test_account_page_polls_a_stored_subscription(
     assert ">Subscribe</button>" in page
 
 
+def test_request_path_must_stay_on_the_stripe_api() -> None:
+    for path in (
+        "/v1/subscriptions/sub_test?expand=1",
+        "/v1/subscriptions/../../admin",
+        "v1/subscriptions/sub_test",
+    ):
+        with pytest.raises(
+            billing.BillingError, match="Stripe request path is not valid."
+        ):
+            billing._request("GET", path, SECRET)
+
+
 def test_stripe_http_error_uses_the_stripe_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

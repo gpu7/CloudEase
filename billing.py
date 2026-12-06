@@ -89,19 +89,19 @@ def create_checkout(user_id: int, success_url: str, cancel_url: str) -> str:
 
 
 def retrieve_checkout(session_id: str) -> dict:
-    if _SESSION_ID.fullmatch(session_id) is None:
-        raise BillingError("Checkout session id must start with cs_.")
-    return _request("GET", f"/v1/checkout/sessions/{session_id}", secret_key())
+    if _SESSION_ID.fullmatch(session_id):
+        return _request("GET", f"/v1/checkout/sessions/{session_id}", secret_key())
+    raise BillingError("Checkout session id must start with cs_.")
 
 
 def retrieve_subscription(subscription_id: str) -> dict:
-    if _SUBSCRIPTION_ID.fullmatch(subscription_id) is None:
-        raise BillingError("Subscription id must start with sub_.")
-    return _request("GET", f"/v1/subscriptions/{subscription_id}", secret_key())
+    if _SUBSCRIPTION_ID.fullmatch(subscription_id):
+        return _request("GET", f"/v1/subscriptions/{subscription_id}", secret_key())
+    raise BillingError("Subscription id must start with sub_.")
 
 
 def create_portal(customer_id: str, return_url: str) -> str:
-    if _CUSTOMER_ID.fullmatch(customer_id) is None:
+    if not _CUSTOMER_ID.fullmatch(customer_id):
         raise BillingError("No Stripe customer is stored for this account.")
     created = _request(
         "POST",
@@ -227,27 +227,30 @@ def _stripe_message(raw: str) -> str:
 def _request(
     method: str, path: str, key: str, body: dict[str, str] | None = None
 ) -> dict:
-    data = None
-    headers = {"Authorization": f"Bearer {key}"}
-    if body is not None:
-        data = urllib.parse.urlencode(body).encode()
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
-    request = urllib.request.Request(
-        f"{API}{path}", data=data, headers=headers, method=method
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            payload = response.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
-        message = _stripe_message(detail) or f"Stripe returned HTTP {exc.code}."
-        raise BillingError(message) from exc
-    except urllib.error.URLError as exc:
-        raise BillingError(f"Could not reach Stripe: {exc.reason}") from exc
-    try:
-        parsed = json.loads(payload)
-    except json.JSONDecodeError as exc:
-        raise BillingError("Stripe returned a response that was not JSON.") from exc
-    if not isinstance(parsed, dict):
-        raise BillingError("Stripe returned a response that was not JSON.")
-    return parsed
+    # Join only a fixed /v1/ path onto the Stripe API host.
+    if re.fullmatch(r"/v1/[A-Za-z0-9_/]+", path):
+        data = None
+        headers = {"Authorization": f"Bearer {key}"}
+        if body is not None:
+            data = urllib.parse.urlencode(body).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        request = urllib.request.Request(
+            API + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            message = _stripe_message(detail) or f"Stripe returned HTTP {exc.code}."
+            raise BillingError(message) from exc
+        except urllib.error.URLError as exc:
+            raise BillingError(f"Could not reach Stripe: {exc.reason}") from exc
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise BillingError("Stripe returned a response that was not JSON.") from exc
+        if not isinstance(parsed, dict):
+            raise BillingError("Stripe returned a response that was not JSON.")
+        return parsed
+    raise BillingError("Stripe request path is not valid.")
