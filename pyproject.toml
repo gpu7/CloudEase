@@ -24,7 +24,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["deploy", "accounts", "billing"]
+py-modules = ["deploy", "accounts", "billing", "controlplane"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

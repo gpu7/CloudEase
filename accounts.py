@@ -1,4 +1,8 @@
-"""Local usernames, saved roles, and deploy history for the CloudEase form."""
+"""Local usernames, saved roles, and deploy history for the CloudEase form.
+
+Hosted connections and sites live in the same file. The local form does not
+read those rows.
+"""
 
 from __future__ import annotations
 
@@ -66,6 +70,17 @@ class DeployRecord:
     waf: bool
     role_arn: str
     external_id: str
+
+
+@dataclass(frozen=True)
+class HostedSite:
+    id: int
+    name: str
+    source_kind: str
+    source: str
+    folder: str
+    url: str
+    created_at: str
 
 
 def session_hours() -> int:
@@ -235,6 +250,25 @@ class AccountStore:
                     waf INTEGER NOT NULL DEFAULT 1,
                     role_arn TEXT NOT NULL DEFAULT '',
                     external_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS connections (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    role_arn TEXT NOT NULL DEFAULT '',
+                    external_id TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS hosted_sites (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    source_kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    url TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -486,7 +520,188 @@ class AccountStore:
             str(row["external_id"]),
         )
 
+    def start_connection(self, user_id: int) -> str:
+        """Return a one-hour token the connect stack can post back once."""
+        token = secrets.token_urlsafe(32)
+        expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO connections (
+                    user_id, token_hash, role_arn, external_id, expires_at, used
+                )
+                VALUES (?, ?, '', '', ?, 0)
+                """,
+                (user_id, _token_hash(token), expires),
+            )
+        return token
+
+    def finish_connection(self, token: str, role_arn: str, external_id: str) -> str:
+        """Store a role for an unused token. Returns saved, replay, or rejected."""
+        digest = _token_hash(token) if token else ""
+        with self._connect() as conn:
+            row = None
+            if digest:
+                row = conn.execute(
+                    """
+                    SELECT id, token_hash, expires_at, used
+                    FROM connections
+                    WHERE token_hash = ?
+                    """,
+                    (digest,),
+                ).fetchone()
+            if (
+                row is None
+                or not digest
+                or not hmac.compare_digest(digest, str(row["token_hash"]))
+            ):
+                hmac.compare_digest(digest or ("0" * 64), "0" * 64)
+                return "rejected"
+            if int(row["used"]):
+                return "replay"
+            if str(row["expires_at"]) <= _format_time(datetime.now(UTC)):
+                return "rejected"
+            role = _accepted_role(role_arn)
+            external = _accepted_external_id(external_id)
+            if role is None or external is None:
+                return "rejected"
+            updated = conn.execute(
+                """
+                UPDATE connections
+                SET role_arn = ?, external_id = ?, used = 1
+                WHERE id = ? AND used = 0
+                """,
+                (role, external, int(row["id"])),
+            )
+            if updated.rowcount != 1:
+                return "replay"
+        return "saved"
+
+    def connection_secrets(self, user_id: int) -> tuple[str, str] | None:
+        """Role ARN and external id for the latest finished connection."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT role_arn, external_id
+                FROM connections
+                WHERE user_id = ? AND used = 1 AND role_arn != ''
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["role_arn"]), str(row["external_id"])
+
+    def connected_account_id(self, user_id: int) -> str:
+        found = self.connection_secrets(user_id)
+        if found is None:
+            return ""
+        return account_id_from_role(found[0])
+
+    def add_hosted_site(
+        self,
+        user_id: int,
+        name: str,
+        source_kind: str,
+        source: str,
+        folder: str,
+    ) -> int:
+        label = name.strip() or "site"
+        if len(label) > 64:
+            label = label[:64]
+        if source_kind not in {"upload", "git"}:
+            raise AccountError("Source must be an upload or a Git URL.")
+        when = _format_time(datetime.now(UTC))
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO hosted_sites (
+                    user_id, name, source_kind, source, folder, url, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, '', ?)
+                """,
+                (user_id, label, source_kind, source, folder, when),
+            )
+            site_id = cursor.lastrowid
+        if site_id is None:
+            raise AccountError("Could not save that site.")
+        return int(site_id)
+
+    def list_hosted_sites(self, user_id: int) -> list[HostedSite]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name, source_kind, source, folder, url, created_at
+                FROM hosted_sites
+                WHERE user_id = ?
+                ORDER BY id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [_hosted_site(row) for row in rows]
+
+    def get_hosted_site(self, user_id: int, site_id: int) -> HostedSite | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, name, source_kind, source, folder, url, created_at
+                FROM hosted_sites
+                WHERE user_id = ? AND id = ?
+                """,
+                (user_id, site_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return _hosted_site(row)
+
+    def set_hosted_site_url(self, user_id: int, site_id: int, url: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE hosted_sites
+                SET url = ?
+                WHERE user_id = ? AND id = ?
+                """,
+                (url, user_id, site_id),
+            )
+
+    def delete_hosted_site(self, user_id: int, site_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM hosted_sites WHERE user_id = ? AND id = ?",
+                (user_id, site_id),
+            )
+
     def _migrate(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS connections (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                token_hash TEXT NOT NULL,
+                role_arn TEXT NOT NULL DEFAULT '',
+                external_id TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hosted_sites (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                url TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(deploys)")}
         additions = (
             ("folder", "TEXT NOT NULL DEFAULT ''"),
@@ -682,6 +897,42 @@ def register_page(message: str = "", username: str = "") -> str:
 
 def _format_time(when: datetime) -> str:
     return when.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _accepted_role(value: str) -> str | None:
+    import deploy
+
+    try:
+        return deploy.normalize_role_arn(value)
+    except deploy.DeployError:
+        return None
+
+
+def _accepted_external_id(value: str) -> str | None:
+    if not value.strip() or len(value) > 1224:
+        return None
+    if "\n" in value or "\r" in value:
+        return None
+    return value
+
+
+def account_id_from_role(role_arn: str) -> str:
+    match = re.fullmatch(r"arn:aws:iam::(\d{12}):role/\S+", role_arn)
+    if match is None:
+        return ""
+    return match.group(1)
+
+
+def _hosted_site(row: sqlite3.Row) -> HostedSite:
+    return HostedSite(
+        int(row["id"]),
+        str(row["name"]),
+        str(row["source_kind"]),
+        str(row["source"]),
+        str(row["folder"]),
+        str(row["url"]),
+        str(row["created_at"]),
+    )
 
 
 def _session_expiry(when: datetime | None = None) -> str:

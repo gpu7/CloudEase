@@ -1,0 +1,1281 @@
+"""Hosted CloudEase control plane.
+
+A Cloudflare Worker proxies to this process. The process signs customers in,
+stores an AWS connection, and calls the existing deploy and billing modules.
+Local ``python deploy.py`` and ``--ui`` do not import this module.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+
+import billing
+import deploy
+from accounts import (
+    CSRF_EXPIRED,
+    INACTIVE_MESSAGE,
+    PLAN_OVERRIDE_DENIED,
+    AccountError,
+    AccountStore,
+    clear_cookie_header,
+    cookie_token,
+    csrf_input,
+    csrf_valid,
+    login_page,
+    plan_label,
+    plan_override_enabled,
+    register_page,
+    set_cookie_header,
+)
+
+HOST = "127.0.0.1"
+PORT = 8766
+UPLOAD_LIMIT = 20_000_000
+MAX_BODY = UPLOAD_LIMIT + 1_000_000
+CONNECT_TEMPLATE = (
+    "https://raw.githubusercontent.com/gpu7/CloudEase/main/iam/cloudease-connect.json"
+)
+OPERATOR_NOTE = "The operator has not published the deployer role."
+BUSY = (
+    "A deploy is already running in this process. "
+    "Refreshing the page does not cancel it."
+)
+_GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
+_JOB_ID = re.compile(r"[A-Za-z0-9_-]{8,}")
+_DISPOSITION_NAME = re.compile(r"""name="([^"]*)\"""")
+_DISPOSITION_FILE = re.compile(r"""filename="([^"]*)\"""")
+
+
+class ControlError(Exception):
+    """A hosted request that should be shown to the customer."""
+
+
+class Job:
+    def __init__(self, job_id: str, user_id: int) -> None:
+        self.id = job_id
+        self.user_id = user_id
+        self.status = "running"
+        self.url = ""
+        self.message = ""
+
+
+_jobs_lock = threading.Lock()
+_deploy_gate = threading.Lock()
+_jobs: dict[str, Job] = {}
+
+
+def spawn(fn: Callable[[], None]) -> None:
+    """Start work. Tests replace this with a call that runs immediately."""
+    threading.Thread(target=fn, daemon=True).start()
+
+
+def db_path() -> Path:
+    raw = os.environ.get("CLOUDEASE_CONTROL_DB", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".cloudease" / "control.sqlite"
+
+
+def sites_root_for(store: AccountStore) -> Path:
+    root = store.path.parent / "sites"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def https_origin() -> str | None:
+    raw = os.environ.get("CLOUDEASE_CONTROL_PLANE_URL", "").strip()
+    parts = urlsplit(raw)
+    if parts.scheme != "https" or not parts.netloc:
+        return None
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return None
+    if parts.path not in ("", "/"):
+        return None
+    return "https://" + parts.netloc
+
+
+def public_base() -> str:
+    origin = https_origin()
+    if origin:
+        return origin
+    return f"http://{HOST}:{PORT}"
+
+
+def deployer_role() -> str | None:
+    try:
+        return deploy.hosted_deployer_role_arn()
+    except deploy.DeployError:
+        return None
+
+
+def connect_launch_url(token: str) -> str | None:
+    """Quick-create URL, or None when the operator has not published a role."""
+    role = deployer_role()
+    origin = https_origin()
+    if not role or not origin or not token:
+        return None
+    query = urlencode(
+        {
+            "stackName": "CloudEaseDeploy",
+            "templateURL": CONNECT_TEMPLATE,
+            "param_DeployerRoleArn": role,
+            "param_CallbackUrl": origin + "/connect/callback",
+            "param_ConnectionToken": token,
+        }
+    )
+    return (
+        "https://console.aws.amazon.com/cloudformation/home"
+        f"?region=us-east-1#/stacks/quickcreate?{query}"
+    )
+
+
+def parse_git_url(value: str) -> str:
+    """Return a cleaned https GitHub or GitLab URL, or raise ControlError."""
+    parts = urlsplit(value.strip())
+    host = parts.hostname or ""
+    path = parts.path
+    if (
+        parts.scheme != "https"
+        or parts.username
+        or parts.password
+        or host not in _GIT_HOSTS
+        or not path
+        or path == "/"
+        or "\\" in path
+        or any(char.isspace() or ord(char) < 32 for char in path)
+    ):
+        raise ControlError("Git URL must be an https GitHub or GitLab repository.")
+    return urlunsplit(("https", host, path, "", ""))
+
+
+def clone_repo(url: str, dest: Path) -> None:
+    """Shallow-clone one branch. Tests replace this function."""
+    parsed = parse_git_url(url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--single-branch",
+                parsed,
+                os.fspath(dest),
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ControlError("Could not clone that repository.") from exc
+    _enforce_size(dest)
+
+
+def refresh_source(folder: Path, url: str) -> None:
+    """Update a saved checkout without removing CloudEase state. Tests replace this."""
+    parse_git_url(url)
+    if not (folder / ".git").is_dir():
+        raise ControlError("Saved Git checkout is missing.")
+    try:
+        subprocess.run(
+            ["git", "-C", os.fspath(folder), "pull", "--ff-only"],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ControlError("Could not update that repository.") from exc
+    _enforce_size(folder)
+
+
+def control_request(
+    method: str,
+    path: str,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+    *,
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    """Handle one hosted request. Tests call this instead of opening a socket."""
+    received = headers or {}
+    target = path.split("?", 1)[0]
+    if len(target) > 1:
+        target = target.rstrip("/")
+    route = target or "/"
+    if route == "/connect/callback":
+        return _callback(method, body, store)
+    if route == "/stripe/webhook":
+        return _webhook(method, body, received, store)
+    if route == "/":
+        return _home(method, store, received)
+    if route == "/register":
+        return _register(method, body, received, store)
+    if route == "/login":
+        return _login(method, body, received, store)
+    if route == "/logout":
+        return _logout(method, body, received, store)
+    if route == "/plan":
+        return _plan(method, body, received, store)
+    if route == "/billing/checkout":
+        return _checkout(method, body, received, store)
+    if route == "/billing/return":
+        return _billing_return(method, path, received, store)
+    if route == "/billing/portal":
+        return _portal(method, received, store)
+    if route == "/deploy":
+        return _deploy(method, body, received, store)
+    if route == "/redeploy":
+        return _redeploy(method, body, received, store)
+    if route == "/destroy":
+        return _destroy(method, body, received, store)
+    if route.startswith("/jobs/"):
+        return _job(method, route[len("/jobs/") :], received, store)
+    return _missing()
+
+
+def listen_address() -> tuple[str, int]:
+    raw = os.environ.get("PORT", "").strip()
+    if not raw:
+        return HOST, PORT
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise SystemExit("PORT must be a TCP port.") from exc
+    if port < 1 or port > 65535:
+        raise SystemExit("PORT must be a TCP port.")
+    return "0.0.0.0", port
+
+
+class ControlServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+    block_on_close = False
+    store: AccountStore
+
+
+def make_server(
+    store: AccountStore,
+    host: str = HOST,
+    port: int = PORT,
+) -> ControlServer:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_GET(self) -> None:
+            self._handle("GET", b"")
+
+        def do_POST(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._respond(*_html(400, _page("CloudEase", "<p>Bad request.</p>")))
+                return
+            if length < 0 or length > MAX_BODY:
+                self._respond(
+                    *_html(400, _page("CloudEase", "<p>That upload is too large.</p>"))
+                )
+                return
+            body = self.rfile.read(length) if length else b""
+            self._handle("POST", body)
+
+        def _handle(self, method: str, body: bytes) -> None:
+            server: ControlServer = self.server  # type: ignore[assignment]
+            headers = {key: value for key, value in self.headers.items()}
+            self._respond(
+                *control_request(method, self.path, body, headers, store=server.store)
+            )
+
+        def _respond(
+            self,
+            status: int,
+            body: str,
+            headers: list[tuple[str, str]],
+        ) -> None:
+            data = body.encode()
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ControlServer((host, port), Handler)
+    server.store = store
+    return server
+
+
+def main() -> None:
+    host, port = listen_address()
+    server = make_server(AccountStore(db_path()), host, port)
+    print(f"CloudEase control plane at http://{host}:{port}", flush=True)
+    server.serve_forever()
+
+
+def _home(
+    method: str,
+    store: AccountStore,
+    headers: dict[str, str],
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    if user_id is None:
+        return _html(200, _landing())
+    _refresh_stripe(store, user_id)
+    return _dashboard(200, store, user_id, username, token, "")
+
+
+def _register(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method == "GET":
+        return _html(200, register_page())
+    if method != "POST":
+        return _missing()
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if not csrf_valid("", fields.get("csrf", "")):
+        return _html(403, register_page(CSRF_EXPIRED))
+    try:
+        token = store.register(
+            fields.get("username", ""),
+            fields.get("password", ""),
+            fields.get("confirm", ""),
+        )
+    except AccountError as exc:
+        return _html(400, register_page(str(exc), fields.get("username", "")))
+    return _redirect("/", set_cookie_header(token))
+
+
+def _login(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method == "GET":
+        return _html(200, login_page())
+    if method != "POST":
+        return _missing()
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if not csrf_valid("", fields.get("csrf", "")):
+        return _html(403, login_page(CSRF_EXPIRED))
+    try:
+        token = store.login(fields.get("username", ""), fields.get("password", ""))
+    except AccountError as exc:
+        return _html(400, login_page(str(exc), fields.get("username", "")))
+    return _redirect("/", set_cookie_header(token))
+
+
+def _logout(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    store.logout(token)
+    return _redirect("/login", clear_cookie_header())
+
+
+def _plan(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if not plan_override_enabled():
+        return _dashboard(403, store, user_id, username, token, PLAN_OVERRIDE_DENIED)
+    try:
+        store.set_plan(user_id, fields.get("plan", ""))
+    except AccountError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    return _redirect("/")
+
+
+def _checkout(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if store.plan_for(user_id).status == "active":
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "This account already has an active plan.",
+        )
+    base = public_base()
+    try:
+        url = billing.create_checkout(
+            user_id,
+            f"{base}/billing/return?session_id={{CHECKOUT_SESSION_ID}}",
+            f"{base}/",
+        )
+    except billing.BillingError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    return _redirect(url)
+
+
+def _billing_return(
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    if user_id is None:
+        return _html(200, login_page("Log in to see your account."))
+    query = path.split("?", 1)[1] if "?" in path else ""
+    session_id = parse_qs(query, keep_blank_values=True).get("session_id", [""])[-1]
+    try:
+        session = billing.retrieve_checkout(session_id)
+    except billing.BillingError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    change = billing.change_from_checkout(session)
+    if (
+        change is None
+        or change.user_id != str(user_id)
+        or not store.user_exists(user_id)
+    ):
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "Checkout did not complete for this account.",
+        )
+    store.set_stripe_billing(
+        user_id,
+        customer_id=change.customer_id,
+        subscription_id=change.subscription_id,
+        plan=change.plan,
+    )
+    return _redirect("/")
+
+
+def _portal(
+    method: str,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    if user_id is None:
+        return _html(200, login_page("Log in to see your account."))
+    customer_id, _subscription_id = store.stripe_ids(user_id)
+    if not customer_id:
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "No Stripe subscription is stored for this account yet.",
+        )
+    try:
+        url = billing.create_portal(customer_id, public_base() + "/")
+    except billing.BillingError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    return _redirect(url)
+
+
+def _webhook(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    try:
+        event = billing.verify_webhook(body, _header(headers, "Stripe-Signature"))
+    except billing.BillingError as exc:
+        return 400, str(exc), [("Content-Type", "text/plain; charset=utf-8")]
+    change = billing.change_from_event(event)
+    if change is None:
+        return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
+    user_id = _user_for_billing_change(store, change)
+    if user_id is None:
+        return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
+    store.set_stripe_billing(
+        user_id,
+        customer_id=change.customer_id,
+        subscription_id=change.subscription_id,
+        plan=change.plan,
+    )
+    return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
+
+
+def _callback(
+    method: str,
+    body: bytes,
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return _plain(400, "rejected")
+    if not isinstance(data, dict):
+        return _plain(400, "rejected")
+    token = data.get("token")
+    role_arn = data.get("roleArn")
+    external_id = data.get("externalId")
+    if not all(isinstance(item, str) for item in (token, role_arn, external_id)):
+        return _plain(400, "rejected")
+    result = store.finish_connection(token, role_arn, external_id)
+    if result == "rejected":
+        return _plain(400, "rejected")
+    return _plain(200, result)
+
+
+def _deploy(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    try:
+        fields, files = _form_values(body, _header(headers, "Content-Type"))
+    except ControlError as exc:
+        if user_id is None:
+            return _html(400, login_page(str(exc)))
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if not store.can_deploy(user_id):
+        return _dashboard(400, store, user_id, username, token, INACTIVE_MESSAGE)
+    git_raw = fields.get("git", "").strip()
+    parsed_git = ""
+    if git_raw:
+        try:
+            parsed_git = parse_git_url(git_raw)
+        except ControlError as exc:
+            return _dashboard(400, store, user_id, username, token, str(exc))
+    if parsed_git and files:
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "Choose a folder or a Git URL.",
+        )
+    if not parsed_git and not files:
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "Upload a folder or paste a Git URL.",
+        )
+    if store.connection_secrets(user_id) is None:
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "Connect an AWS account before deploying.",
+        )
+    if not _deploy_gate.acquire(blocking=False):
+        return _dashboard(409, store, user_id, username, token, BUSY)
+    release = True
+    try:
+        site_id = _prepare_site(
+            store, user_id, fields.get("name", ""), parsed_git, files
+        )
+        job_id = _start_job(
+            user_id,
+            lambda current, site=site_id: _run_deploy(
+                store, user_id, site, current, False
+            ),
+        )
+        release = False
+    except ControlError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    finally:
+        if release:
+            _deploy_gate.release()
+    return _redirect(f"/jobs/{job_id}")
+
+
+def _redeploy(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if not store.can_deploy(user_id):
+        return _dashboard(400, store, user_id, username, token, INACTIVE_MESSAGE)
+    site = _owned_site(store, user_id, fields)
+    if site is None:
+        return _dashboard(400, store, user_id, username, token, "Site was not found.")
+    if store.connection_secrets(user_id) is None:
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "Connect an AWS account before deploying.",
+        )
+    if not _deploy_gate.acquire(blocking=False):
+        return _dashboard(409, store, user_id, username, token, BUSY)
+    refresh = site.source_kind == "git"
+    job_id = _start_job(
+        user_id,
+        lambda current, site_id=site.id, pull=refresh: _run_deploy(
+            store, user_id, site_id, current, pull
+        ),
+    )
+    return _redirect(f"/jobs/{job_id}")
+
+
+def _destroy(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    site = _owned_site(store, user_id, fields)
+    if site is None:
+        return _dashboard(400, store, user_id, username, token, "Site was not found.")
+    if fields.get("confirm", "") != "yes":
+        return _html(200, _confirm_page(token, site.id, site.name))
+    if store.connection_secrets(user_id) is None:
+        return _dashboard(
+            400,
+            store,
+            user_id,
+            username,
+            token,
+            "Connect an AWS account before destroying.",
+        )
+    if not _deploy_gate.acquire(blocking=False):
+        return _dashboard(409, store, user_id, username, token, BUSY)
+    job_id = _start_job(
+        user_id,
+        lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
+    )
+    return _redirect(f"/jobs/{job_id}")
+
+
+def _job(
+    method: str,
+    job_id: str,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    user_id, _username, _token = _session(store, headers)
+    if user_id is None:
+        return _html(200, login_page("Log in to see your account."))
+    job = _job_for(user_id, job_id)
+    if job is None:
+        return _missing()
+    return _html(200, _job_page(job))
+
+
+def _prepare_site(
+    store: AccountStore,
+    user_id: int,
+    name: str,
+    parsed_git: str,
+    files: list[tuple[str, bytes]],
+) -> int:
+    root = Path(tempfile.mkdtemp(prefix="site-", dir=sites_root_for(store)))
+    try:
+        if parsed_git:
+            folder = root / "repo"
+            clone_repo(parsed_git, folder)
+            source_kind = "git"
+            source = parsed_git
+            label = name.strip() or parsed_git.rstrip("/").rsplit("/", 1)[-1]
+        else:
+            folder = root
+            label = write_upload(files, folder)
+            if name.strip():
+                label = name.strip()
+            source_kind = "upload"
+            source = label
+        return store.add_hosted_site(user_id, label, source_kind, source, str(folder))
+    except (ControlError, AccountError, OSError):
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
+def _run_deploy(
+    store: AccountStore,
+    user_id: int,
+    site_id: int,
+    job_id: str,
+    refresh: bool,
+) -> None:
+    if not store.can_deploy(user_id):
+        _finish_job(job_id, "error", "", INACTIVE_MESSAGE)
+        return
+    site = store.get_hosted_site(user_id, site_id)
+    secrets = store.connection_secrets(user_id)
+    if site is None or secrets is None:
+        _finish_job(job_id, "error", "", "Connect an AWS account before deploying.")
+        return
+    base = os.path.realpath(sites_root_for(store))
+    target = os.path.realpath(site.folder)
+    if not target.startswith(base + os.sep):
+        _finish_job(job_id, "error", "", "Saved site folder is not available.")
+        return
+    folder = Path(target)
+    try:
+        if refresh and site.source_kind == "git":
+            refresh_source(folder, site.source)
+        if not store.can_deploy(user_id):
+            _finish_job(job_id, "error", "", INACTIVE_MESSAGE)
+            return
+        url = deploy.deploy(
+            folder,
+            waf=True,
+            role_arn=secrets[0],
+            external_id=secrets[1],
+        )
+    except deploy.DeployError as exc:
+        _finish_job(job_id, "error", "", str(exc))
+        return
+    except ControlError as exc:
+        _finish_job(job_id, "error", "", str(exc))
+        return
+    store.set_hosted_site_url(user_id, site_id, url)
+    _finish_job(job_id, "done", url, "")
+
+
+def _run_destroy(
+    store: AccountStore,
+    user_id: int,
+    site_id: int,
+    job_id: str,
+) -> None:
+    site = store.get_hosted_site(user_id, site_id)
+    secrets = store.connection_secrets(user_id)
+    if site is None or secrets is None:
+        _finish_job(job_id, "error", "", "Connect an AWS account before destroying.")
+        return
+    base = os.path.realpath(sites_root_for(store))
+    target = os.path.realpath(site.folder)
+    if not target.startswith(base + os.sep):
+        _finish_job(job_id, "error", "", "Saved site folder is not available.")
+        return
+    try:
+        deploy.destroy(
+            Path(target),
+            role_arn=secrets[0],
+            external_id=secrets[1],
+        )
+    except deploy.DeployError as exc:
+        _finish_job(job_id, "error", "", str(exc))
+        return
+    store.delete_hosted_site(user_id, site_id)
+    if target.startswith(base + os.sep):
+        shutil.rmtree(target, ignore_errors=True)
+        parent = os.path.dirname(target)
+        if parent.startswith(base + os.sep) and not os.listdir(parent):
+            os.rmdir(parent)
+    _finish_job(job_id, "done", "", "Destroyed.")
+
+
+def _start_job(user_id: int, work: Callable[[str], None]) -> str:
+    job_id = secrets.token_urlsafe(16)
+    with _jobs_lock:
+        _jobs[job_id] = Job(job_id, user_id)
+
+    def run() -> None:
+        try:
+            work(job_id)
+        finally:
+            _deploy_gate.release()
+
+    spawn(run)
+    return job_id
+
+
+def _finish_job(job_id: str, status: str, url: str, message: str) -> None:
+    with _jobs_lock:
+        job = _jobs[job_id]
+        job.status = status
+        job.url = url
+        job.message = message
+
+
+def _job_for(user_id: int, job_id: str) -> Job | None:
+    if _JOB_ID.fullmatch(job_id) is None:
+        return None
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if job is None or job.user_id != user_id:
+        return None
+    return job
+
+
+def _require_job(user_id: int, job_id: str) -> Job:
+    job = _job_for(user_id, job_id)
+    if job is None:
+        raise ControlError("Deploy status is not available.")
+    return job
+
+
+def write_upload(files: list[tuple[str, bytes]], root: Path) -> str:
+    """Write an uploaded folder. Rejects absolute paths and ``..``."""
+    base = os.path.realpath(root)
+    os.makedirs(base, exist_ok=True)
+    total = 0
+    label = "upload"
+    for name, data in files:
+        parts = _safe_parts(name)
+        if parts is None:
+            raise ControlError("Upload path is not allowed.")
+        if label == "upload":
+            label = parts[0]
+        total += len(data)
+        if total > UPLOAD_LIMIT:
+            raise ControlError("Upload is larger than 20 MB.")
+        dest = os.path.realpath(os.path.join(base, *parts))
+        if dest == base or not dest.startswith(base + os.sep):
+            raise ControlError("Upload path is not allowed.")
+        parent = os.path.dirname(dest)
+        if parent == base or parent.startswith(base + os.sep):
+            os.makedirs(parent, exist_ok=True)
+            with open(dest, "wb") as handle:
+                handle.write(data)
+    if total == 0:
+        raise ControlError("Upload a folder or paste a Git URL.")
+    return label
+
+
+def _safe_parts(name: str) -> tuple[str, ...] | None:
+    cleaned = name.replace("\\", "/").strip()
+    if not cleaned or cleaned.startswith(("/", "~")):
+        return None
+    parts = [part for part in cleaned.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        return None
+    blocked = {".cloudease.json", ".cloudease.lock"}
+    if any(part in blocked for part in parts):
+        return None
+    return tuple(parts)
+
+
+def _enforce_size(root: Path) -> None:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in {".git", "__pycache__"}]
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            total += path.stat().st_size
+            if total > UPLOAD_LIMIT:
+                raise ControlError("That site is larger than 20 MB.")
+
+
+def _owned_site(store: AccountStore, user_id: int, fields: dict[str, str]):
+    raw = fields.get("site_id", "").strip()
+    if not raw.isdigit():
+        return None
+    return store.get_hosted_site(user_id, int(raw))
+
+
+def _refresh_stripe(store: AccountStore, user_id: int) -> None:
+    """Read a stored subscription. A Stripe error leaves the saved plan."""
+    customer, subscription_id = store.stripe_ids(user_id)
+    if not subscription_id:
+        return
+    try:
+        subscription = billing.retrieve_subscription(subscription_id)
+    except billing.BillingError:
+        return
+    raw = subscription.get("customer") or customer
+    if isinstance(raw, dict):
+        raw = raw.get("id") or customer
+    store.set_stripe_billing(
+        user_id,
+        customer_id=str(raw or ""),
+        subscription_id=subscription_id,
+        plan=billing.plan_from_subscription(subscription),
+    )
+
+
+def _user_for_billing_change(store: AccountStore, change: billing.SubscriptionChange):
+    if change.user_id.isdigit():
+        user_id = int(change.user_id)
+        if store.user_exists(user_id):
+            return user_id
+    if change.customer_id:
+        return store.user_for_stripe_customer(change.customer_id)
+    return None
+
+
+def _session(
+    store: AccountStore, headers: dict[str, str]
+) -> tuple[int | None, str, str]:
+    token = cookie_token(_header(headers, "Cookie"))
+    found = store.user_for_token(token)
+    if found is None:
+        return None, "", token
+    return found[0], found[1], token
+
+
+def _header(headers: dict[str, str], name: str) -> str:
+    folded = name.lower()
+    for key, value in headers.items():
+        if key.lower() == folded:
+            return value
+    return ""
+
+
+def _form_values(
+    body: bytes, content_type: str
+) -> tuple[dict[str, str], list[tuple[str, bytes]]]:
+    if content_type.lower().startswith("multipart/form-data"):
+        return _multipart(content_type, body)
+    parsed = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+    fields = {key: values[-1] if values else "" for key, values in parsed.items()}
+    return fields, []
+
+
+def _multipart(
+    content_type: str, body: bytes
+) -> tuple[dict[str, str], list[tuple[str, bytes]]]:
+    marker = _boundary(content_type)
+    if marker is None:
+        raise ControlError("Upload was not a valid form.")
+    fields: dict[str, str] = {}
+    files: list[tuple[str, bytes]] = []
+    for chunk in body.split(marker)[1:]:
+        if chunk.startswith(b"--"):
+            break
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        header_blob, sep, data = chunk.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        header = header_blob.decode("utf-8", "replace")
+        name_match = _DISPOSITION_NAME.search(header)
+        if name_match is None:
+            continue
+        file_match = _DISPOSITION_FILE.search(header)
+        if file_match is not None and file_match.group(1):
+            files.append((file_match.group(1), data))
+        else:
+            fields[name_match.group(1)] = data.decode("utf-8", "replace")
+    return fields, files
+
+
+def _boundary(content_type: str) -> bytes | None:
+    raw = ""
+    for piece in content_type.split(";"):
+        key, sep, value = piece.strip().partition("=")
+        if sep and key.lower() == "boundary":
+            raw = value.strip().strip('"')
+    if not raw or "\n" in raw or "\r" in raw or len(raw) > 200:
+        return None
+    return b"--" + raw.encode()
+
+
+def _dashboard(
+    status: int,
+    store: AccountStore,
+    user_id: int,
+    username: str,
+    token: str,
+    message: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    return _html(status, _dashboard_page(store, user_id, username, token, message))
+
+
+def _dashboard_page(
+    store: AccountStore,
+    user_id: int,
+    username: str,
+    token: str,
+    message: str,
+) -> str:
+    note = f'<p id="message">{html.escape(message)}</p>' if message else ""
+    return _page(
+        "CloudEase",
+        f"""
+<p><a href="/">CloudEase</a></p>
+<p>Logged in as {html.escape(username)}.</p>
+{note}
+{_billing_html(store, user_id, token)}
+{_connect_html(store, user_id)}
+{_deploy_form(token)}
+{_sites_html(store, user_id, token)}
+<form method="post" action="/logout">
+{csrf_input(token)}
+<p><button type="submit">Log out</button></p>
+</form>
+""",
+    )
+
+
+def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
+    plan = store.plan_for(user_id)
+    parts = [f'<p id="plan">{html.escape(plan_label(plan))}</p>']
+    if plan_override_enabled():
+        for choice in ("trial", "active", "inactive"):
+            parts.append(
+                f"""<form method="post" action="/plan">
+{csrf_input(token)}
+<input type="hidden" name="plan" value="{choice}">
+<p><button type="submit">{choice.title()}</button></p>
+</form>"""
+            )
+        return "".join(parts)
+    if plan.status != "active":
+        parts.append(
+            f"""<form method="post" action="/billing/checkout">
+{csrf_input(token)}
+<p><button type="submit">Subscribe</button></p>
+</form>"""
+        )
+    if plan.stripe_customer_id:
+        parts.append('<p><a href="/billing/portal">Manage billing</a></p>')
+    return "".join(parts)
+
+
+def _connect_html(store: AccountStore, user_id: int) -> str:
+    account_id = store.connected_account_id(user_id)
+    if account_id:
+        return f'<p id="account">AWS account {account_id} is connected.</p>'
+    launch = None
+    if deployer_role() and https_origin():
+        launch = connect_launch_url(store.start_connection(user_id))
+    if launch:
+        href = html.escape(launch, quote=True)
+        return (
+            f'<p><a id="connect" href="{href}">Connect AWS</a></p>'
+            "<p>After the stack finishes, reload this page. "
+            "You do not copy a role ARN or an external id.</p>"
+        )
+    return (
+        '<p><button id="connect" disabled>Connect AWS</button></p>'
+        f'<p id="connect-note">{html.escape(OPERATOR_NOTE)}</p>'
+    )
+
+
+def _deploy_form(token: str) -> str:
+    return f"""<form method="post" action="/deploy" enctype="multipart/form-data">
+{csrf_input(token)}
+<p><label>Site name <input name="name" autocomplete="off"></label></p>
+<p><label>Folder <input type="file" name="files" webkitdirectory multiple></label></p>
+<p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
+<p><button type="submit">Deploy</button></p>
+</form>
+"""
+
+
+def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
+    rows = store.list_hosted_sites(user_id)
+    if not rows:
+        return '<ul id="sites"></ul>'
+    items: list[str] = []
+    for site in rows:
+        link = ""
+        if site.url.startswith("https://") and " " not in site.url:
+            safe = html.escape(site.url, quote=True)
+            link = f'<a href="{safe}">{safe}</a>'
+        elif site.url:
+            link = html.escape(site.url)
+        else:
+            link = "Not deployed yet"
+        items.append(
+            f"""<li id="site-{site.id}">
+<span class="name">{html.escape(site.name)}</span>
+{link}
+<form method="post" action="/redeploy">
+{csrf_input(token)}
+<input type="hidden" name="site_id" value="{site.id}">
+<p><button type="submit">Redeploy</button></p>
+</form>
+<form method="post" action="/destroy">
+{csrf_input(token)}
+<input type="hidden" name="site_id" value="{site.id}">
+<p><button type="submit">Destroy</button></p>
+</form>
+</li>"""
+        )
+    return '<ul id="sites">' + "".join(items) + "</ul>"
+
+
+def _confirm_page(token: str, site_id: int, name: str) -> str:
+    return _page(
+        "Destroy",
+        f"""
+<p>Destroy {html.escape(name)}? This deletes the CloudFront distribution and bucket.</p>
+<form method="post" action="/destroy">
+{csrf_input(token)}
+<input type="hidden" name="site_id" value="{site_id}">
+<input type="hidden" name="confirm" value="yes">
+<p><button type="submit">Destroy this site</button></p>
+</form>
+<p><a href="/">Back</a></p>
+""",
+    )
+
+
+def _job_page(job: Job) -> str:
+    refresh = ""
+    if job.status == "running":
+        refresh = '<meta http-equiv="refresh" content="3">'
+    url = ""
+    if job.url:
+        safe = html.escape(job.url, quote=True)
+        url = f'<p id="url"><a href="{safe}">{safe}</a></p>'
+    message = ""
+    if job.message:
+        message = f'<p id="message">{html.escape(job.message)}</p>'
+    return _page(
+        "Deploy",
+        f"""{refresh}
+<p id="job">{html.escape(job.status)}</p>
+{url}
+{message}
+<p><a href="/">Sites</a></p>
+""",
+    )
+
+
+def _landing() -> str:
+    return _page(
+        "CloudEase",
+        """
+<p>Deploy a static site to your own AWS account.</p>
+<p><a href="/login">Log in</a></p>
+<p><a href="/register">Register</a></p>
+""",
+    )
+
+
+def _page(title: str, body: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{html.escape(title)}</title></head>
+<body>
+{body}
+</body>
+</html>
+"""
+
+
+def _html(
+    status: int, body: str, headers: list[tuple[str, str]] | None = None
+) -> tuple[int, str, list[tuple[str, str]]]:
+    extra = list(headers or [])
+    extra.append(("Content-Type", "text/html; charset=utf-8"))
+    return status, body, extra
+
+
+def _plain(status: int, body: str) -> tuple[int, str, list[tuple[str, str]]]:
+    return status, body, [("Content-Type", "text/plain; charset=utf-8")]
+
+
+def _redirect(location: str, cookie: str | None = None):
+    headers = [("Location", location)]
+    if cookie is not None:
+        headers.append(("Set-Cookie", cookie))
+    return 303, "", headers
+
+
+def _missing() -> tuple[int, str, list[tuple[str, str]]]:
+    return _html(
+        404,
+        _page("Not found", '<p>Not found.</p><p><a href="/">CloudEase</a></p>'),
+    )
+
+
+if __name__ == "__main__":
+    main()

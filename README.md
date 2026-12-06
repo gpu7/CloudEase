@@ -130,13 +130,13 @@ Create `CloudEaseDeploy` in the account that will own the site. Set the trust pr
 
 Leaving `--role-arn` off still uses your normal AWS credentials. A local deploy does not read `CLOUDEASE_DEPLOYER_ROLE_ARN`.
 
-### Hosted mode (not available)
+### Hosted mode
 
-Later, CloudEase will assume `CloudEaseDeploy` for you. The trusted principal will be a role named `CloudEaseDeployer` in the CloudEase account. That role is not created yet, and this repository does not contain its account id. When that ARN is published, put it in the trust policy instead of your own role. `CLOUDEASE_DEPLOYER_ROLE_ARN` is reserved for that future service. Leave it unset for local use.
+Customers who should not use a terminal use the [hosted control plane](#hosted-control-plane). That is code an operator deploys. This repository does not publish a live public URL. Local mode remains the supported path for someone running CloudEase on their own machine. A local deploy does not read `CLOUDEASE_DEPLOYER_ROLE_ARN`.
 
-The external id and the deploy permissions are the same in both modes. Destroy still needs the separate teardown policy below. Updating these files does not change a role you already created.
+The external id is the same in both modes. Local destroy still needs the separate teardown policy below. The hosted connect stack includes those delete permissions. Updating these files does not change a role you already created.
 
-Who calls `AssumeRole` is you, on your machine, today. CloudEase calls it later, in hosted mode. The trust policy names one role either way.
+In local mode, you call `AssumeRole` on your machine. In the hosted control plane, the operator role `CloudEaseDeployer` calls `AssumeRole`. The trust policy names one role either way.
 
 Launch this stack while signed in to the account that will own the site. The template is [iam/cloudease-role.json](iam/cloudease-role.json).
 
@@ -204,6 +204,58 @@ aws iam put-role-policy \
 ```
 
 Without that policy, use credentials that can delete the bucket, distribution, origin access control, web ACL, and certificate. A logged-in user can press Destroy on the account page. That shows a confirmation page before anything is deleted. The confirmed post uses the role saved on the site. An inactive plan can still destroy. The command line does not check the plan.
+
+## Hosted control plane
+
+This is the customer path: sign up, connect an AWS account, upload a folder or paste a Git URL, and deploy. The site list can redeploy or destroy. Resources stay in the customer's AWS account. Local mode remains the supported path for someone running CloudEase on their own machine.
+
+The website is a Cloudflare Worker that proxies every request to a container. The container runs `python controlplane.py`. That process imports the same deploy, account, and Stripe code as the local form. The Worker does not log in, bill, or call AWS. Python Workers cannot run a deploy: they have no `fcntl`, and a CloudFront wait can take minutes.
+
+`python deploy.py` and `python deploy.py --ui` are unchanged. They do not call the control plane and they do not read `CLOUDEASE_DEPLOYER_ROLE_ARN`.
+
+### Operator setup
+
+Create a role named `CloudEaseDeployer` in the operator account. Put its ARN in `CLOUDEASE_DEPLOYER_ROLE_ARN`. Do not use an account root. This repository does not contain that account id, and it does not create the role.
+
+The control plane process must already be that role. boto3 uses the process credentials only to call `AssumeRole` on the customer's `CloudEaseDeploy` role. Do not put the customer's access keys on the control plane.
+
+Set these variables on the container:
+
+- `CLOUDEASE_DEPLOYER_ROLE_ARN`, the operator role ARN
+- `CLOUDEASE_CONTROL_PLANE_URL`, the public `https` origin of this app, with no path
+- `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
+- `CLOUDEASE_CONTROL_DB`, a sqlite file on a disk that survives a restart. Site uploads are stored next to that file. A container without a persistent disk loses accounts and sites
+- `PORT`, set to `8080` by the container image. When `PORT` is set, the app listens on `0.0.0.0`. Without it, `python controlplane.py` listens on `127.0.0.1:8766`
+
+`CLOUDEASE_PLAN_OVERRIDE` works the same way as the local form. Leave it unset for customers.
+
+Trial and active plans can deploy. An inactive plan cannot. Destroy stays available.
+
+### Deploy the control plane
+
+From a checkout, after `npx wrangler login`:
+
+```bash
+cd controlplane
+npm install
+npx wrangler deploy
+```
+
+The image builds from the repository root because it needs `deploy.py` and the IAM templates. You can build it by hand with:
+
+```bash
+docker build -f controlplane/Dockerfile .
+```
+
+The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the `main` branch:
+
+`https://raw.githubusercontent.com/gpu7/CloudEase/main/iam/cloudease-connect.json`
+
+That button works after this file is on `main`. The stack must be launched in the account that will own the bucket and the distribution. The customer does not copy a role ARN or an external id. The stack posts them back to `/connect/callback`. The page then shows only the 12-digit account id.
+
+WAF is on for every hosted deploy. There is no custom-domain field in this slice. Git URLs must be `https` on `github.com` or `gitlab.com`.
+
+The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentials.
 
 ## Releases
 
