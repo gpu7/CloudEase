@@ -98,6 +98,10 @@ logs/
 gitleaks-report.json
 gitleaks-report.*
 
+# Control plane runtime files
+node_modules/
+*.sqlite
+
 # OS files
 .DS_Store
 Thumbs.db

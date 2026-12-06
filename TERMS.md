@@ -12,4 +12,4 @@ You are responsible for the AWS credentials you use, the files you upload, and a
 
 Stripe support in this prototype is test mode. A secret key that starts with `sk_live_` or `rk_live_` is refused, and no request is sent. A test-mode subscription is not a charge by CloudEase. Card handling, if you use Stripe, is between you and Stripe.
 
-This repository does not operate a hosted CloudEase service. Running the program on your computer does not create an account with the authors.
+The hosted control plane in this repository is code an operator can deploy. This repository does not operate that service and does not publish a public URL for it. Running the program on your computer does not create an account with the authors.

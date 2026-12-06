@@ -183,3 +183,51 @@ def test_teardown_stays_a_separate_scoped_policy() -> None:
         if statement["Sid"] == "S3Teardown":
             continue
         assert statement_region(statement) == "us-east-1"
+
+
+def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
+    text, template = _load("cloudease-connect.json")
+    _, role_template = _load("cloudease-role.json")
+    assert ":root" not in text
+    assert "CUSTOMER_ACCOUNT_ID" not in text
+    assert "102052607156" not in text
+    assert "111111111111" not in text
+    assert re.search(r"\d{12}", text) is None
+    for parameter in template["Parameters"].values():
+        assert "Default" not in parameter
+    assert template["Parameters"]["DeployerRoleArn"]["AllowedPattern"] == (
+        r"arn:aws:iam::[0-9]{12}:role/[!-~]+"
+    )
+    assert template["Parameters"]["CallbackUrl"]["AllowedPattern"] == r"https://.+"
+    role = template["Resources"]["CloudEaseDeployRole"]
+    trust = role["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
+    assert trust["Principal"]["AWS"] == {"Ref": "DeployerRoleArn"}
+    assert trust["Condition"]["StringEquals"]["sts:ExternalId"] == _EXTERNAL_ID
+    policies = {item["PolicyName"]: item for item in role["Properties"]["Policies"]}
+    expected = role_template["Resources"]["CloudEaseDeployRole"]["Properties"][
+        "Policies"
+    ][0]["PolicyDocument"]["Statement"]
+    assert policies["CloudEaseDeploy"]["PolicyDocument"]["Statement"] == expected
+    deploy_text = json.dumps(policies["CloudEaseDeploy"])
+    teardown_text = json.dumps(policies["CloudEaseTeardown"])
+    for action in DEPLOY_DELETE_ACTIONS:
+        assert action not in deploy_text
+        assert action in teardown_text
+    assert "iam:*" not in deploy_text
+    assert "iam:*" not in teardown_text
+    callback = template["Resources"]["ConnectCallback"]
+    assert callback["DependsOn"] == "CloudEaseDeployRole"
+    assert callback["Properties"]["ExternalId"] == _EXTERNAL_ID
+    assert callback["Properties"]["RoleArn"] == {
+        "Fn::GetAtt": ["CloudEaseDeployRole", "Arn"]
+    }
+    source = template["Resources"]["CallbackFunction"]["Properties"]["Code"]["ZipFile"]
+    assert len(source.encode()) <= 4096
+    assert 'RequestType") != "Delete"' in source
+    assert "CallbackUrl" in source
+    assert "ConnectionToken" in source
+    managed = template["Resources"]["CallbackRole"]["Properties"]["ManagedPolicyArns"]
+    assert managed == [
+        "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+    ]
+    assert template["Outputs"]["ExternalId"]["Value"] == _EXTERNAL_ID

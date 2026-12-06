@@ -1,0 +1,384 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "CloudEaseDeploy role for the hosted control plane. Launch this stack in the account that will own the bucket and the distribution. The stack sends the role back to CloudEase. Destroy permissions are included. There is no iam:* permission.",
+  "Parameters": {
+    "DeployerRoleArn": {
+      "Type": "String",
+      "AllowedPattern": "arn:aws:iam::[0-9]{12}:role/[!-~]+",
+      "ConstraintDescription": "Enter a role ARN, not an account root.",
+      "Description": "ARN of the operator role that may assume CloudEaseDeploy. The control plane fills this in."
+    },
+    "CallbackUrl": {
+      "Type": "String",
+      "AllowedPattern": "https://.+",
+      "ConstraintDescription": "Enter the https callback URL.",
+      "Description": "HTTPS URL that receives the role ARN and external id. The control plane fills this in."
+    },
+    "ConnectionToken": {
+      "Type": "String",
+      "MinLength": 16,
+      "AllowedPattern": "[-A-Za-z0-9_]{16,}",
+      "Description": "One-time token from the CloudEase connect button."
+    }
+  },
+  "Resources": {
+    "CloudEaseDeployRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "CloudEaseDeploy",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "CloudEaseControlPlane",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Ref": "DeployerRoleArn"
+                }
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "sts:ExternalId": {
+                    "Fn::Select": [
+                      2,
+                      {
+                        "Fn::Split": [
+                          "/",
+                          {
+                            "Ref": "AWS::StackId"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "CloudEaseDeploy",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "S3Buckets",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:CreateBucket",
+                    "s3:ListBucket",
+                    "s3:PutBucketPublicAccessBlock",
+                    "s3:PutBucketPolicy",
+                    "s3:PutBucketTagging"
+                  ],
+                  "Resource": "arn:aws:s3:::cloudease-*"
+                },
+                {
+                  "Sid": "S3Objects",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:AbortMultipartUpload"
+                  ],
+                  "Resource": "arn:aws:s3:::cloudease-*/*"
+                },
+                {
+                  "Sid": "CloudFrontCreate",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:CreateDistribution",
+                    "cloudfront:CreateOriginAccessControl"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CloudFrontDistributions",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:GetDistribution",
+                    "cloudfront:GetDistributionConfig",
+                    "cloudfront:UpdateDistribution",
+                    "cloudfront:CreateInvalidation",
+                    "cloudfront:GetInvalidation"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:distribution/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CloudFrontOriginAccessControl",
+                  "Effect": "Allow",
+                  "Action": "cloudfront:GetOriginAccessControl",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:origin-access-control/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "WebAcl",
+                  "Effect": "Allow",
+                  "Action": [
+                    "wafv2:CreateWebACL",
+                    "wafv2:GetWebACL"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/cloudease-*/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CertificateRequest",
+                  "Effect": "Allow",
+                  "Action": "acm:RequestCertificate",
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CertificateRead",
+                  "Effect": "Allow",
+                  "Action": "acm:DescribeCertificate",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:acm:us-east-1:${AWS::AccountId}:certificate/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CertificateList",
+                  "Effect": "Allow",
+                  "Action": "acm:ListCertificates",
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CallerIdentity",
+                  "Effect": "Allow",
+                  "Action": "sts:GetCallerIdentity",
+                  "Resource": "*"
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "CloudEaseTeardown",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "S3Teardown",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket",
+                    "s3:DeleteObject",
+                    "s3:DeleteBucket"
+                  ],
+                  "Resource": [
+                    "arn:aws:s3:::cloudease-*",
+                    "arn:aws:s3:::cloudease-*/*"
+                  ]
+                },
+                {
+                  "Sid": "CloudFrontDistributionTeardown",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:GetDistribution",
+                    "cloudfront:GetDistributionConfig",
+                    "cloudfront:UpdateDistribution",
+                    "cloudfront:DeleteDistribution"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:distribution/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CloudFrontOriginAccessControlTeardown",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:GetOriginAccessControl",
+                    "cloudfront:DeleteOriginAccessControl"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:origin-access-control/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "WebAclTeardown",
+                  "Effect": "Allow",
+                  "Action": [
+                    "wafv2:GetWebACL",
+                    "wafv2:DeleteWebACL"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/cloudease-*/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CertificateTeardown",
+                  "Effect": "Allow",
+                  "Action": "acm:DeleteCertificate",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:acm:us-east-1:${AWS::AccountId}:certificate/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "CallbackRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        ]
+      }
+    },
+    "CallbackFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Timeout": 30,
+        "Role": {
+          "Fn::GetAtt": [
+            "CallbackRole",
+            "Arn"
+          ]
+        },
+        "Code": {
+          "ZipFile": "import json, urllib.request\n\ndef send(event, status):\n    body = {\n        \"Status\": status,\n        \"Reason\": status,\n        \"PhysicalResourceId\": \"cloudease-callback\",\n        \"StackId\": event[\"StackId\"],\n        \"RequestId\": event[\"RequestId\"],\n        \"LogicalResourceId\": event[\"LogicalResourceId\"],\n    }\n    data = json.dumps(body).encode()\n    req = urllib.request.Request(event[\"ResponseURL\"], data=data, method=\"PUT\")\n    req.add_header(\"Content-Type\", \"\")\n    urllib.request.urlopen(req, timeout=10)\n\ndef handler(event, context):\n    if event.get(\"RequestType\") != \"Delete\":\n        try:\n            props = event[\"ResourceProperties\"]\n            payload = json.dumps({\n                \"token\": props[\"ConnectionToken\"],\n                \"roleArn\": props[\"RoleArn\"],\n                \"externalId\": props[\"ExternalId\"],\n            }).encode()\n            req = urllib.request.Request(\n                props[\"CallbackUrl\"],\n                data=payload,\n                headers={\"Content-Type\": \"application/json\"},\n            )\n            urllib.request.urlopen(req, timeout=10)\n        except Exception:\n            send(event, \"FAILED\")\n            return\n    send(event, \"SUCCESS\")\n"
+        }
+      }
+    },
+    "ConnectCallback": {
+      "Type": "Custom::CloudEaseConnect",
+      "DependsOn": "CloudEaseDeployRole",
+      "Properties": {
+        "ServiceToken": {
+          "Fn::GetAtt": [
+            "CallbackFunction",
+            "Arn"
+          ]
+        },
+        "CallbackUrl": {
+          "Ref": "CallbackUrl"
+        },
+        "ConnectionToken": {
+          "Ref": "ConnectionToken"
+        },
+        "RoleArn": {
+          "Fn::GetAtt": [
+            "CloudEaseDeployRole",
+            "Arn"
+          ]
+        },
+        "ExternalId": {
+          "Fn::Select": [
+            2,
+            {
+              "Fn::Split": [
+                "/",
+                {
+                  "Ref": "AWS::StackId"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "RoleArn": {
+      "Description": "Role assumed by the control plane. The callback sends this. You do not copy it.",
+      "Value": {
+        "Fn::GetAtt": [
+          "CloudEaseDeployRole",
+          "Arn"
+        ]
+      }
+    },
+    "ExternalId": {
+      "Description": "External id on the trust policy. The callback sends this. You do not copy it.",
+      "Value": {
+        "Fn::Select": [
+          2,
+          {
+            "Fn::Split": [
+              "/",
+              {
+                "Ref": "AWS::StackId"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

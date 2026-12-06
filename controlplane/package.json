@@ -1,0 +1,7 @@
+{
+  "name": "cloudease-control-plane",
+  "private": true,
+  "dependencies": {
+    "@cloudflare/containers": "0.3.7"
+  }
+}
