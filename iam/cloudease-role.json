@@ -1,12 +1,12 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "CloudEaseDeploy role. CloudEase assumes this role to publish a site. The role cannot delete those resources.",
+  "Description": "CloudEaseDeploy role. One deployer role may assume it to publish a site. This role cannot delete those resources.",
   "Parameters": {
-    "CloudEaseAccountId": {
+    "DeployerRoleArn": {
       "Type": "String",
-      "AllowedPattern": "[0-9]{12}",
-      "ConstraintDescription": "Enter the 12-digit CloudEase account id.",
-      "Description": "12-digit id of the CloudEase account that may assume this role."
+      "AllowedPattern": "arn:aws:iam::[0-9]{12}:role/[!-~]+",
+      "ConstraintDescription": "Enter a role ARN, not an account root.",
+      "Description": "ARN of the IAM role that may assume CloudEaseDeploy. For local mode, use the role you run CloudEase as."
     }
   },
   "Resources": {
@@ -21,9 +21,7 @@
               "Sid": "CloudEaseControlPlane",
               "Effect": "Allow",
               "Principal": {
-                "AWS": {
-                  "Fn::Sub": "arn:aws:iam::${CloudEaseAccountId}:root"
-                }
+                "AWS": { "Ref": "DeployerRoleArn" }
               },
               "Action": "sts:AssumeRole",
               "Condition": {

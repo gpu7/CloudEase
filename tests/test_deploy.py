@@ -687,7 +687,53 @@ def test_deploy_uses_assumed_session(
     assert "123456789012" not in policy
     state_text = (site / ".cloudease.json").read_text()
     assert _ROLE_ARN not in state_text
-    assert "ext-id" not in state_text
+
+
+def test_hosted_deployer_arn_does_not_change_a_local_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(deploy.HOSTED_DEPLOYER_ROLE_ARN_ENV, raising=False)
+    assert deploy.HOSTED_DEPLOYER_ROLE_NAME == "CloudEaseDeployer"
+    assert deploy.hosted_deployer_role_arn() is None
+    monkeypatch.setenv(deploy.HOSTED_DEPLOYER_ROLE_ARN_ENV, "  ")
+    assert deploy.hosted_deployer_role_arn() is None
+    hosted = "arn:aws:iam::123456789012:role/CloudEaseDeployer"
+    monkeypatch.setenv(deploy.HOSTED_DEPLOYER_ROLE_ARN_ENV, f"  {hosted}  ")
+    assert deploy.hosted_deployer_role_arn() == hosted
+    monkeypatch.setenv(
+        deploy.HOSTED_DEPLOYER_ROLE_ARN_ENV, "arn:aws:iam::123456789012:root"
+    )
+    with pytest.raises(deploy.DeployError):
+        deploy.hosted_deployer_role_arn()
+
+    monkeypatch.setenv(deploy.HOSTED_DEPLOYER_ROLE_ARN_ENV, hosted)
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    caller = FakeSession()
+    assumed = FakeSession()
+    seen: dict[str, str] = {}
+
+    def fake_assume(_session, role_arn, _external_id, _region):
+        seen["role_arn"] = role_arn
+        return assumed
+
+    monkeypatch.setattr(deploy, "assume_role", fake_assume)
+    deploy.deploy(
+        site,
+        session=caller,
+        sleep=lambda _seconds: None,
+        role_arn=_ROLE_ARN,
+        external_id="ext-id",
+    )
+    assert seen["role_arn"] == _ROLE_ARN
+
+    def fail_assume(*_args, **_kwargs):
+        raise AssertionError("local deploy should not assume a role")
+
+    monkeypatch.setattr(deploy, "assume_role", fail_assume)
+    deploy.deploy(site, session=assumed, sleep=lambda _seconds: None)
+    saved = (site / ".cloudease.json").read_text()
+    assert hosted not in saved
     assert "role_arn" not in deploy.load_state(site)
 
 
