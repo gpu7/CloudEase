@@ -134,7 +134,9 @@
                   "Sid": "WebAclManagedRuleGroup",
                   "Effect": "Allow",
                   "Action": "wafv2:CreateWebACL",
-                  "Resource": "arn:aws:wafv2:us-east-1:aws:global/managedruleset/AWSManagedRulesCommonRuleSet/*",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/managedruleset/*/*"
+                  },
                   "Condition": {
                     "StringEquals": {
                       "aws:RequestedRegion": "us-east-1"

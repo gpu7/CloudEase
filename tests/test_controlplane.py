@@ -382,6 +382,7 @@ def test_callback_rejects_bad_reused_and_expired_tokens(
     )
     account = page.split('id="account">', 1)[1].split("</p>", 1)[0]
     assert account == "AWS account 123456789012 is connected."
+    assert page.split('id="role">', 1)[1].split("</p>", 1)[0] == "Role CloudEaseDeploy."
     assert ROLE not in page
     assert EXTERNAL not in page
 
@@ -412,6 +413,7 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     )
     assert status == 200
     assert 'id="account">AWS account 123456789012 is connected.' in page
+    assert 'id="role">Role CloudEaseDeploy.</p>' in page
     assert 'id="disconnect"' in page
     assert "Disconnect AWS" in page
     assert 'id="connect"' not in page
@@ -614,6 +616,7 @@ def test_hosted_deploy_logs_progress_without_secrets(
     progress = _progress_text(job_headers)
     for text in (logged, progress):
         assert "starting deploy" in text
+        assert "using role CloudEaseDeploy" in text
         assert re.search(
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z done$", text, re.MULTILINE
         )
