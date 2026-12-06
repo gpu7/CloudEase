@@ -223,7 +223,7 @@ From a checkout, with AWS credentials that can create an IAM role and a bucket:
 controlplane/provision-aws.sh
 ```
 
-The script creates or updates `CloudEaseDeployer`, an IAM user named `cloudease-control-plane` that is the only principal allowed to assume it, and a private bucket named `cloudease-control-` plus the account id. The role may assume `arn:aws:iam::*:role/CloudEaseDeploy` only when the caller passes an external id. The access key is written to `~/.cloudease/control-plane.env` with mode `0600`. The script does not print the secret. Do not commit that file. This repository does not contain the operator account id. If that user already has an access key and the file is missing, the script stops. AWS cannot show the secret again.
+The script creates or updates `CloudEaseDeployer`, an IAM user named `cloudease-control-plane` that is the only principal allowed to assume it, and a private bucket named `cloudease-control-` plus the account id. It uploads [iam/cloudease-connect.json](iam/cloudease-connect.json) to `templates/cloudease-connect.json` in that bucket. The role may assume `arn:aws:iam::*:role/CloudEaseDeploy` only when the caller passes an external id. The access key is written to `~/.cloudease/control-plane.env` with mode `0600`. The script does not print the secret. Do not commit that file. This repository does not contain the operator account id. If that user already has an access key and the file is missing, the script stops. AWS cannot show the secret again.
 
 The container disk is wiped when the instance stops. With `CLOUDEASE_STATE_BUCKET` set, the process copies `control.sqlite` and the site files to that bucket and restores them on startup. Leave the variable unset and the files stay only on the local disk.
 
@@ -231,7 +231,7 @@ Set these on the container. The Cloudflare script below uploads the ones stored 
 
 - `CLOUDEASE_DEPLOYER_ROLE_ARN`, the operator role ARN
 - `CLOUDEASE_CONTROL_PLANE_URL`, the public `https` origin of this app, with no path
-- `CLOUDEASE_STATE_BUCKET`, the private bucket from the script
+- `CLOUDEASE_STATE_BUCKET`, the private bucket from the script. Connect AWS signs `templates/cloudease-connect.json` in this bucket
 - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for `cloudease-control-plane`. The process uses them to assume `CloudEaseDeployer`. If the process is already that role, it does not assume it again
 - `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
 - `PORT`, set to `8080` by the container image. When `PORT` is set, the app listens on `0.0.0.0`. Without it, `python controlplane.py` listens on `127.0.0.1:8766`
@@ -260,11 +260,9 @@ docker build -f controlplane/Dockerfile .
 
 To use your own hostname, add the DNS record at your DNS host, attach that route to the Worker, and set `CLOUDEASE_CONTROL_PLANE_URL` to that `https` origin with `npx wrangler secret put` from `controlplane/`. For Stripe, put `CLOUDEASE_STRIPE_SECRET_KEY` the same way. Point the webhook at `https://<host>/stripe/webhook`. In the Stripe test dashboard, turn on the customer portal once (Settings, Billing, Customer portal).
 
-The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the `main` branch:
+The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the private state bucket at `templates/cloudease-connect.json`. Each page load signs a 7-day GET for `https://s3.us-east-1.amazonaws.com/<bucket>/templates/cloudease-connect.json` and puts that URL in the CloudFormation quick-create link. The bucket stays private. If the bucket is unset or the URL cannot be signed, the button stays off and the page says the template is not published. Uploading a new copy of the template with `controlplane/provision-aws.sh` does not need another Worker deploy.
 
-`https://raw.githubusercontent.com/gpu7/CloudEase/main/iam/cloudease-connect.json`
-
-That button works after this file is on `main`. The stack must be launched in the account that will own the bucket and the distribution. The customer does not copy a role ARN or an external id. The stack posts them back to `/connect/callback`. The page then shows only the 12-digit account id.
+The stack must be launched in the account that will own the bucket and the distribution. The customer does not copy a role ARN or an external id. The stack posts them back to `/connect/callback`. The page then shows only the 12-digit account id.
 
 WAF is on for every hosted deploy. There is no custom-domain field in this slice. Git URLs must be `https` on `github.com` or `gitlab.com`.
 

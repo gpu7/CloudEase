@@ -121,6 +121,13 @@ aws s3api put-bucket-versioning \
     --bucket "$BUCKET" \
     --versioning-configuration Status=Enabled \
     >/dev/null
+aws s3api put-object \
+    --bucket "$BUCKET" \
+    --key templates/cloudease-connect.json \
+    --body "$IAM/cloudease-connect.json" \
+    --content-type application/json \
+    --region us-east-1 \
+    >/dev/null
 
 export CLOUDEASE_DEPLOYER_ROLE_ARN="$ROLE_ARN"
 export CLOUDEASE_STATE_BUCKET="$BUCKET"
@@ -206,5 +213,6 @@ PY
 
 echo "CloudEaseDeployer: $ROLE_ARN"
 echo "State bucket: $BUCKET"
+echo "Connect template: s3://$BUCKET/templates/cloudease-connect.json"
 echo "Credentials file: $ENV_FILE"
 echo "The access key was not printed."
