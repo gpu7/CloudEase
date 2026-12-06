@@ -1,7 +1,10 @@
 import errno
 import http.client
 import os
+import subprocess
+import sys
 import threading
+import time
 import tomllib
 from pathlib import Path
 from urllib.error import HTTPError
@@ -363,9 +366,11 @@ class FakeSession:
         self.waf = FakeWAF()
         self.acm = FakeACM()
         self.clients: list[tuple[str, str | None]] = []
+        self.configs: list = []
 
-    def client(self, service_name: str, region_name: str | None = None):
+    def client(self, service_name: str, region_name: str | None = None, config=None):
         self.clients.append((service_name, region_name))
+        self.configs.append(config)
         if service_name == "s3":
             return self.s3
         if service_name == "cloudfront":
@@ -636,6 +641,7 @@ def test_assume_role_builds_session_from_temporary_credentials(
     ]
     assert assumed.region_name == "us-west-2"
     assert source.clients == [("sts", "us-west-2")]
+    assert source.configs == [deploy.AWS_CLIENT_CONFIG]
 
     calls.clear()
     created.clear()
@@ -735,6 +741,18 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
         "assets/app.js": "text/javascript",
         "index.html": "text/html",
     }
+    cached = {
+        key: extra["CacheControl"] for _path, _bucket, key, extra in session.s3.uploads
+    }
+    assert cached == {
+        "assets/app.css": deploy.ASSET_CACHE_CONTROL,
+        "assets/app.js": deploy.ASSET_CACHE_CONTROL,
+        "index.html": deploy.HTML_CACHE_CONTROL,
+    }
+    assert session.configs
+    assert all(config is deploy.AWS_CLIENT_CONFIG for config in session.configs)
+    assert deploy.AWS_CLIENT_CONFIG.retries["mode"] == "standard"
+    assert deploy.AWS_CLIENT_CONFIG.retries["max_attempts"] == deploy.AWS_RETRY_ATTEMPTS
     dist = next(iter(session.cloudfront.distributions.values()))
     assert url == f"https://{dist['DomainName']}"
     assert ("cloudfront", "us-east-1") in session.clients
@@ -1226,11 +1244,143 @@ def test_prune_reports_delete_object_errors(tmp_path: Path) -> None:
         {"Key": "legacy/old.txt", "Code": "AccessDenied", "Message": "no"}
     ]
 
-    with pytest.raises(deploy.DeployError, match="legacy/old.txt"):
+    with pytest.raises(deploy.DeployError, match="The deploy stopped") as raised:
         deploy.deploy(site, session=session, sleep=lambda _seconds: None)
 
+    message = str(raised.value)
+    assert "legacy/old.txt" in message
+    assert "stale object" in message
+    assert session.cloudfront.updates == []
     assert session.s3.deleted_buckets == []
     assert (site / ".cloudease.json").is_file()
+
+
+def test_cache_control_splits_html_hashed_names_and_other_files() -> None:
+    assert deploy.cache_control(Path("index.html")) == deploy.HTML_CACHE_CONTROL
+    assert deploy.cache_control(Path("page.htm")) == deploy.HTML_CACHE_CONTROL
+    assert deploy.cache_control(Path("index.a1b2c3d4.html")) == (
+        deploy.HTML_CACHE_CONTROL
+    )
+    assert deploy.cache_control(Path("app.a1b2c3d4.js")) == deploy.HASHED_CACHE_CONTROL
+    assert deploy.cache_control(Path("app-a1b2c3d4.js")) == deploy.HASHED_CACHE_CONTROL
+    assert deploy.cache_control(Path("A1B2C3D4.css")) == deploy.HASHED_CACHE_CONTROL
+    assert deploy.cache_control(Path("chunk.abc123.js")) == deploy.ASSET_CACHE_CONTROL
+    assert deploy.cache_control(Path("jquery-3.7.1.min.js")) == (
+        deploy.ASSET_CACHE_CONTROL
+    )
+    assert deploy.cache_control(Path("assets/app.js")) == deploy.ASSET_CACHE_CONTROL
+
+
+def test_uploads_stay_within_the_worker_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    monkeypatch.setattr(deploy, "UPLOAD_WORKERS", 2)
+    state = {"in_flight": 0, "max": 0}
+    gate = threading.Lock()
+    original = session.s3.upload_file
+
+    def slow_upload(*args, **kwargs):
+        with gate:
+            state["in_flight"] += 1
+            state["max"] = max(state["max"], state["in_flight"])
+        try:
+            time.sleep(0.05)
+            return original(*args, **kwargs)
+        finally:
+            with gate:
+                state["in_flight"] -= 1
+
+    session.s3.upload_file = slow_upload
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+
+    assert 1 < state["max"] <= 2
+    uploaded = {key for _path, _bucket, key, _extra in session.s3.uploads}
+    assert uploaded == {"index.html", "assets/app.js", "assets/app.css"}
+
+
+_LOCK_SCRIPT = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("locked", flush=True)
+time.sleep(30)
+"""
+
+
+def _hold_folder_lock(root: Path) -> subprocess.Popen[str]:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_SCRIPT, str(root / deploy.LOCK_NAME)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline()
+    if line.strip() != "locked":
+        proc.kill()
+        proc.wait(timeout=5)
+        raise AssertionError(f"lock helper failed: {line!r}")
+    return proc
+
+
+def _release_folder_lock(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=5)
+
+
+def test_same_folder_cannot_deploy_twice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _site(tmp_path).resolve()
+    session = FakeSession()
+    session.cloudfront.distributions["E1"] = {
+        "Id": "E1",
+        "DomainName": "d1.cloudfront.net",
+        "Status": "Deployed",
+        "Config": {"WebACLId": ""},
+    }
+    deploy.save_state(site, {"distribution_id": "E1", "region": "us-east-1"})
+    holder = _hold_folder_lock(site)
+    try:
+        blocked = FakeSession()
+        with pytest.raises(deploy.DeployError, match="already running"):
+            deploy.deploy(site, session=blocked, sleep=lambda _seconds: None)
+        assert blocked.clients == []
+        with pytest.raises(deploy.DeployError, match="already running"):
+            deploy.destroy(site, session=blocked, sleep=lambda _seconds: None)
+        assert blocked.clients == []
+        assert (site / ".cloudease.json").is_file()
+        status = deploy.show_status(site, session=session)
+        assert "status Deployed" in status
+        assert session.clients == [("cloudfront", "us-east-1")]
+        assert deploy.main([str(site)]) == 1
+    finally:
+        _release_folder_lock(holder)
+
+    assert "already running" in capsys.readouterr().err
+    (site / ".cloudease.json").unlink()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    uploaded = {key for _path, _bucket, key, _extra in session.s3.uploads}
+    assert ".cloudease.lock" not in uploaded
+    assert (site / ".cloudease.lock").is_file()
+
+
+def test_form_shows_a_folder_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch).resolve()
+    (site / "index.html").write_text("<h1>Hi</h1>\n")
+    holder = _hold_folder_lock(site)
+    try:
+        status, page = deploy.form_response("POST", _body({"folder": str(site)}))
+    finally:
+        _release_folder_lock(holder)
+    assert status == 400
+    assert "already running for" in page
+    assert deploy._DEPLOY_BUSY not in page
 
 
 def test_saved_bucket_missing_does_not_create_another(tmp_path: Path) -> None:
