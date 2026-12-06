@@ -857,11 +857,11 @@ def test_monthly_cost_estimate() -> None:
         deploy.monthly_cost_usd(transfer_gb=10, requests=1_000_000, storage_gb=0) == 0
     )
     assert deploy.monthly_cost_line() == (
-        "Estimated monthly cost: ~$0.02 "
+        "Estimated monthly cost (estimate only, not a bill): ~$0.02 "
         "(10 GB transfer + 1M requests, CloudFront free tier, plus 1 GB S3 storage)"
     )
     assert deploy.monthly_cost_line(waf=True) == (
-        "Estimated monthly cost: ~$6.62 "
+        "Estimated monthly cost (estimate only, not a bill): ~$6.62 "
         "(10 GB transfer + 1M requests, CloudFront free tier, plus 1 GB S3 storage, "
         "plus WAF)"
     )
