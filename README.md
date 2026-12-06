@@ -264,7 +264,7 @@ The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.
 
 The stack must be launched in the account that will own the bucket and the distribution. Each launch uses a new stack name and role name, `CloudEaseDeploy-` plus 8 hex characters, passed as `stackName` and `param_RoleName`. An existing role named `CloudEaseDeploy` does not block that stack. The customer does not copy a role ARN or an external id. The stack posts them back to `/connect/callback`. The page then shows only the 12-digit account id.
 
-WAF is on for every hosted deploy. There is no custom-domain field in this slice. Git URLs must be `https` on `github.com` or `gitlab.com`.
+WAF is on for every hosted deploy. There is no custom-domain field in this slice. Upload a folder of static files, such as index.html, CSS, JavaScript, and images. If you also paste a Git URL, the folder is deployed. Git URLs must be `https` on `github.com` or `gitlab.com`.
 
 The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentials.
 
