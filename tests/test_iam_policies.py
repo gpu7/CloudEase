@@ -1,9 +1,16 @@
 """IAM templates stay separate and use obvious placeholders."""
 
 import fnmatch
+import io
 import json
 import re
+import urllib.error
+import urllib.request
+from email.message import Message
 from pathlib import Path
+from typing import Self
+
+import pytest
 
 IAM = Path(__file__).resolve().parents[1] / "iam"
 
@@ -231,16 +238,124 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
     assert callback["Properties"]["RoleArn"] == {
         "Fn::GetAtt": ["CloudEaseDeployRole", "Arn"]
     }
-    source = template["Resources"]["CallbackFunction"]["Properties"]["Code"]["ZipFile"]
+    function = template["Resources"]["CallbackFunction"]["Properties"]
+    source = function["Code"]["ZipFile"]
+    assert function["Timeout"] == 60
     assert len(source.encode()) <= 4096
     assert 'RequestType") != "Delete"' in source
     assert "CallbackUrl" in source
     assert "ConnectionToken" in source
+    assert "CloudEaseConnect/0.1" in source
+    assert "callback HTTP" in source
     managed = template["Resources"]["CallbackRole"]["Properties"]["ManagedPolicyArns"]
     assert managed == [
         "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
     ]
     assert template["Outputs"]["ExternalId"]["Value"] == _EXTERNAL_ID
+
+
+class _LambdaResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def read(self, _limit: int = -1) -> bytes:
+        return self._body
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def _callback_handler():
+    _text, template = _load("cloudease-connect.json")
+    source = template["Resources"]["CallbackFunction"]["Properties"]["Code"]["ZipFile"]
+    namespace: dict[str, object] = {}
+    exec(source, namespace)  # noqa: S102
+    return namespace["handler"]
+
+
+def _callback_event(request_type: str = "Create") -> dict[str, object]:
+    return {
+        "RequestType": request_type,
+        "ResponseURL": "https://cloudformation-response.example/put",
+        "StackId": (
+            "arn:aws:cloudformation:us-east-1:123456789012:stack/"
+            "CloudEaseDeploy-abcd1234/guid"
+        ),
+        "RequestId": "req",
+        "LogicalResourceId": "ConnectCallback",
+        "ResourceProperties": {
+            "CallbackUrl": "https://control.example/connect/callback",
+            "ConnectionToken": "token-value-should-stay-out",
+            "RoleArn": "arn:aws:iam::123456789012:role/CloudEaseDeploy-abcd1234",
+            "ExternalId": "guid",
+        },
+    }
+
+
+def test_connect_callback_lambda_reports_the_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = _callback_handler()
+    sent: list[dict[str, str]] = []
+    agents: list[str | None] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int | None = None):
+        if req.get_method() == "PUT":
+            sent.append(json.loads(req.data.decode()))
+            return _LambdaResponse(200, b"")
+        agents.append(req.get_header("User-agent"))
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            Message(),
+            io.BytesIO(b"error code: 1010\n"),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    handler(_callback_event(), None)
+    assert agents == ["CloudEaseConnect/0.1"]
+    assert sent[0]["Status"] == "FAILED"
+    assert "callback HTTP 403:" in sent[0]["Reason"]
+    assert "error code: 1010" in sent[0]["Reason"]
+    assert "token-value-should-stay-out" not in sent[0]["Reason"]
+
+
+def test_connect_callback_lambda_accepts_a_saved_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = _callback_handler()
+    sent: list[dict[str, str]] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int | None = None):
+        if req.get_method() == "PUT":
+            sent.append(json.loads(req.data.decode()))
+            return _LambdaResponse(200, b"")
+        assert req.get_header("User-agent") == "CloudEaseConnect/0.1"
+        return _LambdaResponse(200, b"saved")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    handler(_callback_event(), None)
+    assert sent[0]["Status"] == "SUCCESS"
+
+
+def test_connect_callback_lambda_skips_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = _callback_handler()
+    methods: list[str] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int | None = None):
+        methods.append(req.get_method())
+        return _LambdaResponse(200, b"")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    handler(_callback_event("Delete"), None)
+    assert methods == ["PUT"]
 
 
 def test_deployer_role_trusts_one_user_and_requires_an_external_id() -> None:
