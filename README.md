@@ -111,7 +111,7 @@ The credentials need permission for:
 - `sts:GetCallerIdentity`
 - `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`, `s3:PutBucketTagging`
 - `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
-- `wafv2:CreateWebACL`, `wafv2:GetWebACL` unless you pass `--no-waf`
+- `wafv2:CreateWebACL`, `wafv2:GetWebACL`, and `wafv2:TagResource` unless you pass `--no-waf`. `CreateWebACL` is also allowed on the AWS managed rule group `AWSManagedRulesCommonRuleSet`. Deploy does not call `wafv2:ListWebACLs`.
 - `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
@@ -162,7 +162,7 @@ In the trust policy, replace `REPLACE_WITH_CLOUDEASE_DEPLOYER_ROLE_ARN` with the
 
 In the deploy policy, replace every `CUSTOMER_ACCOUNT_ID` with the 12-digit id of this account, the account where you create the role. That account owns the bucket and the distribution. Use the CloudEase account id there only when you are deploying inside the CloudEase account.
 
-`distribution/*` and `origin-access-control/*` cover those resources in this account. CloudFront assigns the id when it creates the resource, so the role cannot name one distribution ahead of time. `cloudfront:CreateDistribution` and `cloudfront:CreateOriginAccessControl` stay on `*` because those actions have no resource ARN. `acm:RequestCertificate` and `acm:ListCertificates` stay on `*` for the same reason. Web ACLs stay limited to names that start with `cloudease-`.
+`distribution/*` and `origin-access-control/*` cover those resources in this account. CloudFront assigns the id when it creates the resource, so the role cannot name one distribution ahead of time. `cloudfront:CreateDistribution` and `cloudfront:CreateOriginAccessControl` stay on `*` because those actions have no resource ARN. `acm:RequestCertificate` and `acm:ListCertificates` stay on `*` for the same reason. Web ACLs stay limited to names that start with `cloudease-` in `us-east-1` global. Creating one also allows `wafv2:CreateWebACL` on `arn:aws:wafv2:us-east-1:aws:global/managedruleset/AWSManagedRulesCommonRuleSet/*`, because the web ACL uses that AWS managed rule group. `wafv2:TagResource` is on the same `cloudease-*` web ACL ARN, because create sends the `cloudease=true` tag. `wafv2:ListWebACLs` is omitted. That action has no resource ARN, and deploy does not list web ACLs.
 
 Editing these files does not change a role you already attached. `--role-arn` and `--external-id` work the same way.
 
@@ -260,7 +260,9 @@ docker build -f controlplane/Dockerfile .
 
 To use your own hostname, add the DNS record at your DNS host, attach that route to the Worker, and set `CLOUDEASE_CONTROL_PLANE_URL` to that `https` origin with `npx wrangler secret put` from `controlplane/`. For Stripe, put `CLOUDEASE_STRIPE_SECRET_KEY` the same way. Point the webhook at `https://<host>/stripe/webhook`. In the Stripe test dashboard, turn on the customer portal once (Settings, Billing, Customer portal).
 
-The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the private state bucket at `templates/cloudease-connect.json`. Each page load signs a 7-day GET for `https://s3.us-east-1.amazonaws.com/<bucket>/templates/cloudease-connect.json` and puts that URL in the CloudFormation quick-create link. The bucket stays private. If the bucket is unset or the URL cannot be signed, the button stays off and the page says the template is not published. Uploading a new copy of the template with `controlplane/provision-aws.sh` updates the file the next signed URL fetches. The container builds the quick-create link, including the role name, so a change to that link needs `npx wrangler deploy` from `controlplane/`.
+The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the private state bucket at `templates/cloudease-connect.json`. Each page load signs a 7-day GET for `https://s3.us-east-1.amazonaws.com/<bucket>/templates/cloudease-connect.json` and puts that URL in the CloudFormation quick-create link. The bucket stays private. If the bucket is unset or the URL cannot be signed, the button stays off and the page says the template is not published. Uploading a new copy of the template updates the file the next signed URL fetches. A template-only upload does not need `npx wrangler deploy`. The container builds the quick-create link, including the role name, so a change to that link needs `npx wrangler deploy` from `controlplane/`.
+
+A connection that already finished keeps the role from that stack. Launch Connect AWS again after a template upload. CloudFormation creates a new stack and a new `CloudEaseDeploy-` role, and the callback saves that role. The control plane uses the newest finished connection. The previous stack stays in the account until you delete it.
 
 The stack must be launched in the account that will own the bucket and the distribution. Each launch uses a new stack name and role name, `CloudEaseDeploy-` plus 8 hex characters, passed as `stackName` and `param_RoleName`. An existing role named `CloudEaseDeploy` does not block that stack. The customer does not copy a role ARN or an external id. The stack posts them back to `/connect/callback`. The page then shows only the 12-digit account id.
 
