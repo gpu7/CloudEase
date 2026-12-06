@@ -1,0 +1,253 @@
+"""Stripe test-mode Checkout for the local CloudEase form.
+
+Live secret keys are refused before any request. Tests replace ``_request``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+API = "https://api.stripe.com"
+SECRET_ENV = "CLOUDEASE_STRIPE_SECRET_KEY"
+PRICE_ENV = "CLOUDEASE_STRIPE_PRICE_ID"
+WEBHOOK_ENV = "CLOUDEASE_STRIPE_WEBHOOK_SECRET"
+PRICE_CENTS = 700
+SIGNATURE_TOLERANCE = 300
+_ACTIVE = frozenset({"active", "trialing"})
+_SESSION_ID = re.compile(r"cs_[A-Za-z0-9_]+")
+_SUBSCRIPTION_ID = re.compile(r"sub_[A-Za-z0-9_]+")
+_CUSTOMER_ID = re.compile(r"cus_[A-Za-z0-9_]+")
+
+
+class BillingError(Exception):
+    """A Stripe setup or response problem that should be shown."""
+
+
+@dataclass(frozen=True)
+class SubscriptionChange:
+    user_id: str
+    customer_id: str
+    subscription_id: str
+    plan: str
+
+
+def secret_key() -> str:
+    key = os.environ.get(SECRET_ENV, "").strip()
+    if not key:
+        raise BillingError(
+            "Set CLOUDEASE_STRIPE_SECRET_KEY to a Stripe test secret key (sk_test_...)."
+        )
+    if key.startswith(("sk_live_", "rk_live_")):
+        raise BillingError("Refusing a live Stripe key. Use a test key (sk_test_...).")
+    if not key.startswith("sk_test_"):
+        raise BillingError("Stripe secret key must start with sk_test_.")
+    return key
+
+
+def webhook_secret() -> str:
+    secret = os.environ.get(WEBHOOK_ENV, "").strip()
+    if not secret:
+        raise BillingError(
+            "Set CLOUDEASE_STRIPE_WEBHOOK_SECRET to the whsec_ value "
+            "from stripe listen."
+        )
+    return secret
+
+
+def create_checkout(user_id: int, success_url: str, cancel_url: str) -> str:
+    fields = {
+        "mode": "subscription",
+        "client_reference_id": str(user_id),
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+        "line_items[0][quantity]": "1",
+    }
+    price = os.environ.get(PRICE_ENV, "").strip()
+    if price:
+        if not price.startswith("price_"):
+            raise BillingError("CLOUDEASE_STRIPE_PRICE_ID must start with price_.")
+        fields["line_items[0][price]"] = price
+    else:
+        fields["line_items[0][price_data][currency]"] = "usd"
+        fields["line_items[0][price_data][unit_amount]"] = str(PRICE_CENTS)
+        fields["line_items[0][price_data][recurring][interval]"] = "month"
+        fields["line_items[0][price_data][product_data][name]"] = "CloudEase"
+    created = _request("POST", "/v1/checkout/sessions", secret_key(), fields)
+    url = str(created.get("url") or "")
+    if not url.startswith("https://"):
+        raise BillingError("Stripe did not return a Checkout URL.")
+    return url
+
+
+def retrieve_checkout(session_id: str) -> dict:
+    if _SESSION_ID.fullmatch(session_id) is None:
+        raise BillingError("Checkout session id must start with cs_.")
+    return _request("GET", f"/v1/checkout/sessions/{session_id}", secret_key())
+
+
+def retrieve_subscription(subscription_id: str) -> dict:
+    if _SUBSCRIPTION_ID.fullmatch(subscription_id) is None:
+        raise BillingError("Subscription id must start with sub_.")
+    return _request("GET", f"/v1/subscriptions/{subscription_id}", secret_key())
+
+
+def create_portal(customer_id: str, return_url: str) -> str:
+    if _CUSTOMER_ID.fullmatch(customer_id) is None:
+        raise BillingError("No Stripe customer is stored for this account.")
+    created = _request(
+        "POST",
+        "/v1/billing_portal/sessions",
+        secret_key(),
+        {"customer": customer_id, "return_url": return_url},
+    )
+    url = str(created.get("url") or "")
+    if not url.startswith("https://"):
+        raise BillingError("Stripe did not return a billing portal URL.")
+    return url
+
+
+def change_from_checkout(session: dict) -> SubscriptionChange | None:
+    if session.get("mode") != "subscription":
+        return None
+    if session.get("status") != "complete" or session.get("payment_status") != "paid":
+        return None
+    user_id, customer_id, subscription_id = _checkout_ids(session)
+    return SubscriptionChange(user_id, customer_id, subscription_id, "active")
+
+
+def plan_from_subscription(subscription: dict) -> str:
+    status = str(subscription.get("status") or "")
+    if status in _ACTIVE:
+        return "active"
+    return "inactive"
+
+
+def verify_webhook(payload: bytes, header: str, now: float | None = None) -> dict:
+    secret = webhook_secret()
+    if not header:
+        raise BillingError("Missing Stripe-Signature header.")
+    timestamps: list[str] = []
+    signatures: list[str] = []
+    for item in header.split(","):
+        key, sep, value = item.strip().partition("=")
+        if not sep:
+            continue
+        if key == "t":
+            timestamps.append(value)
+        elif key == "v1":
+            signatures.append(value)
+    if not timestamps or not signatures:
+        raise BillingError("Stripe-Signature header is not valid.")
+    try:
+        stamp = int(timestamps[0])
+    except ValueError as exc:
+        raise BillingError("Stripe-Signature header is not valid.") from exc
+    current = time.time() if now is None else now
+    if abs(current - stamp) > SIGNATURE_TOLERANCE:
+        raise BillingError("Stripe webhook timestamp is too old.")
+    signed = f"{stamp}.".encode() + payload
+    expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    if not _signature_matches(expected, signatures):
+        raise BillingError("Stripe webhook signature does not match.")
+    try:
+        event = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise BillingError("Stripe webhook body is not JSON.") from exc
+    if not isinstance(event, dict):
+        raise BillingError("Stripe webhook body is not JSON.")
+    return event
+
+
+def change_from_event(event: dict) -> SubscriptionChange | None:
+    kind = str(event.get("type") or "")
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    if kind == "checkout.session.completed":
+        return change_from_checkout(obj)
+    if kind == "customer.subscription.deleted":
+        return SubscriptionChange(
+            "",
+            _stripe_id(obj.get("customer")),
+            _stripe_id(obj.get("id")),
+            "inactive",
+        )
+    if kind == "customer.subscription.updated":
+        return SubscriptionChange(
+            "",
+            _stripe_id(obj.get("customer")),
+            _stripe_id(obj.get("id")),
+            plan_from_subscription(obj),
+        )
+    return None
+
+
+def _stripe_id(value: object) -> str:
+    if isinstance(value, dict):
+        return str(value.get("id") or "")
+    return str(value or "")
+
+
+def _checkout_ids(session: dict) -> tuple[str, str, str]:
+    return (
+        str(session.get("client_reference_id") or ""),
+        _stripe_id(session.get("customer")),
+        _stripe_id(session.get("subscription")),
+    )
+
+
+def _signature_matches(expected: str, signatures: list[str]) -> bool:
+    for item in signatures:
+        if len(item) == len(expected) and hmac.compare_digest(expected, item):
+            return True
+    return False
+
+
+def _stripe_message(raw: str) -> str:
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(error, dict):
+        return str(error.get("message") or "")
+    return ""
+
+
+def _request(
+    method: str, path: str, key: str, body: dict[str, str] | None = None
+) -> dict:
+    data = None
+    headers = {"Authorization": f"Bearer {key}"}
+    if body is not None:
+        data = urllib.parse.urlencode(body).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    request = urllib.request.Request(
+        f"{API}{path}", data=data, headers=headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        message = _stripe_message(detail) or f"Stripe returned HTTP {exc.code}."
+        raise BillingError(message) from exc
+    except urllib.error.URLError as exc:
+        raise BillingError(f"Could not reach Stripe: {exc.reason}") from exc
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise BillingError("Stripe returned a response that was not JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise BillingError("Stripe returned a response that was not JSON.")
+    return parsed

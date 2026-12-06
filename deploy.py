@@ -28,6 +28,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
 
+import billing
 from accounts import (
     CSRF_EXPIRED,
     CSRF_FIELD,
@@ -1639,6 +1640,7 @@ def _account(
                 return 403, login_page(CSRF_EXPIRED), []
         return 200, login_page("Log in to see your account."), []
     if method != "POST":
+        _refresh_stripe_subscription(store, user_id)
         return (
             200,
             _render_account(store, user_id, username, session_token=session_token),
@@ -1704,8 +1706,7 @@ def _plan(
             ),
             [],
         )
-    choice = _form_field(fields, "plan")
-    if choice == "active" and not plan_override_enabled():
+    if not plan_override_enabled():
         return (
             403,
             _render_account(
@@ -1717,6 +1718,7 @@ def _plan(
             ),
             [],
         )
+    choice = _form_field(fields, "plan")
     try:
         store.set_plan(user_id, choice)
     except AccountError as exc:
@@ -1728,6 +1730,192 @@ def _plan(
             [],
         )
     return _see_other("/account")
+
+
+def _refresh_stripe_subscription(store: AccountStore, user_id: int) -> None:
+    """Read a stored subscription. A Stripe error leaves the saved plan."""
+    customer, subscription_id = store.stripe_ids(user_id)
+    if not subscription_id:
+        return
+    try:
+        subscription = billing.retrieve_subscription(subscription_id)
+    except billing.BillingError:
+        return
+    raw = subscription.get("customer") or customer
+    if isinstance(raw, dict):
+        raw = raw.get("id") or customer
+    store.set_stripe_billing(
+        user_id,
+        customer_id=str(raw or ""),
+        subscription_id=subscription_id,
+        plan=billing.plan_from_subscription(subscription),
+    )
+
+
+def _account_message(
+    status: int,
+    store: AccountStore,
+    user_id: int,
+    username: str,
+    message: str,
+    session_token: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    return (
+        status,
+        _render_account(store, user_id, username, message, session_token=session_token),
+        [],
+    )
+
+
+def _billing_checkout(
+    method: str,
+    body: str,
+    store: AccountStore,
+    user_id: int | None,
+    username: str,
+    session_token: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return 404, _missing_page(), []
+    fields = parse_qs(body, keep_blank_values=True)
+    if user_id is None:
+        if not _csrf_ok("", fields):
+            return 403, login_page(CSRF_EXPIRED), []
+        return 200, login_page("Log in to see your account."), []
+    if not _csrf_ok(session_token, fields):
+        return _account_message(
+            403, store, user_id, username, CSRF_EXPIRED, session_token
+        )
+    if store.plan_for(user_id).status == "active":
+        return _account_message(
+            400,
+            store,
+            user_id,
+            username,
+            "This account already has an active plan.",
+            session_token,
+        )
+    base = f"http://{UI_HOST}:{UI_PORT}"
+    try:
+        url = billing.create_checkout(
+            user_id,
+            f"{base}/billing/return?session_id={{CHECKOUT_SESSION_ID}}",
+            f"{base}/account",
+        )
+    except billing.BillingError as exc:
+        return _account_message(400, store, user_id, username, str(exc), session_token)
+    return _see_other(url)
+
+
+def _billing_return(
+    method: str,
+    path: str,
+    store: AccountStore,
+    user_id: int | None,
+    username: str,
+    session_token: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return 404, _missing_page(), []
+    if user_id is None:
+        return 200, login_page("Log in to see your account."), []
+    query = path.split("?", 1)[1] if "?" in path else ""
+    session_id = _form_field(parse_qs(query, keep_blank_values=True), "session_id")
+    try:
+        session = billing.retrieve_checkout(session_id)
+    except billing.BillingError as exc:
+        return _account_message(400, store, user_id, username, str(exc), session_token)
+    change = billing.change_from_checkout(session)
+    if (
+        change is None
+        or change.user_id != str(user_id)
+        or not store.user_exists(user_id)
+    ):
+        return _account_message(
+            400,
+            store,
+            user_id,
+            username,
+            "Checkout did not complete for this account.",
+            session_token,
+        )
+    store.set_stripe_billing(
+        user_id,
+        customer_id=change.customer_id,
+        subscription_id=change.subscription_id,
+        plan=change.plan,
+    )
+    return _see_other("/account")
+
+
+def _billing_portal(
+    method: str,
+    store: AccountStore,
+    user_id: int | None,
+    username: str,
+    session_token: str,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return 404, _missing_page(), []
+    if user_id is None:
+        return 200, login_page("Log in to see your account."), []
+    customer_id, _subscription_id = store.stripe_ids(user_id)
+    if not customer_id:
+        return _account_message(
+            400,
+            store,
+            user_id,
+            username,
+            "No Stripe subscription is stored for this account yet.",
+            session_token,
+        )
+    try:
+        url = billing.create_portal(
+            customer_id,
+            f"http://{UI_HOST}:{UI_PORT}/account",
+        )
+    except billing.BillingError as exc:
+        return _account_message(400, store, user_id, username, str(exc), session_token)
+    return _see_other(url)
+
+
+def _user_for_billing_change(
+    store: AccountStore, change: billing.SubscriptionChange
+) -> int | None:
+    if change.user_id.isdigit():
+        user_id = int(change.user_id)
+        if store.user_exists(user_id):
+            return user_id
+    if change.customer_id:
+        return store.user_for_stripe_customer(change.customer_id)
+    return None
+
+
+def _stripe_webhook(
+    method: str,
+    body: str,
+    signature: str,
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return 404, _missing_page(), []
+    try:
+        event = billing.verify_webhook(body.encode(), signature)
+    except billing.BillingError as exc:
+        return 400, str(exc), []
+    change = billing.change_from_event(event)
+    if change is None:
+        return 200, "ok", []
+    user_id = _user_for_billing_change(store, change)
+    if user_id is None:
+        return 200, "ok", []
+    store.set_stripe_billing(
+        user_id,
+        customer_id=change.customer_id,
+        subscription_id=change.subscription_id,
+        plan=change.plan,
+    )
+    return 200, "ok", []
 
 
 def redeploy_response(
@@ -1984,6 +2172,7 @@ def ui_request(
     body: str,
     cookie_header: str | None,
     store: AccountStore,
+    signature: str = "",
 ) -> tuple[int, str, list[tuple[str, str]]]:
     """Handle one local-form request, including account pages."""
     route = _route(path)
@@ -2009,6 +2198,14 @@ def ui_request(
         return _account(method, body, store, user_id, username, token)
     if route == "/plan":
         return _plan(method, body, store, user_id, username, token)
+    if route == "/billing/checkout":
+        return _billing_checkout(method, body, store, user_id, username, token)
+    if route == "/billing/return":
+        return _billing_return(method, path, store, user_id, username, token)
+    if route == "/billing/portal":
+        return _billing_portal(method, store, user_id, username, token)
+    if route == "/stripe/webhook":
+        return _stripe_webhook(method, body, signature, store)
     if route == "/logout":
         return _logout(method, body, token, store)
     if route == "/redeploy":
@@ -2091,7 +2288,12 @@ def make_server(
                 return
             self._respond(
                 *ui_request(
-                    method, self.path, body, self.headers.get("Cookie"), self._store()
+                    method,
+                    self.path,
+                    body,
+                    self.headers.get("Cookie"),
+                    self._store(),
+                    self.headers.get("Stripe-Signature") or "",
                 )
             )
 

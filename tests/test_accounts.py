@@ -737,9 +737,9 @@ def test_new_user_starts_on_a_trial(tmp_path: Path) -> None:
     )
     assert status == 200
     assert _plan_text(page) == accounts.plan_label(plan)
-    assert 'name="plan" value="trial"' in page
-    assert 'name="plan" value="active"' not in page
-    assert 'name="plan" value="inactive"' in page
+    assert 'name="plan"' not in page
+    assert ">Subscribe</button>" in page
+    assert "Manage billing" not in page
     status, page, _headers = deploy.ui_request("GET", "/", "", _cookie(token), store)
     assert status == 200
     deploy_form = page.split('action="/"', 1)[1].split("</form>", 1)[0]
@@ -776,11 +776,13 @@ def test_inactive_plan_blocks_deploy_and_redeploy(
     assert len(calls) == 1
     deploy_id = store.list_deploys(user_id)[0].id
 
-    status, _page, headers = deploy.ui_request(
+    status, page, _headers = deploy.ui_request(
         "POST", "/plan", _body({"plan": "inactive"}, token), _cookie(token), store
     )
-    assert status == 303
-    assert dict(headers)["Location"] == "/account"
+    assert status == 403
+    assert page.split("<p>", 3)[3].split("</p>", 1)[0] == accounts.PLAN_OVERRIDE_DENIED
+    assert store.plan_for(user_id).status == "trial"
+    store.set_plan(user_id, "inactive")
     plan = store.plan_for(user_id)
     assert plan.status == "inactive"
     assert plan.expired is False
@@ -908,7 +910,10 @@ def test_expired_trial_is_inactive(
     )
 
 
-def test_plan_choice_must_be_known(tmp_path: Path) -> None:
+def test_plan_choice_must_be_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_PLAN_OVERRIDE", "1")
     store = _store(tmp_path)
     token = store.register("ada", PASSWORD, PASSWORD)
     user_id, _username = _user(store, token)
@@ -983,6 +988,7 @@ def test_old_user_rows_start_a_trial(tmp_path: Path) -> None:
     plan = store.plan_for(1)
     assert plan.status == "trial"
     assert plan.expired is False
+    assert store.stripe_ids(1) == ("", "")
     window = _trial_window(plan.trial_ends)
     assert timedelta(days=6, hours=23) < window < timedelta(days=7, minutes=1)
 
@@ -1268,6 +1274,7 @@ def test_active_plan_requires_the_local_override(
         "GET", "/account", "", _cookie(token), store
     )
     assert 'name="plan" value="active"' in page
+    assert ">Subscribe</button>" not in page
     assert "Plan override is on. Active does not charge a card." in page
     status, _page, headers = deploy.ui_request(
         "POST",
