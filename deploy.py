@@ -482,7 +482,7 @@ def wait_for_certificate(
     domain: str,
     sleep=time.sleep,
     now=time.monotonic,
-) -> None:
+) -> list[tuple[str, str]]:
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     printed = False
     while True:
@@ -494,7 +494,7 @@ def wait_for_certificate(
         status = str(certificate.get("Status", ""))
         print(f"certificate {domain} status {status}", file=sys.stderr)
         if status == "ISSUED":
-            return
+            return records
         if status in _CERTIFICATE_FAILURES:
             raise DeployError(
                 f"Certificate for {domain} is {status}. "
@@ -885,7 +885,12 @@ def _deploy_locked(
         state["domain"] = domain
         state["certificate_arn"] = certificate_arn
         save_state(root, state)
-        wait_for_certificate(acm, certificate_arn, domain, sleep=sleep, now=now)
+        records = wait_for_certificate(
+            acm, certificate_arn, domain, sleep=sleep, now=now
+        )
+        if records:
+            state["validation_name"], state["validation_value"] = records[0]
+            save_state(root, state)
 
     web_acl_arn = None
     if waf:
@@ -1182,7 +1187,7 @@ def show_status(
     role_arn: str | None = None,
     external_id: str | None = None,
 ) -> str:
-    """Report distribution status, domain, and WAF attachment. Do not change AWS."""
+    """Report distribution, certificate, and WAF status. Do not change AWS."""
     root = folder.resolve()
     if not root.is_dir():
         raise DeployError(f"Not a directory: {folder}")
@@ -1226,9 +1231,71 @@ def show_status(
     aliases = _alias_names(config)
     if aliases:
         lines.append(f"alias {aliases[0]}")
-    attachment = "attached" if config.get("WebACLId") else "not attached"
-    lines.append(f"waf {attachment}")
+    bucket = state.get("bucket")
+    if bucket:
+        lines.append(f"bucket {bucket}")
+    certificate_arn = state.get("certificate_arn")
+    if certificate_arn:
+        acm = aws_client(session, "acm", "us-east-1")
+        lines.append(f"certificate {_status_certificate(acm, certificate_arn)}")
+    lines.append(_waf_status_line(session, state, config))
     return "\n".join(lines)
+
+
+def _status_certificate(acm, certificate_arn: str) -> str:
+    try:
+        certificate = _saved_certificate(acm, certificate_arn)
+    except DeployError:
+        return "not found"
+    return str(certificate.get("Status") or "not found")
+
+
+def _saved_web_acl_exists(waf, state: dict[str, str]) -> bool:
+    name = state.get("web_acl_name", "")
+    acl_id = state.get("web_acl_id", "")
+    if not name or not acl_id:
+        return False
+    try:
+        waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=acl_id)
+    except ClientError as exc:
+        if _error_code(exc) in {"WAFNonexistentItemException", "404"}:
+            return False
+        raise
+    return True
+
+
+def _waf_status_line(session, state: dict[str, str], config: dict) -> str:
+    if config.get("WebACLId"):
+        return "waf attached"
+    if not (state.get("web_acl_name") and state.get("web_acl_id")):
+        return "waf not attached"
+    waf = aws_client(session, "wafv2", "us-east-1")
+    if _saved_web_acl_exists(waf, state):
+        return "waf not attached (web ACL still exists and is billing)"
+    return "waf not attached"
+
+
+def dns_checklist(
+    domain: str,
+    cloudfront_host: str,
+    validation_name: str = "",
+    validation_value: str = "",
+) -> str:
+    """Copy-paste DNS records for a hostname that was just attached."""
+    if validation_name and validation_value:
+        validation = (
+            "Validation CNAME. Leave this record in place so ACM can renew "
+            "the certificate.\n"
+            f"{validation_name} CNAME {validation_value}"
+        )
+    else:
+        validation = "Validation CNAME was not returned."
+    return (
+        f"DNS checklist for {domain}\n"
+        f"{validation}\n"
+        "Site record. Use a CNAME, or an ALIAS or ANAME at the zone apex.\n"
+        f"{domain} CNAME {cloudfront_host}"
+    )
 
 
 def monthly_cost_usd(
@@ -1261,14 +1328,27 @@ def monthly_cost_line(waf: bool = False) -> str:
     return f"Estimated monthly cost: ~${cost:.2f} {detail})"
 
 
-def report_success(url: str, domain: str | None, waf: bool) -> None:
+def report_success(
+    url: str,
+    domain: str | None,
+    waf: bool,
+    folder: Path | None = None,
+) -> None:
     print(url)
     if domain:
-        cloudfront_host = url.removeprefix("https://")
-        print(f"Custom domain attached: {domain}")
+        name = ""
+        value = ""
+        if folder is not None:
+            state = load_state(folder)
+            name = state.get("validation_name", "")
+            value = state.get("validation_value", "")
         print(
-            f"Point {domain} at {cloudfront_host} "
-            "(CNAME, or an ALIAS at the zone apex)."
+            dns_checklist(
+                domain,
+                url.removeprefix("https://"),
+                name,
+                value,
+            )
         )
     if waf:
         print(f"WAF attached: {MANAGED_RULE_GROUP}")
@@ -1305,6 +1385,7 @@ def form_page(
     *,
     url: str | None = None,
     cost: str | None = None,
+    dns: str = "",
     role_arn: str = "",
     external_id: str = "",
     username: str = "",
@@ -1319,6 +1400,8 @@ def form_page(
         summary += f'<p id="url">{html.escape(url)}</p>\n'
     if cost:
         summary += f'<p id="cost">{html.escape(cost)}</p>\n'
+    if dns:
+        summary += f'<pre id="dns">{html.escape(dns)}</pre>\n'
     result_html = ""
     if result is not None:
         result_html = f"<pre>{html.escape(result)}</pre>"
@@ -1412,6 +1495,7 @@ def form_response(
         *,
         found_url: str | None = None,
         found_cost: str | None = None,
+        dns: str = "",
     ) -> str:
         return form_page(
             message,
@@ -1420,6 +1504,7 @@ def form_response(
             domain,
             url=found_url,
             cost=found_cost,
+            dns=dns,
             role_arn=role_arn,
             external_id=external_id,
             username=username,
@@ -1507,15 +1592,24 @@ def form_response(
                     _print_failure(exc)
                     code = 1
                 else:
-                    report_success(url, parsed_domain, waf)
+                    report_success(url, parsed_domain, waf, Path(fullpath))
                     code = 0
             text = f"{stderr.getvalue()}{stdout.getvalue()}".strip()
             if not text:
                 text = f"deploy exited {code}"
             status = 200 if code == 0 else 400
             found_url, found_cost = (None, None)
+            dns = ""
             if code == 0:
                 found_url, found_cost = _outcome_lines(text)
+                if found_url and parsed_domain:
+                    saved = load_state(Path(fullpath))
+                    dns = dns_checklist(
+                        parsed_domain,
+                        found_url.removeprefix("https://"),
+                        saved.get("validation_name", ""),
+                        saved.get("validation_value", ""),
+                    )
                 if found_url and user_id is not None and store is not None:
                     site_name = fullpath.rstrip(os.sep).rsplit(os.sep, 1)[-1]
                     store.record_deploy(
@@ -1527,7 +1621,9 @@ def form_response(
                         role_arn=parsed_role or "",
                         external_id=parsed_external or "",
                     )
-            return status, page(text, found_url=found_url, found_cost=found_cost)
+            return status, page(
+                text, found_url=found_url, found_cost=found_cost, dns=dns
+            )
         finally:
             _deploy_lock.release()
     return 400, page(
@@ -2569,7 +2665,7 @@ def main(argv: list[str] | None = None) -> int:
     except (NoCredentialsError, DeployError, ClientError) as exc:
         _print_failure(exc)
         return 1
-    report_success(url, domain, waf)
+    report_success(url, domain, waf, folder)
     return 0
 
 

@@ -1087,11 +1087,22 @@ def test_status_reports_domain_alias_and_waf(tmp_path: Path) -> None:
     updates = len(session.cloudfront.updates)
     invalidations = len(session.cloudfront.invalidations)
 
+    state = deploy.load_state(site)
+    before = len(session.clients)
     report = deploy.show_status(site, session=session)
 
     assert report == (
-        f"status Deployed\ndomain {dist['DomainName']}\nalias example.com\nwaf attached"
+        "status Deployed\n"
+        f"domain {dist['DomainName']}\n"
+        "alias example.com\n"
+        f"bucket {state['bucket']}\n"
+        "certificate ISSUED\n"
+        "waf attached"
     )
+    added = session.clients[before:]
+    assert ("s3", "us-east-1") not in added
+    assert ("wafv2", "us-east-1") not in added
+    assert ("acm", "us-east-1") in added
     assert len(session.s3.uploads) == uploads
     assert len(session.cloudfront.updates) == updates
     assert len(session.cloudfront.invalidations) == invalidations
@@ -1103,7 +1114,9 @@ def test_status_reports_domain_alias_and_waf(tmp_path: Path) -> None:
         "status InProgress\n"
         f"domain {dist['DomainName']}\n"
         "alias example.com\n"
-        "waf not attached"
+        f"bucket {state['bucket']}\n"
+        "certificate ISSUED\n"
+        "waf not attached (web ACL still exists and is billing)"
     )
 
 
@@ -1114,10 +1127,74 @@ def test_status_without_waf_omits_the_alias(tmp_path: Path) -> None:
     deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
     dist = next(iter(session.cloudfront.distributions.values()))
 
+    state = deploy.load_state(site)
+    before = len(session.clients)
     report = deploy.show_status(site, session=session)
 
-    assert report == (f"status Deployed\ndomain {dist['DomainName']}\nwaf not attached")
+    assert report == (
+        f"status Deployed\n"
+        f"domain {dist['DomainName']}\n"
+        f"bucket {state['bucket']}\n"
+        "waf not attached"
+    )
     assert "alias" not in report
+    assert "certificate" not in report
+    assert session.clients[before:] == [("cloudfront", "us-east-1")]
+
+
+def test_status_names_a_detached_web_acl(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    state = deploy.load_state(site)
+
+    report = deploy.show_status(site, session=session)
+
+    lines = report.splitlines()
+    assert f"bucket {state['bucket']}" in lines
+    assert "certificate" not in report
+    assert "alias" not in report
+    assert lines[-1] == "waf not attached (web ACL still exists and is billing)"
+
+    session.waf.acls.clear()
+    gone = deploy.show_status(site, session=session)
+    assert gone.splitlines()[-1] == "waf not attached"
+    assert "billing" not in gone
+
+
+def test_status_reports_a_missing_certificate(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    state = deploy.load_state(site)
+    state["certificate_arn"] = "arn:aws:acm:us-east-1:123456789012:certificate/missing"
+    deploy.save_state(site, state)
+
+    report = deploy.show_status(site, session=session)
+
+    assert "certificate not found" in report.splitlines()
+    assert session.cloudfront.updates == []
+    assert session.s3.uploads
+
+
+def test_status_propagates_other_certificate_errors(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None, waf=False)
+    state = deploy.load_state(site)
+    state["certificate_arn"] = "arn:aws:acm:us-east-1:123456789012:certificate/denied"
+    deploy.save_state(site, state)
+
+    def denied(CertificateArn: str) -> dict:
+        raise _client_error("AccessDeniedException", "DescribeCertificate", 400)
+
+    session.acm.describe_certificate = denied
+    with pytest.raises(ClientError):
+        deploy.show_status(site, session=session)
 
 
 def test_status_requires_a_saved_distribution(
@@ -1498,6 +1575,9 @@ def test_domain_requests_certificate_and_sets_alias(
         "cloudfront", "CreateDistribution", {"DistributionConfig": dist["Config"]}
     )
     assert url == f"https://{dist['DomainName']}"
+    state = deploy.load_state(site)
+    assert state["validation_name"] == "_abc.example.com."
+    assert state["validation_value"] == "_xyz.acm-validations.aws."
     err = capsys.readouterr().err
     assert "You must control DNS for example.com." in err
     assert "CNAME  _abc.example.com.  _xyz.acm-validations.aws." in err
@@ -1578,6 +1658,10 @@ def test_deploy_without_domain_leaves_existing_alias(tmp_path: Path) -> None:
     dist = next(iter(session.cloudfront.distributions.values()))
     assert dist["Config"]["Aliases"]["Items"] == ["example.com"]
     assert session.cloudfront.updates == []
+    state = deploy.load_state(site)
+    assert state["domain"] == "example.com"
+    assert state["validation_name"] == "_abc.example.com."
+    assert state["validation_value"] == "_xyz.acm-validations.aws."
 
 
 def test_domain_updates_existing_distribution(tmp_path: Path) -> None:
@@ -1710,11 +1794,46 @@ def test_main_prints_custom_domain(
     assert seen["waf"] is True
     assert capsys.readouterr().out.splitlines() == [
         "https://d111.cloudfront.net",
-        "Custom domain attached: example.com",
-        (
-            "Point example.com at d111.cloudfront.net "
-            "(CNAME, or an ALIAS at the zone apex)."
-        ),
+        "DNS checklist for example.com",
+        "Validation CNAME was not returned.",
+        "Site record. Use a CNAME, or an ALIAS or ANAME at the zone apex.",
+        "example.com CNAME d111.cloudfront.net",
+        "WAF attached: AWSManagedRulesCommonRuleSet",
+        deploy.monthly_cost_line(waf=True),
+    ]
+
+
+def test_domain_success_prints_saved_validation_cname(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    url = deploy.deploy(
+        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+    )
+    state = deploy.load_state(site)
+    host = url.removeprefix("https://")
+    checklist = deploy.dns_checklist(
+        "example.com",
+        host,
+        state["validation_name"],
+        state["validation_value"],
+    )
+    assert checklist == (
+        "DNS checklist for example.com\n"
+        "Validation CNAME. Leave this record in place so ACM can renew "
+        "the certificate.\n"
+        "_abc.example.com. CNAME _xyz.acm-validations.aws.\n"
+        "Site record. Use a CNAME, or an ALIAS or ANAME at the zone apex.\n"
+        f"example.com CNAME {host}"
+    )
+    capsys.readouterr()
+    deploy.report_success(url, "example.com", waf=True, folder=site)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == url
+    assert "\n".join(lines[1:6]) == checklist
+    assert lines[6:] == [
         "WAF attached: AWSManagedRulesCommonRuleSet",
         deploy.monthly_cost_line(waf=True),
     ]
@@ -1790,6 +1909,9 @@ def test_form_post_calls_deploy(
     assert page.split('id="cost">', 1)[1].split("</p>", 1)[
         0
     ] == deploy.monthly_cost_line(waf=True)
+    assert page.split('id="dns">', 1)[1].split("</pre>", 1)[0] == deploy.dns_checklist(
+        "example.com", "d111.cloudfront.net"
+    )
     assert "<script>" not in page
     assert "&lt;script&gt;" in page
     assert f'value="{site}"' in page
@@ -1817,6 +1939,37 @@ def test_form_unchecked_skips_waf(
     assert (
         page.split('id="cost">', 1)[1].split("</p>", 1)[0] == deploy.monthly_cost_line()
     )
+    assert 'id="dns"' not in page
+
+
+def test_form_shows_the_dns_checklist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    deploy.save_state(
+        site,
+        {
+            "validation_name": "_abc.example.com.",
+            "validation_value": "_xyz.acm-validations.aws.",
+        },
+    )
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response(
+        "POST",
+        _body({"folder": str(site), "waf": "1", "domain": "example.com"}),
+    )
+    checklist = deploy.dns_checklist(
+        "example.com",
+        "d111.cloudfront.net",
+        "_abc.example.com.",
+        "_xyz.acm-validations.aws.",
+    )
+    assert status == 200
+    assert page.split('id="dns">', 1)[1].split("</pre>", 1)[0] == checklist
 
 
 def test_form_post_passes_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
