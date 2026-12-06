@@ -215,37 +215,50 @@ The website is a Cloudflare Worker that proxies every request to a container. Th
 
 ### Operator setup
 
-Create a role named `CloudEaseDeployer` in the operator account. Put its ARN in `CLOUDEASE_DEPLOYER_ROLE_ARN`. Do not use an account root. This repository does not contain that account id, and it does not create the role.
+The hosted process assumes a role named `CloudEaseDeployer` in the operator account, then assumes the customer's `CloudEaseDeploy` role. Do not use an account root. Do not put a customer's access keys on the control plane. `python deploy.py` and `python deploy.py --ui` do not read `CLOUDEASE_DEPLOYER_ROLE_ARN` and do not assume this role.
 
-The control plane process must already be that role. boto3 uses the process credentials only to call `AssumeRole` on the customer's `CloudEaseDeploy` role. Do not put the customer's access keys on the control plane.
+From a checkout, with AWS credentials that can create an IAM role and a bucket:
 
-Set these variables on the container:
+```bash
+controlplane/provision-aws.sh
+```
+
+The script creates or updates `CloudEaseDeployer`, an IAM user named `cloudease-control-plane` that is the only principal allowed to assume it, and a private bucket named `cloudease-control-` plus the account id. The role may assume `arn:aws:iam::*:role/CloudEaseDeploy` only when the caller passes an external id. The access key is written to `~/.cloudease/control-plane.env` with mode `0600`. The script does not print the secret. Do not commit that file. This repository does not contain the operator account id. If that user already has an access key and the file is missing, the script stops. AWS cannot show the secret again.
+
+The container disk is wiped when the instance stops. With `CLOUDEASE_STATE_BUCKET` set, the process copies `control.sqlite` and the site files to that bucket and restores them on startup. Leave the variable unset and the files stay only on the local disk.
+
+Set these on the container. The Cloudflare script below uploads the ones stored in the env file.
 
 - `CLOUDEASE_DEPLOYER_ROLE_ARN`, the operator role ARN
 - `CLOUDEASE_CONTROL_PLANE_URL`, the public `https` origin of this app, with no path
+- `CLOUDEASE_STATE_BUCKET`, the private bucket from the script
+- `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for `cloudease-control-plane`. The process uses them to assume `CloudEaseDeployer`. If the process is already that role, it does not assume it again
 - `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
-- `CLOUDEASE_CONTROL_DB`, a sqlite file on a disk that survives a restart. Site uploads are stored next to that file. A container without a persistent disk loses accounts and sites
 - `PORT`, set to `8080` by the container image. When `PORT` is set, the app listens on `0.0.0.0`. Without it, `python controlplane.py` listens on `127.0.0.1:8766`
+
+In the image, `CLOUDEASE_CONTROL_DB` is `/var/lib/cloudease/control.sqlite`. A process started without that variable still uses `~/.cloudease/control.sqlite`.
 
 `CLOUDEASE_PLAN_OVERRIDE` works the same way as the local form. Leave it unset for customers.
 
-Trial and active plans can deploy. An inactive plan cannot. Destroy stays available.
+Trial and active plans can deploy. An inactive plan cannot. Destroy stays available. A new account can deploy during the trial without Stripe keys.
 
 ### Deploy the control plane
 
-From a checkout, after `npx wrangler login`:
+Cloudflare Containers need the Workers Paid plan. Create an API token that can edit Workers scripts and Containers, and export it as `CLOUDFLARE_API_TOKEN`. Running `npx wrangler login` once from `controlplane/` is the other way.
 
 ```bash
-cd controlplane
-npm install
-npx wrangler deploy
+controlplane/configure-cloudflare.sh
 ```
+
+The script installs the Worker dependencies, runs `npx wrangler deploy` from `controlplane/`, and uploads the AWS key, the deployer role ARN, the state bucket, and the `*.workers.dev` origin as Worker secrets. It does not print the access key. The `*.workers.dev` name needs no DNS record.
 
 The image builds from the repository root because it needs `deploy.py` and the IAM templates. You can build it by hand with:
 
 ```bash
 docker build -f controlplane/Dockerfile .
 ```
+
+To use your own hostname, add the DNS record at your DNS host, attach that route to the Worker, and set `CLOUDEASE_CONTROL_PLANE_URL` to that `https` origin with `npx wrangler secret put` from `controlplane/`. For Stripe, put `CLOUDEASE_STRIPE_SECRET_KEY` the same way. Point the webhook at `https://<host>/stripe/webhook`. In the Stripe test dashboard, turn on the customer portal once (Settings, Billing, Customer portal).
 
 The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the `main` branch:
 

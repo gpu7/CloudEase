@@ -5,13 +5,10 @@
   "containers": [
     {
       "class_name": "ControlPlane",
-      "max_instances": 1,
-      "images": {
-        "base": {
-          "dockerfile": "./Dockerfile",
-          "build_context": ".."
-        }
-      }
+      "image": "./Dockerfile",
+      "image_build_context": "..",
+      "instance_type": "basic",
+      "max_instances": 1
     }
   ],
   "durable_objects": {

@@ -6,3 +6,6 @@
 .ruff_cache
 controlplane/node_modules
 *.sqlite
+control-plane.env
+**/.env
+**/.env.*

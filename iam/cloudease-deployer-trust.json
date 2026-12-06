@@ -1,0 +1,13 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ControlPlaneUser",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "REPLACE_WITH_CLOUDEASE_CONTROL_USER_ARN"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
