@@ -70,9 +70,21 @@
       "Effect": "Allow",
       "Action": [
         "wafv2:CreateWebACL",
-        "wafv2:GetWebACL"
+        "wafv2:GetWebACL",
+        "wafv2:TagResource"
       ],
       "Resource": "arn:aws:wafv2:us-east-1:CUSTOMER_ACCOUNT_ID:global/webacl/cloudease-*/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "WebAclManagedRuleGroup",
+      "Effect": "Allow",
+      "Action": "wafv2:CreateWebACL",
+      "Resource": "arn:aws:wafv2:us-east-1:aws:global/managedruleset/AWSManagedRulesCommonRuleSet/*",
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "us-east-1"

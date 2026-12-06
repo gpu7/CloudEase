@@ -63,6 +63,16 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
     assert by_sid["WebAcl"]["Resource"] == (
         "arn:aws:wafv2:us-east-1:CUSTOMER_ACCOUNT_ID:global/webacl/cloudease-*/*"
     )
+    assert _actions(by_sid["WebAcl"]) == {
+        "wafv2:CreateWebACL",
+        "wafv2:GetWebACL",
+        "wafv2:TagResource",
+    }
+    assert by_sid["WebAclManagedRuleGroup"]["Action"] == "wafv2:CreateWebACL"
+    assert by_sid["WebAclManagedRuleGroup"]["Resource"] == (
+        "arn:aws:wafv2:us-east-1:aws:global/managedruleset/"
+        "AWSManagedRulesCommonRuleSet/*"
+    )
     assert by_sid["CertificateRead"]["Resource"] == (
         "arn:aws:acm:us-east-1:CUSTOMER_ACCOUNT_ID:certificate/*"
     )
@@ -79,11 +89,13 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
     for statement in policy["Statement"]:
         deploy_actions.update(_actions(statement))
     assert DEPLOY_DELETE_ACTIONS.isdisjoint(deploy_actions)
+    assert "wafv2:ListWebACLs" not in deploy_actions
     for sid in (
         "CloudFrontCreate",
         "CloudFrontDistributions",
         "CloudFrontOriginAccessControl",
         "WebAcl",
+        "WebAclManagedRuleGroup",
         "CertificateRequest",
         "CertificateRead",
         "CertificateList",
@@ -232,6 +244,22 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
         assert action in teardown_text
     assert "iam:*" not in deploy_text
     assert "iam:*" not in teardown_text
+    assert "wafv2:ListWebACLs" not in text
+    assert "wafv2:TagResource" in deploy_text
+    assert "wafv2:TagResource" not in teardown_text
+    assert (
+        "arn:aws:wafv2:us-east-1:aws:global/managedruleset/"
+        "AWSManagedRulesCommonRuleSet/*"
+    ) in deploy_text
+    teardown = policies["CloudEaseTeardown"]["PolicyDocument"]["Statement"]
+    teardown_by_sid = {item["Sid"]: item for item in teardown}
+    assert _actions(teardown_by_sid["WebAclTeardown"]) == {
+        "wafv2:GetWebACL",
+        "wafv2:DeleteWebACL",
+    }
+    assert teardown_by_sid["WebAclTeardown"]["Resource"] == {
+        "Fn::Sub": "arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/cloudease-*/*"
+    }
     callback = template["Resources"]["ConnectCallback"]
     assert callback["DependsOn"] == "CloudEaseDeployRole"
     assert callback["Properties"]["ExternalId"] == _EXTERNAL_ID
