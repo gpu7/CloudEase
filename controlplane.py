@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 import billing
@@ -47,15 +48,16 @@ HOST = "127.0.0.1"
 PORT = 8766
 UPLOAD_LIMIT = 20_000_000
 MAX_BODY = UPLOAD_LIMIT + 1_000_000
-CONNECT_TEMPLATE = (
-    "https://raw.githubusercontent.com/gpu7/CloudEase/main/iam/cloudease-connect.json"
-)
+CONNECT_TEMPLATE_KEY = "templates/cloudease-connect.json"
+CONNECT_TEMPLATE_TTL = 7 * 24 * 60 * 60
 OPERATOR_NOTE = "The operator has not published the deployer role."
+TEMPLATE_NOTE = "The operator has not published the connect template."
 BUSY = (
     "A deploy is already running in this process. "
     "Refreshing the page does not cancel it."
 )
 _GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
+_BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{8,}")
 _DISPOSITION_NAME = re.compile(r"""name="([^"]*)\"""")
 _DISPOSITION_FILE = re.compile(r"""filename="([^"]*)\"""")
@@ -169,16 +171,55 @@ def _with_operator(fn, folder: Path, role_arn: str, external_id: str, **extra):
     return fn(folder, **kwargs)
 
 
+def state_bucket() -> str | None:
+    raw = os.environ.get("CLOUDEASE_STATE_BUCKET", "").strip()
+    if _BUCKET_NAME.fullmatch(raw) is None or ".." in raw:
+        return None
+    return raw
+
+
+def connect_template_url() -> str | None:
+    """Presign the connect template, or None when it is not published.
+
+    The signed URL is a credential. Do not log it.
+    """
+    bucket = state_bucket()
+    if bucket is None:
+        return None
+    try:
+        client = boto3.Session().client(
+            "s3",
+            region_name="us-east-1",
+            endpoint_url="https://s3.us-east-1.amazonaws.com",
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+            ),
+        )
+        signed = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": CONNECT_TEMPLATE_KEY},
+            ExpiresIn=CONNECT_TEMPLATE_TTL,
+        )
+    except (BotoCoreError, ClientError, ValueError):
+        return None
+    prefix = f"https://s3.us-east-1.amazonaws.com/{bucket}/{CONNECT_TEMPLATE_KEY}?"
+    if not isinstance(signed, str) or not signed.startswith(prefix):
+        return None
+    return signed
+
+
 def connect_launch_url(token: str) -> str | None:
-    """Quick-create URL, or None when the operator has not published a role."""
+    """Quick-create URL, or None when the role or template is unpublished."""
     role = deployer_role()
     origin = https_origin()
-    if not role or not origin or not token:
+    template = connect_template_url()
+    if not role or not origin or not token or not template:
         return None
     query = urlencode(
         {
             "stackName": "CloudEaseDeploy",
-            "templateURL": CONNECT_TEMPLATE,
+            "templateURL": template,
             "param_DeployerRoleArn": role,
             "param_CallbackUrl": origin + "/connect/callback",
             "param_ConnectionToken": token,
@@ -1182,8 +1223,9 @@ def _connect_html(store: AccountStore, user_id: int) -> str:
     account_id = store.connected_account_id(user_id)
     if account_id:
         return f'<p id="account">AWS account {account_id} is connected.</p>'
+    published = deployer_role() is not None and https_origin() is not None
     launch = None
-    if deployer_role() and https_origin():
+    if published and connect_template_url() is not None:
         launch = connect_launch_url(store.start_connection(user_id))
     if launch:
         href = html.escape(launch, quote=True)
@@ -1192,9 +1234,10 @@ def _connect_html(store: AccountStore, user_id: int) -> str:
             "<p>After the stack finishes, reload this page. "
             "You do not copy a role ARN or an external id.</p>"
         )
+    note = TEMPLATE_NOTE if published else OPERATOR_NOTE
     return (
         '<p><button id="connect" disabled>Connect AWS</button></p>'
-        f'<p id="connect-note">{html.escape(OPERATOR_NOTE)}</p>'
+        f'<p id="connect-note">{html.escape(note)}</p>'
     )
 
 

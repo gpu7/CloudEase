@@ -17,6 +17,12 @@ ROLE = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
 EXTERNAL = "ext-secret-value"
 DEPLOYER = "arn:aws:iam::210987654321:role/CloudEaseDeployer"
 SITE_URL = "https://d111111abcdef8.cloudfront.net"
+STATE_BUCKET = "cloudease-control-example"
+TEMPLATE_URL = (
+    "https://s3.us-east-1.amazonaws.com/"
+    f"{STATE_BUCKET}/templates/cloudease-connect.json"
+    "?X-Amz-Expires=604800"
+)
 
 
 def _store(tmp_path: Path) -> accounts.AccountStore:
@@ -110,11 +116,21 @@ def _job_page(
     return page
 
 
+def _forbid_aws(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("aws")
+
+    monkeypatch.setattr(controlplane.boto3, "Session", boom)
+
+
 def test_connect_url_includes_role_callback_and_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
     monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    _forbid_aws(monkeypatch)
+    monkeypatch.setattr(controlplane, "connect_template_url", lambda: TEMPLATE_URL)
     store = _store(tmp_path)
     token = _login(store)
     status, page, _headers = controlplane.control_request(
@@ -130,13 +146,129 @@ def test_connect_url_includes_role_callback_and_token(
     assert parts.fragment.startswith("/stacks/quickcreate?")
     query = parse_qs(parts.fragment.split("?", 1)[1])
     assert query["stackName"] == ["CloudEaseDeploy"]
-    assert query["templateURL"] == [controlplane.CONNECT_TEMPLATE]
+    assert query["templateURL"] == [TEMPLATE_URL]
+    assert "raw.githubusercontent.com" not in page
+    assert "raw.githubusercontent.com" not in href
     assert query["param_DeployerRoleArn"] == [DEPLOYER]
     assert query["param_CallbackUrl"] == ["https://control.example/connect/callback"]
     connection = query["param_ConnectionToken"][0]
     status, body, _headers = _callback(store, connection, ROLE, EXTERNAL)
     assert status == 200
     assert body == "saved"
+
+
+def test_connect_template_url_signs_a_path_style_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    seen: dict[str, object] = {}
+
+    class _S3:
+        def generate_presigned_url(
+            self,
+            operation: str,
+            Params: dict[str, str] | None = None,
+            ExpiresIn: int | None = None,
+        ) -> str:
+            seen["operation"] = operation
+            seen["params"] = Params
+            seen["expires"] = ExpiresIn
+            assert Params is not None
+            return (
+                "https://s3.us-east-1.amazonaws.com/"
+                f"{Params['Bucket']}/{Params['Key']}?X-Amz-Expires={ExpiresIn}"
+            )
+
+    class _Session:
+        def client(self, name: str, **kwargs: object) -> _S3:
+            assert name == "s3"
+            seen["client"] = kwargs
+            return _S3()
+
+    monkeypatch.setattr(controlplane.boto3, "Session", _Session)
+    assert controlplane.connect_template_url() == TEMPLATE_URL
+    client = seen["client"]
+    assert isinstance(client, dict)
+    assert client["region_name"] == "us-east-1"
+    assert client["endpoint_url"] == "https://s3.us-east-1.amazonaws.com"
+    config = client["config"]
+    assert config.signature_version == "s3v4"
+    assert config.s3["addressing_style"] == "path"
+    assert seen["operation"] == "get_object"
+    assert seen["params"] == {
+        "Bucket": STATE_BUCKET,
+        "Key": "templates/cloudease-connect.json",
+    }
+    assert seen["expires"] == 604800
+
+
+def test_connect_template_url_rejects_an_unsupported_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+
+    class _S3:
+        def generate_presigned_url(self, *_args: object, **_kwargs: object) -> str:
+            return "https://raw.githubusercontent.com/gpu7/CloudEase/main/iam/cloudease-connect.json"
+
+    class _Session:
+        def client(self, *_args: object, **_kwargs: object) -> _S3:
+            return _S3()
+
+    monkeypatch.setattr(controlplane.boto3, "Session", _Session)
+    assert controlplane.connect_template_url() is None
+
+
+@pytest.mark.parametrize(
+    "bucket_name",
+    ["", "BUCKET", "ab", "bad_name", "has space", "dot..dot", "cloudease/control"],
+)
+def test_bad_bucket_does_not_sign(
+    monkeypatch: pytest.MonkeyPatch, bucket_name: str
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", bucket_name)
+    _forbid_aws(monkeypatch)
+    assert controlplane.connect_template_url() is None
+
+
+def test_missing_bucket_disables_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
+    _forbid_aws(monkeypatch)
+    store = _store(tmp_path)
+    token = _login(store)
+    _status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    note = page.split('id="connect-note">', 1)[1].split("</p>", 1)[0]
+    assert note == controlplane.TEMPLATE_NOTE
+    assert '<button id="connect" disabled>' in page
+    assert "raw.githubusercontent.com" not in page
+
+
+def test_signing_failure_disables_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise controlplane.BotoCoreError()
+
+    monkeypatch.setattr(controlplane.boto3, "Session", boom)
+    store = _store(tmp_path)
+    token = _login(store)
+    _status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    note = page.split('id="connect-note">', 1)[1].split("</p>", 1)[0]
+    assert note == controlplane.TEMPLATE_NOTE
+    assert '<button id="connect" disabled>' in page
+    assert "raw.githubusercontent.com" not in page
 
 
 @pytest.mark.parametrize(
