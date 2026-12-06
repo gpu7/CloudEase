@@ -63,6 +63,7 @@ config.local.yml
 
 # Deploy state written into the site folder
 .cloudease.json
+.cloudease.lock
 
 # Test, type-check, and lint caches
 .coverage

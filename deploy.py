@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import html
 import importlib.metadata
@@ -15,13 +16,16 @@ import sys
 import threading
 import time
 import tomllib
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 from urllib.parse import parse_qs
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
 
 from accounts import (
@@ -74,13 +78,23 @@ _DEPLOY_BUSY = (
 )
 _deploy_lock = threading.Lock()
 SKIP_DIR_NAMES = {".git", "__pycache__"}
-SKIP_FILE_NAMES = {STATE_NAME, ".DS_Store"}
+LOCK_NAME = ".cloudease.lock"
+SKIP_FILE_NAMES = {STATE_NAME, LOCK_NAME, ".DS_Store"}
+UPLOAD_WORKERS = 8
+AWS_RETRY_ATTEMPTS = 5
+AWS_CLIENT_CONFIG = Config(
+    retries={"max_attempts": AWS_RETRY_ATTEMPTS, "mode": "standard"}
+)
+HTML_CACHE_CONTROL = "no-cache"
+HASHED_CACHE_CONTROL = "public, max-age=31536000, immutable"
+ASSET_CACHE_CONTROL = "public, max-age=86400"
 _HOSTNAME = re.compile(
     r"^(?=.{1,253}$)"
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
 _ROLE_ARN = re.compile(r"arn:aws:iam::\d{12}:role/\S+")
+_HASHED_NAME = re.compile(r"(?:^|[.\-])[0-9a-f]{8,}(?:[.\-]|$)", re.IGNORECASE)
 ROLE_SESSION_NAME = "cloudease-deploy"
 _CERTIFICATE_FAILURES = frozenset({"FAILED", "VALIDATION_TIMED_OUT", "REVOKED"})
 EXTRA_CONTENT_TYPES = {
@@ -105,6 +119,38 @@ def content_type(path: Path) -> str:
         return extra
     guessed, _encoding = mimetypes.guess_type(path.name)
     return guessed or "application/octet-stream"
+
+
+def cache_control(path: Path) -> str:
+    """HTML stays revalidated. Hashed names can be cached for a year."""
+    if path.suffix.lower() in {".html", ".htm"}:
+        return HTML_CACHE_CONTROL
+    if _HASHED_NAME.search(path.name):
+        return HASHED_CACHE_CONTROL
+    return ASSET_CACHE_CONTROL
+
+
+def aws_client(session, service: str, region: str):
+    """Open a service client that retries transient AWS errors."""
+    return session.client(service, region_name=region, config=AWS_CLIENT_CONFIG)
+
+
+@contextmanager
+def _folder_lock(root: Path) -> Iterator[None]:
+    """Hold this folder until deploy or destroy finishes. Do not delete the file."""
+    fd = os.open(root / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:
+            raise DeployError(f"A deploy is already running for {root}.") from exc
+        raise
+    try:
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def iter_files(root: Path) -> list[tuple[Path, str]]:
@@ -161,7 +207,7 @@ def assume_role(session, role_arn: str, external_id: str | None, region: str):
     }
     if external_id:
         params["ExternalId"] = external_id
-    assumed = session.client("sts", region_name=region).assume_role(**params)
+    assumed = aws_client(session, "sts", region).assume_role(**params)
     credentials = assumed["Credentials"]
     return boto3.Session(
         aws_access_key_id=credentials["AccessKeyId"],
@@ -237,15 +283,29 @@ def ensure_bucket(s3, bucket: str | None, region: str) -> str:
     raise DeployError("Could not allocate a unique S3 bucket name.")
 
 
+def _upload_one(s3, bucket: str, path: Path, key: str) -> None:
+    s3.upload_file(
+        str(path),
+        bucket,
+        key,
+        ExtraArgs={
+            "ContentType": content_type(path),
+            "CacheControl": cache_control(path),
+        },
+    )
+    print(f"uploaded {key}", file=sys.stderr)
+
+
 def upload_files(s3, bucket: str, files: list[tuple[Path, str]]) -> None:
-    for path, key in files:
-        s3.upload_file(
-            str(path),
-            bucket,
-            key,
-            ExtraArgs={"ContentType": content_type(path)},
-        )
-        print(f"uploaded {key}", file=sys.stderr)
+    if not files:
+        return
+    workers = min(UPLOAD_WORKERS, len(files))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_upload_one, s3, bucket, path, key) for path, key in files
+        ]
+        for future in futures:
+            future.result()
 
 
 def prune_stale_objects(s3, bucket: str, keep: set[str]) -> None:
@@ -269,7 +329,7 @@ def prune_stale_objects(s3, bucket: str, keep: set[str]) -> None:
     for start in range(0, len(stale), 1000):
         batch = [{"Key": key} for key in stale[start : start + 1000]]
         result = s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
-        _raise_on_delete_errors(bucket, result)
+        _raise_on_delete_errors(bucket, result, stale=True)
         for item in batch:
             print(f"deleted {item['Key']}", file=sys.stderr)
 
@@ -746,6 +806,29 @@ def deploy(
     root = folder.resolve()
     if not root.is_dir():
         raise DeployError(f"Not a directory: {folder}")
+    with _folder_lock(root):
+        return _deploy_locked(
+            root,
+            session=session,
+            sleep=sleep,
+            now=now,
+            waf=waf,
+            domain=domain,
+            role_arn=role_arn,
+            external_id=external_id,
+        )
+
+
+def _deploy_locked(
+    root: Path,
+    session: boto3.Session | None,
+    sleep,
+    now,
+    waf: bool,
+    domain: str | None,
+    role_arn: str | None,
+    external_id: str | None,
+) -> str:
     files = iter_files(root)
     if not files:
         raise DeployError(f"No files to upload in {root}")
@@ -763,9 +846,9 @@ def deploy(
     region = session_region(session, state)
     if role_arn:
         session = assume_role(session, role_arn, external_id, region)
-    s3 = session.client("s3", region_name=region)
-    cloudfront = session.client("cloudfront", region_name="us-east-1")
-    sts = session.client("sts", region_name=region)
+    s3 = aws_client(session, "s3", region)
+    cloudfront = aws_client(session, "cloudfront", "us-east-1")
+    sts = aws_client(session, "sts", region)
 
     saved_bucket = state.get("bucket")
     bucket = ensure_bucket(s3, saved_bucket, region)
@@ -784,7 +867,7 @@ def deploy(
     certificate_arn = None
     if domain:
         # CloudFront alternate domains require the certificate to live in us-east-1.
-        acm = session.client("acm", region_name="us-east-1")
+        acm = aws_client(session, "acm", "us-east-1")
         certificate_arn = ensure_certificate(acm, state, domain)
         state["domain"] = domain
         state["certificate_arn"] = certificate_arn
@@ -793,7 +876,7 @@ def deploy(
 
     web_acl_arn = None
     if waf:
-        waf_client = session.client("wafv2", region_name="us-east-1")
+        waf_client = aws_client(session, "wafv2", "us-east-1")
         state.update(ensure_web_acl(waf_client, state))
         save_state(root, state)
         web_acl_arn = state["web_acl_arn"]
@@ -928,13 +1011,18 @@ def _cloudease_bucket(bucket: str) -> None:
     )
 
 
-def _raise_on_delete_errors(bucket: str, result: dict) -> None:
+def _raise_on_delete_errors(bucket: str, result: dict, *, stale: bool = False) -> None:
     errors = result.get("Errors") or []
     if not errors:
         return
     first = errors[0]
     key = first.get("Key", "")
     code = first.get("Code", "")
+    if stale:
+        raise DeployError(
+            f"Could not delete {len(errors)} stale object(s) in {bucket}. "
+            f"The deploy stopped. First error: {key} {code}."
+        )
     raise DeployError(
         f"Could not delete {len(errors)} object(s) in {bucket}. "
         f"First error: {key} {code}."
@@ -1007,6 +1095,25 @@ def destroy(
     root = folder.resolve()
     if not root.is_dir():
         raise DeployError(f"Not a directory: {folder}")
+    with _folder_lock(root):
+        _destroy_locked(
+            root,
+            session=session,
+            sleep=sleep,
+            now=now,
+            role_arn=role_arn,
+            external_id=external_id,
+        )
+
+
+def _destroy_locked(
+    root: Path,
+    session: boto3.Session | None,
+    sleep,
+    now,
+    role_arn: str | None,
+    external_id: str | None,
+) -> None:
     state_path = root / STATE_NAME
     if not state_path.is_file():
         raise DeployError(f"No deployment state in {root}.")
@@ -1022,18 +1129,18 @@ def destroy(
     cloudfront = None
     distribution_id = state.get("distribution_id")
     if distribution_id:
-        cloudfront = session.client("cloudfront", region_name="us-east-1")
+        cloudfront = aws_client(session, "cloudfront", "us-east-1")
         _delete_distribution(cloudfront, distribution_id, sleep, now)
 
     acl_name = state.get("web_acl_name")
     acl_id = state.get("web_acl_id")
     if acl_name and acl_id:
-        waf = session.client("wafv2", region_name="us-east-1")
+        waf = aws_client(session, "wafv2", "us-east-1")
         _delete_web_acl(waf, acl_name, acl_id)
 
     certificate_arn = state.get("certificate_arn")
     if certificate_arn and state.get("certificate_requested") == "true":
-        acm = session.client("acm", region_name="us-east-1")
+        acm = aws_client(session, "acm", "us-east-1")
         _delete_certificate(acm, certificate_arn)
     elif certificate_arn:
         print(
@@ -1044,12 +1151,12 @@ def destroy(
     oac_id = state.get("oac_id")
     if oac_id:
         if cloudfront is None:
-            cloudfront = session.client("cloudfront", region_name="us-east-1")
+            cloudfront = aws_client(session, "cloudfront", "us-east-1")
         _delete_oac(cloudfront, oac_id)
 
     bucket = state.get("bucket")
     if bucket:
-        s3 = session.client("s3", region_name=region)
+        s3 = aws_client(session, "s3", region)
         _delete_bucket(s3, bucket)
 
     state_path.unlink()
@@ -1077,7 +1184,7 @@ def show_status(
     region = session_region(session, state)
     if role_arn:
         session = assume_role(session, role_arn, external_id, region)
-    cloudfront = session.client("cloudfront", region_name="us-east-1")
+    cloudfront = aws_client(session, "cloudfront", "us-east-1")
     try:
         current = cloudfront.get_distribution(Id=distribution_id)
     except ClientError as exc:
