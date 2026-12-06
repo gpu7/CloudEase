@@ -1,5 +1,6 @@
 """IAM templates stay separate and use obvious placeholders."""
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -199,7 +200,16 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
         r"arn:aws:iam::[0-9]{12}:role/[!-~]+"
     )
     assert template["Parameters"]["CallbackUrl"]["AllowedPattern"] == r"https://.+"
+    role_name = template["Parameters"]["RoleName"]
+    assert role_name["AllowedPattern"] == r"CloudEaseDeploy-[0-9a-f]{8}"
+    assert role_name["MinLength"] == 24
+    assert role_name["MaxLength"] == 24
+    name_pattern = re.compile(role_name["AllowedPattern"])
+    assert name_pattern.fullmatch("CloudEaseDeploy-a1b2c3d4")
+    assert name_pattern.fullmatch("CloudEaseDeploy") is None
+    assert name_pattern.fullmatch("CloudEaseDeployer") is None
     role = template["Resources"]["CloudEaseDeployRole"]
+    assert role["Properties"]["RoleName"] == {"Ref": "RoleName"}
     trust = role["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
     assert trust["Principal"]["AWS"] == {"Ref": "DeployerRoleArn"}
     assert trust["Condition"]["StringEquals"]["sts:ExternalId"] == _EXTERNAL_ID
@@ -249,7 +259,19 @@ def test_deployer_role_trusts_one_user_and_requires_an_external_id() -> None:
     assert "Condition" not in statement
     assume = role["Statement"][0]
     assert assume["Action"] == "sts:AssumeRole"
-    assert assume["Resource"] == "arn:aws:iam::*:role/CloudEaseDeploy"
+    resources = assume["Resource"]
+    assert resources == [
+        "arn:aws:iam::*:role/CloudEaseDeploy",
+        "arn:aws:iam::*:role/CloudEaseDeploy-*",
+    ]
+
+    def assumable(name: str) -> bool:
+        arn = f"arn:aws:iam::123456789012:role/{name}"
+        return any(fnmatch.fnmatchcase(arn, pattern) for pattern in resources)
+
+    assert assumable("CloudEaseDeploy")
+    assert assumable("CloudEaseDeploy-a1b2c3d4")
+    assert not assumable("CloudEaseDeployer")
     assert assume["Condition"]["Null"]["sts:ExternalId"] == "false"
     by_sid = {item["Sid"]: item for item in user["Statement"]}
     assert by_sid["AssumeDeployer"]["Resource"] == (

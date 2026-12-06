@@ -50,6 +50,7 @@ UPLOAD_LIMIT = 20_000_000
 MAX_BODY = UPLOAD_LIMIT + 1_000_000
 CONNECT_TEMPLATE_KEY = "templates/cloudease-connect.json"
 CONNECT_TEMPLATE_TTL = 7 * 24 * 60 * 60
+CONNECT_ROLE_PREFIX = "CloudEaseDeploy-"
 OPERATOR_NOTE = "The operator has not published the deployer role."
 TEMPLATE_NOTE = "The operator has not published the connect template."
 BUSY = (
@@ -209,6 +210,11 @@ def connect_template_url() -> str | None:
     return signed
 
 
+def connect_role_name() -> str:
+    """One physical role and stack name. Each launch gets a new suffix."""
+    return CONNECT_ROLE_PREFIX + secrets.token_hex(4)
+
+
 def connect_launch_url(token: str) -> str | None:
     """Quick-create URL, or None when the role or template is unpublished."""
     role = deployer_role()
@@ -216,13 +222,15 @@ def connect_launch_url(token: str) -> str | None:
     template = connect_template_url()
     if not role or not origin or not token or not template:
         return None
+    name = connect_role_name()
     query = urlencode(
         {
-            "stackName": "CloudEaseDeploy",
+            "stackName": name,
             "templateURL": template,
             "param_DeployerRoleArn": role,
             "param_CallbackUrl": origin + "/connect/callback",
             "param_ConnectionToken": token,
+            "param_RoleName": name,
         }
     )
     return (

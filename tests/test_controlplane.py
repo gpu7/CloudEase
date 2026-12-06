@@ -131,6 +131,7 @@ def test_connect_url_includes_role_callback_and_token(
     monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
     _forbid_aws(monkeypatch)
     monkeypatch.setattr(controlplane, "connect_template_url", lambda: TEMPLATE_URL)
+    monkeypatch.setattr(controlplane.secrets, "token_hex", lambda nbytes: "ab" * nbytes)
     store = _store(tmp_path)
     token = _login(store)
     status, page, _headers = controlplane.control_request(
@@ -145,7 +146,8 @@ def test_connect_url_includes_role_callback_and_token(
     assert parse_qs(parts.query)["region"] == ["us-east-1"]
     assert parts.fragment.startswith("/stacks/quickcreate?")
     query = parse_qs(parts.fragment.split("?", 1)[1])
-    assert query["stackName"] == ["CloudEaseDeploy"]
+    assert query["stackName"] == ["CloudEaseDeploy-abababab"]
+    assert query["param_RoleName"] == ["CloudEaseDeploy-abababab"]
     assert query["templateURL"] == [TEMPLATE_URL]
     assert "raw.githubusercontent.com" not in page
     assert "raw.githubusercontent.com" not in href
