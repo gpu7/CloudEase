@@ -231,3 +231,31 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
         "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
     ]
     assert template["Outputs"]["ExternalId"]["Value"] == _EXTERNAL_ID
+
+
+def test_deployer_role_trusts_one_user_and_requires_an_external_id() -> None:
+    trust_text, trust = _load("cloudease-deployer-trust.json")
+    role_text, role = _load("cloudease-deployer.json")
+    user_text, user = _load("cloudease-control-user.json")
+    for text in (trust_text, role_text, user_text):
+        assert ":root" not in text
+        assert "111111111111" not in text
+        assert "102052607156" not in text
+        assert re.search(r"\d{12}", text) is None
+        assert "${aws:PrincipalAccount}" not in text
+    statement = trust["Statement"][0]
+    assert statement["Principal"]["AWS"] == "REPLACE_WITH_CLOUDEASE_CONTROL_USER_ARN"
+    assert statement["Action"] == "sts:AssumeRole"
+    assert "Condition" not in statement
+    assume = role["Statement"][0]
+    assert assume["Action"] == "sts:AssumeRole"
+    assert assume["Resource"] == "arn:aws:iam::*:role/CloudEaseDeploy"
+    assert assume["Condition"]["Null"]["sts:ExternalId"] == "false"
+    by_sid = {item["Sid"]: item for item in user["Statement"]}
+    assert by_sid["AssumeDeployer"]["Resource"] == (
+        "REPLACE_WITH_CLOUDEASE_DEPLOYER_ROLE_ARN"
+    )
+    assert by_sid["ControlStateList"]["Action"] == "s3:ListBucket"
+    assert by_sid["ControlStateObjects"]["Resource"] == (
+        "arn:aws:s3:::REPLACE_WITH_CLOUDEASE_STATE_BUCKET/*"
+    )

@@ -1,0 +1,16 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AssumeCustomerDeploy",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::*:role/CloudEaseDeploy",
+      "Condition": {
+        "Null": {
+          "sts:ExternalId": "false"
+        }
+      }
+    }
+  ]
+}

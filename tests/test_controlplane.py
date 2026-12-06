@@ -555,3 +555,117 @@ def test_plan_override_stays_off(
     message = page.split('id="message">', 1)[1].split("</p>", 1)[0]
     assert message == accounts.PLAN_OVERRIDE_DENIED
     assert store.plan_for(_user_id(store, token)).status == "trial"
+
+
+def test_operator_session_is_unused_without_the_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLOUDEASE_DEPLOYER_ROLE_ARN", raising=False)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("boto3")
+
+    monkeypatch.setattr(controlplane.boto3, "Session", boom)
+    assert controlplane.operator_session() is None
+
+
+def test_caller_matches_the_deployer_role_or_its_session() -> None:
+    role = "arn:aws:iam::210987654321:role/team/CloudEaseDeployer"
+    assert controlplane._caller_is_role(role, role)
+    assert controlplane._caller_is_role(
+        "arn:aws:sts::210987654321:assumed-role/CloudEaseDeployer/cloudease-deploy",
+        role,
+    )
+    assert not controlplane._caller_is_role(
+        "arn:aws:iam::210987654321:user/cloudease-control-plane",
+        role,
+    )
+    assert not controlplane._caller_is_role(
+        "arn:aws:sts::111122223333:assumed-role/CloudEaseDeployer/cloudease-deploy",
+        role,
+    )
+
+
+def test_hosted_deploy_assumes_the_deployer_before_the_customer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
+    seen: dict[str, object] = {}
+
+    class _Sts:
+        def get_caller_identity(self) -> dict[str, str]:
+            return {"Arn": "arn:aws:iam::210987654321:user/cloudease-control-plane"}
+
+    class _Session:
+        region_name = "us-east-1"
+
+        def client(self, name: str, region_name: str | None = None) -> _Sts:
+            assert name == "sts"
+            assert region_name == "us-east-1"
+            return _Sts()
+
+    def fake_assume(session, role_arn, external_id, region):
+        seen["assume"] = (session, role_arn, external_id, region)
+        return "operator-session"
+
+    def fake_deploy(_folder: Path, **kwargs: object) -> str:
+        seen["deploy"] = kwargs
+        return SITE_URL
+
+    def fake_destroy(_folder: Path, **kwargs: object) -> None:
+        seen["destroy"] = kwargs
+
+    monkeypatch.setattr(controlplane.boto3, "Session", _Session)
+    monkeypatch.setattr(deploy, "assume_role", fake_assume)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"hi", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    assert seen["assume"][1:] == (DEPLOYER, None, "us-east-1")
+    assert seen["deploy"]["session"] == "operator-session"
+    assert seen["deploy"]["role_arn"] == ROLE
+    assert seen["deploy"]["external_id"] == EXTERNAL
+    assert seen["deploy"]["waf"] is True
+    site_id = store.list_hosted_sites(user_id)[0].id
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/destroy",
+        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert seen["destroy"]["session"] == "operator-session"
+    assert seen["destroy"]["role_arn"] == ROLE
+
+
+def test_wrangler_builds_the_image_from_the_repo_root() -> None:
+    config = json.loads(
+        (
+            Path(__file__).resolve().parents[1] / "controlplane" / "wrangler.jsonc"
+        ).read_text()
+    )
+    container = config["containers"][0]
+    assert container["image"] == "./Dockerfile"
+    assert container["image_build_context"] == ".."
+    assert container["instance_type"] == "basic"
+    assert container["max_instances"] == 1
+    assert "images" not in container

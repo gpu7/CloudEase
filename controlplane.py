@@ -21,6 +21,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
 import billing
 import deploy
 from accounts import (
@@ -118,6 +121,52 @@ def deployer_role() -> str | None:
         return deploy.hosted_deployer_role_arn()
     except deploy.DeployError:
         return None
+
+
+def _caller_is_role(caller_arn: str, role_arn: str) -> bool:
+    """True when the caller is the role or a session assumed from it."""
+    if caller_arn == role_arn:
+        return True
+    role_match = re.fullmatch(r"arn:aws:iam::(\d{12}):role/(.+)", role_arn)
+    assumed_match = re.fullmatch(
+        r"arn:aws:sts::(\d{12}):assumed-role/([^/]+)/.+", caller_arn
+    )
+    if role_match is None or assumed_match is None:
+        return False
+    role_name = role_match.group(2).split("/")[-1]
+    return (
+        assumed_match.group(1) == role_match.group(1)
+        and assumed_match.group(2) == role_name
+    )
+
+
+def operator_session():
+    """Session that may assume a customer role, or None on a local run.
+
+    Local deploy and ``--ui`` do not call this. A hosted process that is not
+    already ``CLOUDEASE_DEPLOYER_ROLE_ARN`` assumes that role with its own
+    credentials. The customer role trusts the deployer role, not the user key.
+    """
+    role = deployer_role()
+    if role is None:
+        return None
+    try:
+        session = boto3.Session()
+        region = session.region_name or "us-east-1"
+        caller = session.client("sts", region_name=region).get_caller_identity()["Arn"]
+        if _caller_is_role(caller, role):
+            return session
+        return deploy.assume_role(session, role, None, region)
+    except (deploy.DeployError, BotoCoreError, ClientError) as exc:
+        raise ControlError(f"Could not use the deployer role. {exc}") from exc
+
+
+def _with_operator(fn, folder: Path, role_arn: str, external_id: str, **extra):
+    kwargs = {"role_arn": role_arn, "external_id": external_id, **extra}
+    session = operator_session()
+    if session is not None:
+        kwargs["session"] = session
+    return fn(folder, **kwargs)
 
 
 def connect_launch_url(token: str) -> str | None:
@@ -815,11 +864,12 @@ def _run_deploy(
         if not store.can_deploy(user_id):
             _finish_job(job_id, "error", "", INACTIVE_MESSAGE)
             return
-        url = deploy.deploy(
+        url = _with_operator(
+            deploy.deploy,
             folder,
+            secrets[0],
+            secrets[1],
             waf=True,
-            role_arn=secrets[0],
-            external_id=secrets[1],
         )
     except deploy.DeployError as exc:
         _finish_job(job_id, "error", "", str(exc))
@@ -848,12 +898,13 @@ def _run_destroy(
         _finish_job(job_id, "error", "", "Saved site folder is not available.")
         return
     try:
-        deploy.destroy(
+        _with_operator(
+            deploy.destroy,
             Path(target),
-            role_arn=secrets[0],
-            external_id=secrets[1],
+            secrets[0],
+            secrets[1],
         )
-    except deploy.DeployError as exc:
+    except (deploy.DeployError, ControlError) as exc:
         _finish_job(job_id, "error", "", str(exc))
         return
     store.delete_hosted_site(user_id, site_id)

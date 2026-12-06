@@ -38,6 +38,7 @@ ENV/
 .env
 .env.*
 !.env.example
+control-plane.env
 *.pem
 *.key
 *.p12
