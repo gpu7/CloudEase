@@ -1,12 +1,12 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "CloudEaseDeploy role for the hosted control plane. Launch this stack in the account that will own the bucket and the distribution. The stack sends the role back to CloudEase. Destroy permissions are included. There is no iam:* permission.",
+  "Description": "Hosted CloudEase connect role. Launch this stack in the account that will own the bucket and the distribution. The control plane supplies a unique role name that starts with CloudEaseDeploy-. The stack sends the role back to CloudEase. Destroy permissions are included. There is no iam:* permission.",
   "Parameters": {
     "DeployerRoleArn": {
       "Type": "String",
       "AllowedPattern": "arn:aws:iam::[0-9]{12}:role/[!-~]+",
       "ConstraintDescription": "Enter a role ARN, not an account root.",
-      "Description": "ARN of the operator role that may assume CloudEaseDeploy. The control plane fills this in."
+      "Description": "ARN of the operator role that may assume this connect role. The control plane fills this in."
     },
     "CallbackUrl": {
       "Type": "String",
@@ -19,13 +19,23 @@
       "MinLength": 16,
       "AllowedPattern": "[-A-Za-z0-9_]{16,}",
       "Description": "One-time token from the CloudEase connect button."
+    },
+    "RoleName": {
+      "Type": "String",
+      "MinLength": 24,
+      "MaxLength": 24,
+      "AllowedPattern": "CloudEaseDeploy-[0-9a-f]{8}",
+      "ConstraintDescription": "Use the role name from the CloudEase connect link.",
+      "Description": "Name of the role this stack creates. The control plane fills this in. Each connection uses a new name."
     }
   },
   "Resources": {
     "CloudEaseDeployRole": {
       "Type": "AWS::IAM::Role",
       "Properties": {
-        "RoleName": "CloudEaseDeploy",
+        "RoleName": {
+          "Ref": "RoleName"
+        },
         "AssumeRolePolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [

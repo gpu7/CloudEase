@@ -58,7 +58,7 @@ while [ "$attempt" -lt 8 ]; do
     elif aws iam create-role \
         --role-name "$ROLE_NAME" \
         --assume-role-policy-document "file://$tmp/trust.json" \
-        --description "Assumes customer CloudEaseDeploy roles for the hosted control plane." \
+        --description "Assumes customer CloudEaseDeploy and CloudEaseDeploy-* roles for the hosted control plane." \
         >"$tmp/role-err" 2>&1; then
         role_ready=1
         break

@@ -5,7 +5,10 @@
       "Sid": "AssumeCustomerDeploy",
       "Effect": "Allow",
       "Action": "sts:AssumeRole",
-      "Resource": "arn:aws:iam::*:role/CloudEaseDeploy",
+      "Resource": [
+        "arn:aws:iam::*:role/CloudEaseDeploy",
+        "arn:aws:iam::*:role/CloudEaseDeploy-*"
+      ],
       "Condition": {
         "Null": {
           "sts:ExternalId": "false"
