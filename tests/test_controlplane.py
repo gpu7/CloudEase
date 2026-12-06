@@ -1,7 +1,9 @@
 """Hosted control plane. No network, AWS, Stripe, or git."""
 
+import base64
 import html
 import json
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -468,6 +470,89 @@ def test_upload_deploy_stores_the_cloudfront_url(
     saved = store.list_hosted_sites(user_id)[0]
     assert saved.url == SITE_URL
     assert saved.name == "docs"
+
+
+def _progress_text(headers: list[tuple[str, str]]) -> str:
+    encoded = dict(headers)["X-CloudEase-Progress"]
+    return base64.b64decode(encoded).decode()
+
+
+def test_hosted_deploy_logs_progress_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        assert folder.is_dir()
+        assert kwargs["waf"] is True
+        assert kwargs["role_arn"] == ROLE
+        assert kwargs["external_id"] == EXTERNAL
+        assert callable(kwargs["progress"])
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    location = _location(response_headers)
+    status, page, job_headers = controlplane.control_request(
+        "GET", location, b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    href = html.unescape(page.split('href="', 1)[1].split('"', 1)[0])
+    assert href == SITE_URL
+    logged = capsys.readouterr().err
+    progress = _progress_text(job_headers)
+    for text in (logged, progress):
+        assert "starting deploy" in text
+        assert re.search(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z done$", text, re.MULTILINE
+        )
+        assert ROLE not in text
+        assert EXTERNAL not in text
+    assert progress.split("\n", 1)[0] == location.rsplit("/", 1)[-1]
+
+
+def test_hosted_deploy_error_log_redacts_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise deploy.DeployError(
+            f"Could not assume {ROLE} external {EXTERNAL} key AKIAIOSFODNN7EXAMPLE"
+        )
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>")
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    status, page, job_headers = controlplane.control_request(
+        "GET", _location(response_headers), b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "error"
+    logged = capsys.readouterr().err
+    progress = _progress_text(job_headers)
+    for text in (logged, progress):
+        assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z error:", text)
+        assert ROLE not in text
+        assert EXTERNAL not in text
+        assert "AKIA" not in text
 
 
 def test_inactive_deploy_does_not_call_deploy(

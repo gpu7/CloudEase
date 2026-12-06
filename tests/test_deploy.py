@@ -1,6 +1,7 @@
 import errno
 import http.client
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -422,7 +423,10 @@ def test_wait_until_deployed_polls(capsys: pytest.CaptureFixture[str]) -> None:
     cloudfront.get_distribution = get_distribution
     deploy.wait_until_deployed(cloudfront, "E1", sleep=lambda _seconds: None)
     assert checks["count"] == 2
-    assert "Deployed" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "Deployed" in err
+    assert "waiting for distribution status" in err
+    assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", err)
 
 
 def test_content_types() -> None:
@@ -735,6 +739,68 @@ def test_hosted_deployer_arn_does_not_change_a_local_deploy(
     saved = (site / ".cloudease.json").read_text()
     assert hosted not in saved
     assert "role_arn" not in deploy.load_state(site)
+
+
+def test_deploy_progress_names_steps_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    role = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
+    external = "ext-secret-value"
+    key = "AKIAIOSFODNN7EXAMPLE"
+
+    def fake_assume(current, role_arn, external_id, region):
+        assert role_arn == role
+        assert external_id == external
+        assert region == "us-east-1"
+        return current
+
+    monkeypatch.setattr(deploy, "assume_role", fake_assume)
+    deploy.deploy(
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        role_arn=role,
+        external_id=external,
+    )
+    err = capsys.readouterr().err
+    assert "assuming role" in err
+    assert "creating S3 bucket" in err
+    assert "uploading files (3)" in err
+    assert "preparing web ACL" in err
+    assert "creating CloudFront distribution" in err
+    assert "waiting for distribution status" in err
+    assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z assuming role", err)
+    assert role not in err
+    assert external not in err
+    assert "arn:aws" not in err
+
+    deploy.deploy(
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        role_arn=role,
+        external_id=external,
+    )
+    again = capsys.readouterr().err
+    assert "updating S3 bucket" in again
+    assert "updating CloudFront distribution" in again
+    assert "waiting for invalidation" in again
+    assert role not in again
+    assert external not in again
+
+    failure = deploy.public_failure(
+        deploy.DeployError(f"Could not assume {role} with {external} key {key}"),
+        role,
+        external,
+    )
+    assert failure.startswith("error: DeployError:")
+    assert role not in failure
+    assert external not in failure
+    assert "AKIA" not in failure
+    assert "[redacted]" in failure
 
 
 def test_deploy_without_role_does_not_assume(

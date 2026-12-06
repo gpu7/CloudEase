@@ -7,6 +7,7 @@ Local ``python deploy.py`` and ``--ui`` do not import this module.
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import os
@@ -79,6 +80,7 @@ class Job:
         self.status = "running"
         self.url = ""
         self.message = ""
+        self.lines: list[str] = []
 
 
 _jobs_lock = threading.Lock()
@@ -147,7 +149,7 @@ def _caller_is_role(caller_arn: str, role_arn: str) -> bool:
     )
 
 
-def operator_session():
+def operator_session(progress: Callable[[str], None] | None = None):
     """Session that may assume a customer role, or None on a local run.
 
     Local deploy and ``--ui`` do not call this. A hosted process that is not
@@ -163,6 +165,7 @@ def operator_session():
         caller = session.client("sts", region_name=region).get_caller_identity()["Arn"]
         if _caller_is_role(caller, role):
             return session
+        deploy.report("assuming role", progress)
         return deploy.assume_role(session, role, None, region)
     except (deploy.DeployError, BotoCoreError, ClientError) as exc:
         raise ControlError(f"Could not use the deployer role. {exc}") from exc
@@ -170,7 +173,7 @@ def operator_session():
 
 def _with_operator(fn, folder: Path, role_arn: str, external_id: str, **extra):
     kwargs = {"role_arn": role_arn, "external_id": external_id, **extra}
-    session = operator_session()
+    session = operator_session(extra.get("progress"))
     if session is not None:
         kwargs["session"] = session
     return fn(folder, **kwargs)
@@ -866,7 +869,7 @@ def _job(
     job = _job_for(user_id, job_id)
     if job is None:
         return _missing()
-    return _html(200, _job_page(job))
+    return _html(200, _job_page(job), _progress_header(job))
 
 
 def _prepare_site(
@@ -897,6 +900,19 @@ def _prepare_site(
         raise
 
 
+def _record_progress(job_id: str, line: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is not None:
+            job.lines.append(line)
+
+
+def _error_job(job_id: str, message: str, *hidden: str, log: str | None = None) -> None:
+    text = log if log is not None else f"error: {deploy.redact_text(message, *hidden)}"
+    deploy.report(text, lambda line: _record_progress(job_id, line))
+    _finish_job(job_id, "error", "", message)
+
+
 def _run_deploy(
     store: AccountStore,
     user_id: int,
@@ -904,25 +920,30 @@ def _run_deploy(
     job_id: str,
     refresh: bool,
 ) -> None:
+    def record(line: str) -> None:
+        _record_progress(job_id, line)
+
     if not store.can_deploy(user_id):
-        _finish_job(job_id, "error", "", INACTIVE_MESSAGE)
+        _error_job(job_id, INACTIVE_MESSAGE)
         return
     site = store.get_hosted_site(user_id, site_id)
     secrets = store.connection_secrets(user_id)
     if site is None or secrets is None:
-        _finish_job(job_id, "error", "", "Connect an AWS account before deploying.")
+        _error_job(job_id, "Connect an AWS account before deploying.")
         return
     base = os.path.realpath(sites_root_for(store))
     target = os.path.realpath(site.folder)
     if not target.startswith(base + os.sep):
-        _finish_job(job_id, "error", "", "Saved site folder is not available.")
+        _error_job(job_id, "Saved site folder is not available.")
         return
     folder = Path(target)
+    hidden = (secrets[0], secrets[1])
     try:
+        deploy.report("starting deploy", record)
         if refresh and site.source_kind == "git":
             refresh_source(folder, site.source)
         if not store.can_deploy(user_id):
-            _finish_job(job_id, "error", "", INACTIVE_MESSAGE)
+            _error_job(job_id, INACTIVE_MESSAGE)
             return
         url = _with_operator(
             deploy.deploy,
@@ -930,14 +951,16 @@ def _run_deploy(
             secrets[0],
             secrets[1],
             waf=True,
+            progress=record,
         )
     except deploy.DeployError as exc:
-        _finish_job(job_id, "error", "", str(exc))
+        _error_job(job_id, str(exc), log=deploy.public_failure(exc, *hidden))
         return
     except ControlError as exc:
-        _finish_job(job_id, "error", "", str(exc))
+        _error_job(job_id, str(exc), log=deploy.public_failure(exc, *hidden))
         return
     store.set_hosted_site_url(user_id, site_id, url)
+    deploy.report("done", record)
     _finish_job(job_id, "done", url, "")
 
 
@@ -1420,6 +1443,17 @@ def _confirm_page(token: str, site_id: int, name: str) -> str:
 <p><a href="/">Back</a></p>
 """,
     )
+
+
+def _progress_header(job: Job) -> list[tuple[str, str]]:
+    with _jobs_lock:
+        lines = list(job.lines)
+        job_id = job.id
+    if not lines:
+        return []
+    payload = (job_id + "\n" + "\n".join(lines)).encode()
+    token = base64.b64encode(payload).decode()
+    return [("X-CloudEase-Progress", token)]
 
 
 def _job_page(job: Job) -> str:

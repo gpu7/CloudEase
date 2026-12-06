@@ -16,9 +16,10 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
@@ -211,6 +212,39 @@ def hosted_deployer_role_arn() -> str | None:
     if not value:
         return None
     return normalize_role_arn(value)
+
+
+_ARN_TEXT = re.compile(r"arn:aws:[A-Za-z0-9:/+=,.@_-]+")
+_SECRET_TEXT = re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}|sk_(?:live|test)_[A-Za-z0-9]+")
+
+
+def report(message: str, progress: Callable[[str], None] | None = None) -> None:
+    """Print one UTC progress line. ``progress`` receives that same line."""
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"{stamp} {' '.join(message.split())}"
+    print(line, file=sys.stderr, flush=True)
+    if progress is not None:
+        progress(line)
+
+
+def redact_text(message: str, *hidden: str) -> str:
+    """Remove ARNs, access keys, and caller-supplied secrets."""
+    text = _SECRET_TEXT.sub("[redacted]", _ARN_TEXT.sub("[redacted]", message))
+    for value in hidden:
+        if value:
+            text = text.replace(value, "[redacted]")
+    text = " ".join(text.split())
+    if len(text) > 200:
+        return text[:200]
+    return text
+
+
+def public_failure(exc: BaseException, *hidden: str) -> str:
+    """One error step that is safe to print."""
+    detail = redact_text(str(exc), *hidden)
+    if detail:
+        return f"error: {type(exc).__name__}: {detail}"
+    return f"error: {type(exc).__name__}"
 
 
 def assume_role(session, role_arn: str, external_id: str | None, region: str):
@@ -760,12 +794,14 @@ def wait_until_deployed(
     distribution_id: str,
     sleep=time.sleep,
     now=time.monotonic,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
+    report("waiting for distribution status", progress)
     while True:
         current = cloudfront.get_distribution(Id=distribution_id)
         status = current["Distribution"]["Status"]
-        print(f"distribution {distribution_id} status {status}", file=sys.stderr)
+        report(f"distribution {distribution_id} status {status}", progress)
         if status == "Deployed":
             return
         if now() >= deadline:
@@ -780,6 +816,7 @@ def invalidate_and_wait(
     distribution_id: str,
     sleep=time.sleep,
     now=time.monotonic,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     created = cloudfront.create_invalidation(
         DistributionId=distribution_id,
@@ -790,13 +827,14 @@ def invalidate_and_wait(
     )
     invalidation_id = created["Invalidation"]["Id"]
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
+    report("waiting for invalidation", progress)
     while True:
         current = cloudfront.get_invalidation(
             DistributionId=distribution_id,
             Id=invalidation_id,
         )
         status = current["Invalidation"]["Status"]
-        print(f"invalidation {invalidation_id} status {status}", file=sys.stderr)
+        report(f"invalidation {invalidation_id} status {status}", progress)
         if status == "Completed":
             return
         if now() >= deadline:
@@ -815,6 +853,7 @@ def deploy(
     domain: str | None = None,
     role_arn: str | None = None,
     external_id: str | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> str:
     root = folder.resolve()
     if not root.is_dir():
@@ -829,6 +868,7 @@ def deploy(
             domain=domain,
             role_arn=role_arn,
             external_id=external_id,
+            progress=progress,
         )
 
 
@@ -841,6 +881,7 @@ def _deploy_locked(
     domain: str | None,
     role_arn: str | None,
     external_id: str | None,
+    progress: Callable[[str], None] | None,
 ) -> str:
     files = iter_files(root)
     if not files:
@@ -858,17 +899,23 @@ def _deploy_locked(
     session = session or boto3.Session()
     region = session_region(session, state)
     if role_arn:
+        report("assuming role", progress)
         session = assume_role(session, role_arn, external_id, region)
     s3 = aws_client(session, "s3", region)
     cloudfront = aws_client(session, "cloudfront", "us-east-1")
     sts = aws_client(session, "sts", region)
 
     saved_bucket = state.get("bucket")
+    if saved_bucket:
+        report("updating S3 bucket", progress)
+    else:
+        report("creating S3 bucket", progress)
     bucket = ensure_bucket(s3, saved_bucket, region)
     state["bucket"] = bucket
     state["region"] = region
     save_state(root, state)
 
+    report(f"uploading files ({len(files)})", progress)
     upload_files(s3, bucket, files)
     if saved_bucket:
         prune_stale_objects(s3, bucket, {key for _path, key in files})
@@ -894,11 +941,16 @@ def _deploy_locked(
 
     web_acl_arn = None
     if waf:
+        report("preparing web ACL", progress)
         waf_client = aws_client(session, "wafv2", "us-east-1")
         state.update(ensure_web_acl(waf_client, state))
         save_state(root, state)
         web_acl_arn = state["web_acl_arn"]
 
+    if state.get("distribution_id"):
+        report("updating CloudFront distribution", progress)
+    else:
+        report("creating CloudFront distribution", progress)
     distribution_id, cf_domain, reused = ensure_distribution(
         cloudfront,
         state.get("distribution_id"),
@@ -923,9 +975,9 @@ def _deploy_locked(
             certificate_arn,
             detach_waf=not waf,
         )
-    wait_until_deployed(cloudfront, distribution_id, sleep=sleep)
+    wait_until_deployed(cloudfront, distribution_id, sleep=sleep, progress=progress)
     if reused:
-        invalidate_and_wait(cloudfront, distribution_id, sleep=sleep)
+        invalidate_and_wait(cloudfront, distribution_id, sleep=sleep, progress=progress)
     return f"https://{cf_domain}"
 
 
