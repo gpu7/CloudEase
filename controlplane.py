@@ -330,6 +330,8 @@ def control_request(
         return _login(method, body, received, store)
     if route == "/logout":
         return _logout(method, body, received, store)
+    if route == "/disconnect":
+        return _disconnect(method, body, received, store)
     if route == "/plan":
         return _plan(method, body, received, store)
     if route == "/billing/checkout":
@@ -506,6 +508,26 @@ def _logout(
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     store.logout(token)
     return _redirect("/login", clear_cookie_header())
+
+
+def _disconnect(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, login_page(CSRF_EXPIRED))
+        return _html(200, login_page("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    store.disconnect_aws(user_id)
+    return _redirect("/")
 
 
 def _plan(
@@ -1289,7 +1311,7 @@ def _dashboard_page(
 <p>Logged in as {html.escape(username)}.</p>
 {note}
 {_billing_html(store, user_id, token)}
-{_connect_html(store, user_id)}
+{_connect_html(store, user_id, token)}
 {_deploy_form(token)}
 {_sites_html(store, user_id, token)}
 <form method="post" action="/logout">
@@ -1325,10 +1347,18 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
     return "".join(parts)
 
 
-def _connect_html(store: AccountStore, user_id: int) -> str:
+def _connect_html(store: AccountStore, user_id: int, token: str) -> str:
     account_id = store.connected_account_id(user_id)
     if account_id:
-        return f'<p id="account">AWS account {account_id} is connected.</p>'
+        return f"""<p id="account">AWS account {account_id} is connected.</p>
+<form method="post" action="/disconnect">
+{csrf_input(token)}
+<p><button id="disconnect" type="submit">Disconnect AWS</button></p>
+</form>
+<p id="disconnect-note">Disconnecting forgets the saved role.
+Sites and AWS resources stay.
+Connect AWS again to launch a new stack.</p>
+"""
     published = deployer_role() is not None and https_origin() is not None
     launch = None
     if published and connect_template_url() is not None:

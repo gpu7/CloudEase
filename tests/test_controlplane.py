@@ -386,6 +386,106 @@ def test_callback_rejects_bad_reused_and_expired_tokens(
     assert EXTERNAL not in page
 
 
+def test_disconnect_forgets_the_role_and_keeps_the_site(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    _forbid_aws(monkeypatch)
+    monkeypatch.setattr(controlplane, "connect_template_url", lambda: TEMPLATE_URL)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    pending = store.start_connection(user_id)
+    site_id = store.add_hosted_site(user_id, "Site", "upload", "", str(tmp_path))
+    store.set_hosted_site_url(user_id, site_id, SITE_URL)
+    other = store.register("bea", "password1", "password1")
+    other_id = _user_id(store, other)
+    other_role = "arn:aws:iam::210987654321:role/CloudEaseDeploy-beabeabe"
+    other_external = "bea-external-value"
+    _connect_as(store, other_id, other_role, other_external)
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="account">AWS account 123456789012 is connected.' in page
+    assert 'id="disconnect"' in page
+    assert "Disconnect AWS" in page
+    assert 'id="connect"' not in page
+    assert 'id="deploy"' in page
+    assert f'id="site-{site_id}"' in page
+    assert SITE_URL in page
+    assert ROLE not in page
+    assert EXTERNAL not in page
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/disconnect", b"", _cookie(token), store=store
+    )
+    assert status == 404
+    assert store.connection_secrets(user_id) == (ROLE, EXTERNAL)
+
+    denied = urlencode({accounts.CSRF_FIELD: "nope"}).encode()
+    status, page, _headers = controlplane.control_request(
+        "POST", "/disconnect", denied, _cookie(token), store=store
+    )
+    assert status == 403
+    assert accounts.CSRF_EXPIRED in page
+    assert store.connection_secrets(user_id) == (ROLE, EXTERNAL)
+
+    anonymous = urlencode({accounts.CSRF_FIELD: accounts.issue_csrf("")}).encode()
+    status, page, _headers = controlplane.control_request(
+        "POST", "/disconnect", anonymous, {}, store=store
+    )
+    assert status == 200
+    assert "Log in to see your account." in page
+    assert store.connection_secrets(user_id) == (ROLE, EXTERNAL)
+    assert store.connection_secrets(other_id) == (other_role, other_external)
+
+    status, _body, headers = controlplane.control_request(
+        "POST", "/disconnect", _form({}, token), _cookie(token), store=store
+    )
+    assert status == 303
+    assert _location(headers) == "/"
+    assert store.connection_secrets(user_id) is None
+    assert store.connection_secrets(other_id) == (other_role, other_external)
+    saved = store.get_hosted_site(user_id, site_id)
+    assert saved is not None
+    assert saved.name == "Site"
+    assert saved.url == SITE_URL
+
+    status, body, _headers = _callback(store, pending, ROLE, "later-external")
+    assert status == 200
+    assert body == "replay"
+    assert store.connection_secrets(user_id) is None
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="account"' not in page
+    assert 'id="connect" href="' in page
+    assert "Connect AWS" in page
+    assert f'id="site-{site_id}"' in page
+    assert SITE_URL in page
+    assert 'id="deploy"' in page
+    assert ROLE not in page
+    assert EXTERNAL not in page
+    assert other_role not in page
+    assert other_external not in page
+
+
+def _connect_as(
+    store: accounts.AccountStore, user_id: int, role: str, external: str
+) -> None:
+    raw = store.start_connection(user_id)
+    status, body, _headers = _callback(store, raw, role, external)
+    assert status == 200
+    assert body == "saved"
+
+
 def test_callback_accepts_a_padded_body_and_names_bad_json(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = _login(store)
