@@ -1,6 +1,7 @@
 """IAM templates stay separate and use obvious placeholders."""
 
 import json
+import re
 from pathlib import Path
 
 IAM = Path(__file__).resolve().parents[1] / "iam"
@@ -31,10 +32,9 @@ def test_trust_placeholders_are_marked() -> None:
     assert "111111111111" not in text
     assert "${aws:PrincipalAccount}" not in text
     assert "CUSTOMER_ACCOUNT_ID" not in text
+    assert ":root" not in text
     statement = policy["Statement"][0]
-    assert statement["Principal"]["AWS"] == (
-        "arn:aws:iam::REPLACE_WITH_CLOUDEASE_ACCOUNT_ID:root"
-    )
+    assert statement["Principal"]["AWS"] == "REPLACE_WITH_CLOUDEASE_DEPLOYER_ROLE_ARN"
     assert statement["Condition"]["StringEquals"]["sts:ExternalId"] == (
         "REPLACE_WITH_CLOUDEASE_EXTERNAL_ID"
     )
@@ -106,9 +106,15 @@ def test_role_template_matches_the_deploy_policy() -> None:
     assert "111111111111" not in text
     assert "${aws:PrincipalAccount}" not in text
     assert "CloudEaseTeardown" not in text
-    parameter = template["Parameters"]["CloudEaseAccountId"]
-    assert parameter["AllowedPattern"] == "[0-9]{12}"
+    assert ":root" not in text
+    assert "CloudEaseAccountId" not in template["Parameters"]
+    parameter = template["Parameters"]["DeployerRoleArn"]
+    assert parameter["AllowedPattern"] == r"arn:aws:iam::[0-9]{12}:role/[!-~]+"
     assert "Default" not in parameter
+    pattern = re.compile(parameter["AllowedPattern"])
+    assert pattern.fullmatch("arn:aws:iam::123456789012:role/CloudEaseDeployer")
+    assert pattern.fullmatch("arn:aws:iam::123456789012:role/team/CloudEaseDeployer")
+    assert pattern.fullmatch("arn:aws:iam::123456789012:root") is None
     role = template["Resources"]["CloudEaseDeployRole"]
     assert role["Type"] == "AWS::IAM::Role"
     properties = role["Properties"]
@@ -116,9 +122,7 @@ def test_role_template_matches_the_deploy_policy() -> None:
     trust = properties["AssumeRolePolicyDocument"]["Statement"][0]
     assert trust["Sid"] == "CloudEaseControlPlane"
     assert trust["Action"] == "sts:AssumeRole"
-    assert trust["Principal"]["AWS"] == {
-        "Fn::Sub": "arn:aws:iam::${CloudEaseAccountId}:root"
-    }
+    assert trust["Principal"]["AWS"] == {"Ref": "DeployerRoleArn"}
     assert trust["Condition"]["StringEquals"]["sts:ExternalId"] == _EXTERNAL_ID
     inline = properties["Policies"][0]
     assert inline["PolicyName"] == "CloudEaseDeploy"

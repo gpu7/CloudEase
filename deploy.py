@@ -200,6 +200,18 @@ def normalize_role_arn(value: str) -> str:
     return role
 
 
+HOSTED_DEPLOYER_ROLE_NAME = "CloudEaseDeployer"
+HOSTED_DEPLOYER_ROLE_ARN_ENV = "CLOUDEASE_DEPLOYER_ROLE_ARN"
+
+
+def hosted_deployer_role_arn() -> str | None:
+    """Future hosted caller. Local deploy, destroy, and status do not call this."""
+    value = os.environ.get(HOSTED_DEPLOYER_ROLE_ARN_ENV, "").strip()
+    if not value:
+        return None
+    return normalize_role_arn(value)
+
+
 def assume_role(session, role_arn: str, external_id: str | None, region: str):
     params: dict[str, str] = {
         "RoleArn": role_arn,
