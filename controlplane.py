@@ -959,6 +959,10 @@ def _run_deploy(
     except ControlError as exc:
         _error_job(job_id, str(exc), log=deploy.public_failure(exc, *hidden))
         return
+    except (BotoCoreError, ClientError, OSError) as exc:
+        reason = deploy.public_failure(exc, *hidden)
+        _error_job(job_id, reason, log=reason)
+        return
     store.set_hosted_site_url(user_id, site_id, url)
     deploy.report("done", record)
     _finish_job(job_id, "done", url, "")
