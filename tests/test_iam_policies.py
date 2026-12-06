@@ -88,6 +88,55 @@ def statement_region(statement: dict) -> str:
     return statement["Condition"]["StringEquals"]["aws:RequestedRegion"]
 
 
+_EXTERNAL_ID = {"Fn::Select": [2, {"Fn::Split": ["/", {"Ref": "AWS::StackId"}]}]}
+
+
+def _template_resource(value: object) -> object:
+    if isinstance(value, str) and "CUSTOMER_ACCOUNT_ID" in value:
+        return {"Fn::Sub": value.replace("CUSTOMER_ACCOUNT_ID", "${AWS::AccountId}")}
+    if isinstance(value, list):
+        return [_template_resource(item) for item in value]
+    return value
+
+
+def test_role_template_matches_the_deploy_policy() -> None:
+    text, template = _load("cloudease-role.json")
+    _, deploy = _load("cloudease-deploy.json")
+    assert "102052607156" not in text
+    assert "111111111111" not in text
+    assert "${aws:PrincipalAccount}" not in text
+    assert "CloudEaseTeardown" not in text
+    parameter = template["Parameters"]["CloudEaseAccountId"]
+    assert parameter["AllowedPattern"] == "[0-9]{12}"
+    assert "Default" not in parameter
+    role = template["Resources"]["CloudEaseDeployRole"]
+    assert role["Type"] == "AWS::IAM::Role"
+    properties = role["Properties"]
+    assert properties["RoleName"] == "CloudEaseDeploy"
+    trust = properties["AssumeRolePolicyDocument"]["Statement"][0]
+    assert trust["Sid"] == "CloudEaseControlPlane"
+    assert trust["Action"] == "sts:AssumeRole"
+    assert trust["Principal"]["AWS"] == {
+        "Fn::Sub": "arn:aws:iam::${CloudEaseAccountId}:root"
+    }
+    assert trust["Condition"]["StringEquals"]["sts:ExternalId"] == _EXTERNAL_ID
+    inline = properties["Policies"][0]
+    assert inline["PolicyName"] == "CloudEaseDeploy"
+    expected = []
+    for statement in deploy["Statement"]:
+        copied = json.loads(json.dumps(statement))
+        copied["Resource"] = _template_resource(copied["Resource"])
+        expected.append(copied)
+    assert inline["PolicyDocument"]["Statement"] == expected
+    rendered = json.dumps(inline["PolicyDocument"])
+    for action in DEPLOY_DELETE_ACTIONS:
+        assert action not in rendered
+    outputs = template["Outputs"]
+    assert set(outputs) == {"RoleArn", "ExternalId"}
+    assert outputs["RoleArn"]["Value"] == {"Fn::GetAtt": ["CloudEaseDeployRole", "Arn"]}
+    assert outputs["ExternalId"]["Value"] == _EXTERNAL_ID
+
+
 def test_teardown_stays_a_separate_scoped_policy() -> None:
     deploy_text, _deploy = _load("cloudease-deploy.json")
     text, policy = _load("cloudease-teardown.json")

@@ -102,11 +102,29 @@ A new bucket, distribution, web ACL, and certificate are tagged `cloudease=true`
 
 ## How a customer connects their AWS account
 
-A CloudEase control plane deploys by assuming a role in the customer account. Create that role in the account that should own the bucket and the CloudFront distribution. Send CloudEase the role ARN. Do not send access keys.
+A CloudEase control plane deploys by assuming a role in the customer account. Create that role in the account that should own the bucket and the CloudFront distribution. Send CloudEase the role ARN and the external id. Do not send access keys.
+
+Launch this stack while signed in to that account. The template is [iam/cloudease-role.json](iam/cloudease-role.json).
+
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?stackName=CloudEaseDeploy&templateURL=https%3A%2F%2Fraw.githubusercontent.com%2Fgpu7%2FCloudEase%2Fmain%2Fiam%2Fcloudease-role.json)
+
+Enter the 12-digit id of the CloudEase account that will call `AssumeRole`. Acknowledge that the stack creates IAM resources, then create the stack. The role is named `CloudEaseDeploy`. The stack generates an external id and puts it on the trust policy. Open the stack outputs and copy `RoleArn` and `ExternalId` into `--role-arn` and `--external-id`, or into the form. The role itself is global. The stack is created in `us-east-1`.
+
+From a checkout, you can upload `iam/cloudease-role.json` in CloudFormation instead of using the button. Create stack, choose Template is ready, and upload the file. Use the same parameter and copy the same outputs.
+
+A new stack creates a new external id. Copy the outputs from that stack. Updating this file does not change a role you already created. If a role named `CloudEaseDeploy` is already in the account, the stack fails until that role is removed.
+
+The role can create and update `cloudease-*` buckets, CloudFront distributions, origin access controls, `cloudease-*` web ACLs, and ACM certificates. It cannot delete them. Attach the optional policy in [Remove a deployment](#remove-a-deployment) when this role should run `--destroy`. The stack does not attach that policy.
+
+There is no `iam:*` permission. Deploy never calls IAM. The only identity call is `sts:GetCallerIdentity`, which supplies the account id for the bucket policy. CloudFront, WAF, and ACM are limited to `us-east-1`, which is where those clients are created. S3 follows the customer's region.
+
+`--role-arn` assumes that role and uses the temporary credentials for S3, CloudFront, WAF, and ACM. `--external-id` is the value in the trust policy. The caller must be allowed to assume the role. Without `--role-arn`, the command still uses `aws configure` or the environment keys in the section above.
+
+### Create the role by hand
 
 The policies are [iam/cloudease-trust.json](iam/cloudease-trust.json) and [iam/cloudease-deploy.json](iam/cloudease-deploy.json). They are templates. Replace the tokens before you create the role. `create-role` and `put-role-policy` reject the files until you do.
 
-In the trust policy, replace `REPLACE_WITH_CLOUDEASE_ACCOUNT_ID` with the 12-digit id of the CloudEase account that will call `AssumeRole`. Replace `REPLACE_WITH_CLOUDEASE_EXTERNAL_ID` with the external id CloudEase gives you. The external id stops another CloudEase customer from causing this role to be used.
+In the trust policy, replace `REPLACE_WITH_CLOUDEASE_ACCOUNT_ID` with the 12-digit id of the CloudEase account that will call `AssumeRole`. Replace `REPLACE_WITH_CLOUDEASE_EXTERNAL_ID` with an external id you choose. The external id stops another CloudEase customer from causing this role to be used. The CloudFormation stack generates one for you. Pick your own only for this manual role.
 
 In the deploy policy, replace every `CUSTOMER_ACCOUNT_ID` with the 12-digit id of this account, the account where you create the role. That account owns the bucket and the distribution. Use the CloudEase account id there only when you are deploying inside the CloudEase account.
 
@@ -128,12 +146,6 @@ aws iam put-role-policy \
 ```
 
 In the console: open IAM, choose Roles, then Create role. Choose Custom trust policy and paste the trust JSON. Choose Next, skip AWS managed policies, and name the role `CloudEaseDeploy`. After the role exists, add an inline policy named `CloudEaseDeploy` and paste the deploy JSON.
-
-The role can create and update `cloudease-*` buckets, CloudFront distributions, origin access controls, `cloudease-*` web ACLs, and ACM certificates. It cannot delete them. Attach the optional policy in [Remove a deployment](#remove-a-deployment) when this role should run `--destroy`.
-
-There is no `iam:*` permission. Deploy never calls IAM. The only identity call is `sts:GetCallerIdentity`, which supplies the account id for the bucket policy. CloudFront, WAF, and ACM are limited to `us-east-1`, which is where those clients are created. S3 follows the customer's region.
-
-`--role-arn` assumes that role and uses the temporary credentials for S3, CloudFront, WAF, and ACM. `--external-id` is the value in the trust policy. The caller must be allowed to assume the role. Without `--role-arn`, the command still uses `aws configure` or the environment keys in the section above.
 
 ## Remove a deployment
 
