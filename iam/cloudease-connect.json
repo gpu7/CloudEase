@@ -314,7 +314,7 @@
       "Properties": {
         "Runtime": "python3.12",
         "Handler": "index.handler",
-        "Timeout": 30,
+        "Timeout": 60,
         "Role": {
           "Fn::GetAtt": [
             "CallbackRole",
@@ -322,7 +322,7 @@
           ]
         },
         "Code": {
-          "ZipFile": "import json, urllib.request\n\ndef send(event, status):\n    body = {\n        \"Status\": status,\n        \"Reason\": status,\n        \"PhysicalResourceId\": \"cloudease-callback\",\n        \"StackId\": event[\"StackId\"],\n        \"RequestId\": event[\"RequestId\"],\n        \"LogicalResourceId\": event[\"LogicalResourceId\"],\n    }\n    data = json.dumps(body).encode()\n    req = urllib.request.Request(event[\"ResponseURL\"], data=data, method=\"PUT\")\n    req.add_header(\"Content-Type\", \"\")\n    urllib.request.urlopen(req, timeout=10)\n\ndef handler(event, context):\n    if event.get(\"RequestType\") != \"Delete\":\n        try:\n            props = event[\"ResourceProperties\"]\n            payload = json.dumps({\n                \"token\": props[\"ConnectionToken\"],\n                \"roleArn\": props[\"RoleArn\"],\n                \"externalId\": props[\"ExternalId\"],\n            }).encode()\n            req = urllib.request.Request(\n                props[\"CallbackUrl\"],\n                data=payload,\n                headers={\"Content-Type\": \"application/json\"},\n            )\n            urllib.request.urlopen(req, timeout=10)\n        except Exception:\n            send(event, \"FAILED\")\n            return\n    send(event, \"SUCCESS\")\n"
+          "ZipFile": "import json, urllib.error, urllib.request\n\ndef send(event, status, reason):\n    text = (reason or status).replace(\"\\n\", \" \").replace(\"\\r\", \" \")[:1000]\n    body = json.dumps({\n        \"Status\": status,\n        \"Reason\": text,\n        \"PhysicalResourceId\": \"cloudease-callback\",\n        \"StackId\": event[\"StackId\"],\n        \"RequestId\": event[\"RequestId\"],\n        \"LogicalResourceId\": event[\"LogicalResourceId\"],\n    }).encode()\n    req = urllib.request.Request(event[\"ResponseURL\"], data=body, method=\"PUT\")\n    req.add_header(\"Content-Type\", \"\")\n    urllib.request.urlopen(req, timeout=10)\n\ndef post(url, payload):\n    req = urllib.request.Request(\n        url,\n        data=payload,\n        headers={\n            \"Content-Type\": \"application/json\",\n            \"User-Agent\": \"CloudEaseConnect/0.1\",\n        },\n    )\n    try:\n        with urllib.request.urlopen(req, timeout=20) as res:\n            return res.status, res.read(800).decode(\"utf-8\", \"replace\")\n    except urllib.error.HTTPError as exc:\n        return exc.code, exc.read(800).decode(\"utf-8\", \"replace\")\n\ndef handler(event, context):\n    if event.get(\"RequestType\") != \"Delete\":\n        try:\n            props = event[\"ResourceProperties\"]\n            payload = json.dumps({\n                \"token\": props[\"ConnectionToken\"],\n                \"roleArn\": props[\"RoleArn\"],\n                \"externalId\": props[\"ExternalId\"],\n            }).encode()\n            status, text = post(props[\"CallbackUrl\"], payload)\n            if not 200 <= status < 300:\n                send(event, \"FAILED\", \"callback HTTP %s: %s\" % (status, text))\n                return\n        except Exception as exc:\n            send(event, \"FAILED\", \"callback error: %s\" % exc)\n            return\n    send(event, \"SUCCESS\", \"ok\")\n"
         }
       }
     },

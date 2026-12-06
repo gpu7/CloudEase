@@ -13,7 +13,9 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Callable
@@ -657,6 +659,12 @@ def _webhook(
     return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
 
 
+def _callback_reject(reason: str) -> tuple[int, str, list[tuple[str, str]]]:
+    """Log a short reason. The token, role ARN, and external id stay out of the log."""
+    print(f"CloudEase callback rejected: {reason}", file=sys.stderr, flush=True)
+    return _plain(400, reason)
+
+
 def _callback(
     method: str,
     body: bytes,
@@ -665,19 +673,29 @@ def _callback(
     if method != "POST":
         return _missing()
     try:
-        data = json.loads(body)
-    except json.JSONDecodeError:
-        return _plain(400, "rejected")
+        data = json.loads(body.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _callback_reject("invalid-json")
     if not isinstance(data, dict):
-        return _plain(400, "rejected")
+        return _callback_reject("invalid-json")
     token = data.get("token")
     role_arn = data.get("roleArn")
     external_id = data.get("externalId")
     if not all(isinstance(item, str) for item in (token, role_arn, external_id)):
-        return _plain(400, "rejected")
-    result = store.finish_connection(token, role_arn, external_id)
-    if result == "rejected":
-        return _plain(400, "rejected")
+        return _callback_reject("missing-fields")
+    try:
+        result = store.finish_connection(
+            token.strip(), role_arn.strip(), external_id.strip()
+        )
+    except (sqlite3.Error, OSError) as exc:
+        print(
+            f"CloudEase callback failed: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _plain(500, "unavailable")
+    if result not in {"saved", "replay"}:
+        return _callback_reject(result)
     return _plain(200, result)
 
 

@@ -309,20 +309,35 @@ def test_missing_control_plane_url_disables_connect(
     assert note == controlplane.OPERATOR_NOTE
 
 
-def test_callback_rejects_bad_reused_and_expired_tokens(tmp_path: Path) -> None:
+def test_callback_rejects_bad_reused_and_expired_tokens(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     store = _store(tmp_path)
     token = _login(store)
     user_id = _user_id(store, token)
     status, body, _headers = _callback(store, "missing-token", ROLE, EXTERNAL)
     assert status == 400
-    assert body == "rejected"
+    assert body == "unknown-token"
+    logged = capsys.readouterr().err
+    assert "CloudEase callback rejected: unknown-token" in logged
+    assert "missing-token" not in logged
     assert store.connection_secrets(user_id) is None
 
     raw = store.start_connection(user_id)
     status, body, _headers = _callback(store, raw, "not-a-role", EXTERNAL)
     assert status == 400
-    assert body == "rejected"
+    assert body == "invalid-role"
+    logged = capsys.readouterr().err
+    assert "CloudEase callback rejected: invalid-role" in logged
+    assert "not-a-role" not in logged
     assert store.connection_secrets(user_id) is None
+
+    status, body, _headers = _callback(store, raw, ROLE, "\n")
+    assert status == 400
+    assert body == "invalid-external-id"
+    assert store.connection_secrets(user_id) is None
+    logged = capsys.readouterr().err
+    assert "CloudEase callback rejected: invalid-external-id" in logged
 
     status, body, _headers = _callback(store, raw, ROLE, EXTERNAL)
     assert status == 200
@@ -345,7 +360,10 @@ def test_callback_rejects_bad_reused_and_expired_tokens(tmp_path: Path) -> None:
     connection.close()
     status, body, _headers = _callback(store, expired, ROLE, "another")
     assert status == 400
-    assert body == "rejected"
+    assert body == "expired"
+    logged = capsys.readouterr().err
+    assert "CloudEase callback rejected: expired" in logged
+    assert "another" not in logged
     assert store.connection_secrets(user_id) == (ROLE, EXTERNAL)
 
     _status, page, _headers = controlplane.control_request(
@@ -355,6 +373,59 @@ def test_callback_rejects_bad_reused_and_expired_tokens(tmp_path: Path) -> None:
     assert account == "AWS account 123456789012 is connected."
     assert ROLE not in page
     assert EXTERNAL not in page
+
+
+def test_callback_accepts_a_padded_body_and_names_bad_json(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    raw = store.start_connection(user_id)
+    payload = json.dumps(
+        {"token": f" {raw} ", "roleArn": f" {ROLE} ", "externalId": f" {EXTERNAL} "}
+    ).encode()
+    status, body, _headers = controlplane.control_request(
+        "POST", "/connect/callback", b"\xef\xbb\xbf" + payload, {}, store=store
+    )
+    assert status == 200
+    assert body == "saved"
+    assert store.connection_secrets(user_id) == (ROLE, EXTERNAL)
+
+    status, body, _headers = controlplane.control_request(
+        "POST", "/connect/callback", b"not-json", {}, store=store
+    )
+    assert status == 400
+    assert body == "invalid-json"
+    status, body, _headers = controlplane.control_request(
+        "POST", "/connect/callback", b"[]", {}, store=store
+    )
+    assert status == 400
+    assert body == "invalid-json"
+    status, body, _headers = controlplane.control_request(
+        "POST", "/connect/callback", b"{}", {}, store=store
+    )
+    assert status == 400
+    assert body == "missing-fields"
+
+
+def test_callback_failure_returns_http_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    raw = store.start_connection(user_id)
+
+    def boom(*_args: object, **_kwargs: object) -> str:
+        raise sqlite3.OperationalError("database")
+
+    monkeypatch.setattr(store, "finish_connection", boom)
+    status, body, _headers = _callback(store, raw, ROLE, EXTERNAL)
+    assert status == 500
+    assert body == "unavailable"
+    logged = capsys.readouterr().err
+    assert "CloudEase callback failed: OperationalError" in logged
+    assert raw not in logged
+    assert store.connection_secrets(user_id) is None
 
 
 def test_upload_deploy_stores_the_cloudfront_url(

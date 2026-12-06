@@ -537,7 +537,11 @@ class AccountStore:
         return token
 
     def finish_connection(self, token: str, role_arn: str, external_id: str) -> str:
-        """Store a role for an unused token. Returns saved, replay, or rejected."""
+        """Store a role for an unused token.
+
+        Returns saved, replay, unknown-token, expired, invalid-role,
+        or invalid-external-id. A bad role or external id does not use the token.
+        """
         digest = _token_hash(token) if token else ""
         with self._connect() as conn:
             row = None
@@ -556,15 +560,17 @@ class AccountStore:
                 or not hmac.compare_digest(digest, str(row["token_hash"]))
             ):
                 hmac.compare_digest(digest or ("0" * 64), "0" * 64)
-                return "rejected"
+                return "unknown-token"
             if int(row["used"]):
                 return "replay"
             if str(row["expires_at"]) <= _format_time(datetime.now(UTC)):
-                return "rejected"
+                return "expired"
             role = _accepted_role(role_arn)
+            if role is None:
+                return "invalid-role"
             external = _accepted_external_id(external_id)
-            if role is None or external is None:
-                return "rejected"
+            if external is None:
+                return "invalid-external-id"
             updated = conn.execute(
                 """
                 UPDATE connections
