@@ -1715,20 +1715,35 @@ def monthly_cost_usd(
     )
 
 
-def monthly_cost_line(waf: bool = False) -> str:
+def monthly_cost_total(waf: bool = False) -> float:
+    """Same dollars as the CLI line, including WAF when it is on."""
     cost = monthly_cost_usd()
-    detail = (
-        f"({ASSUMED_TRANSFER_GB:g} GB transfer + {ASSUMED_REQUESTS / 1_000_000:g}M requests, "
-        "CloudFront free tier, plus 1 GB S3 storage"
-    )
     if waf:
         cost += (
             WAF_ACL_USD
             + WAF_RULE_GROUP_USD
             + (ASSUMED_REQUESTS / 1_000_000) * WAF_USD_PER_MILLION
         )
+    return cost
+
+
+def monthly_cost_line(waf: bool = False) -> str:
+    cost = monthly_cost_total(waf)
+    detail = (
+        f"({ASSUMED_TRANSFER_GB:g} GB transfer + {ASSUMED_REQUESTS / 1_000_000:g}M requests, "
+        "CloudFront free tier, plus 1 GB S3 storage"
+    )
+    if waf:
         detail += ", plus WAF"
     return f"Estimated monthly cost (estimate only, not a bill): ~${cost:.2f} {detail})"
+
+
+def monthly_cost_brief(waf: bool = False) -> str:
+    """Short dashboard estimate. Same dollars as monthly_cost_line."""
+    text = f"~${monthly_cost_total(waf):.2f}/mo"
+    if waf:
+        text += " with WAF"
+    return f"{text}, estimate"
 
 
 def report_success(

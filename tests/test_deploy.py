@@ -1079,6 +1079,8 @@ def test_monthly_cost_estimate() -> None:
         "(10 GB transfer + 1M requests, CloudFront free tier, plus 1 GB S3 storage, "
         "plus WAF)"
     )
+    assert deploy.monthly_cost_brief() == "~$0.02/mo, estimate"
+    assert deploy.monthly_cost_brief(waf=True) == "~$6.62/mo with WAF, estimate"
 
 
 def test_waf_creates_acl_and_sets_distribution(tmp_path: Path) -> None:
