@@ -2035,10 +2035,19 @@ _BOT_JSON_LIMIT = 100_000
 _BOT_DROPPED = ("token", "authorization", "access_token")
 
 
-def _bot_configured() -> bool:
+def _bot_config_error() -> str | None:
+    """Name the missing bot setting. A configured pair returns None."""
     token = os.environ.get("CLOUDEASE_BOT_TOKEN", "").strip()
     user = os.environ.get("CLOUDEASE_BOT_USER", "").strip()
-    return len(token) >= _BOT_TOKEN_MIN and bool(user)
+    token_ok = len(token) >= _BOT_TOKEN_MIN
+    user_ok = bool(user)
+    if token_ok and user_ok:
+        return None
+    if not token_ok and not user_ok:
+        return "Set CLOUDEASE_BOT_TOKEN and CLOUDEASE_BOT_USER."
+    if not token_ok:
+        return "Set CLOUDEASE_BOT_TOKEN to at least 16 characters."
+    return "Set CLOUDEASE_BOT_USER."
 
 
 def _bot_token_matches(header: str) -> bool:
@@ -2060,13 +2069,15 @@ def _bot(
     headers: dict[str, str],
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
-    if not _bot_configured():
-        return _missing()
+    problem = _bot_config_error()
+    if problem is not None:
+        return _bot_error(503, problem)
     if not _bot_token_matches(_header(headers, "Authorization")):
         return _bot_error(401, "Unauthorized.")
-    user_id = store.find_user_id(os.environ.get("CLOUDEASE_BOT_USER", ""))
-    if user_id is None:
-        return _bot_error(503, "The bot user is not available.")
+    try:
+        user_id = store.ensure_user(os.environ.get("CLOUDEASE_BOT_USER", ""))
+    except AccountError as exc:
+        return _bot_error(503, str(exc))
     if method == "GET" and route == "/bot/sites":
         return _bot_sites(store, user_id)
     if method == "GET" and route.startswith("/bot/sites/"):

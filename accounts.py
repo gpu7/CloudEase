@@ -440,6 +440,38 @@ class AccountStore:
             return None
         return int(row["id"])
 
+    def ensure_user(self, username: str) -> int:
+        """Return the user id, creating a trial account when the name is new.
+
+        The generated password is discarded, so a created account cannot log in.
+        """
+        name = _normalize_username(username)
+        found = self.find_user_id(name)
+        if found is not None:
+            return found
+        salt = secrets.token_bytes(16)
+        digest = _hash_password(secrets.token_urlsafe(32), salt)
+        try:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO users (
+                        username, salt, password_hash, plan, trial_ends
+                    )
+                    VALUES (?, ?, ?, 'trial', ?)
+                    """,
+                    (name, salt.hex(), digest, _trial_end()),
+                )
+                row_id = cursor.lastrowid
+        except sqlite3.IntegrityError:
+            found = self.find_user_id(name)
+            if found is None:
+                raise AccountError("Could not save that account.")
+            return found
+        if row_id is None:
+            raise AccountError("Could not save that account.")
+        return int(row_id)
+
     def user_for_stripe_customer(self, customer_id: str) -> int | None:
         if not customer_id:
             return None

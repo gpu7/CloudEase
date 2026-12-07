@@ -1805,42 +1805,42 @@ def _bot_call(
     return controlplane.control_request(method, path, body, sent, store=store)
 
 
-def test_bot_routes_stay_hidden_until_configured(
+def test_bot_reports_missing_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("CLOUDEASE_BOT_TOKEN", raising=False)
     monkeypatch.delenv("CLOUDEASE_BOT_USER", raising=False)
     store = _store(tmp_path)
-    hidden = controlplane.control_request(
+    status, body, headers = controlplane.control_request(
         "GET",
         "/bot/sites",
         b"",
         {"Authorization": f"Bearer {BOT_TOKEN}"},
         store=store,
     )
-    unknown = controlplane.control_request("GET", "/no-such", b"", {}, store=store)
-    assert hidden[0] == 404
-    assert hidden[1] == unknown[1]
-    assert hidden[1].split("<p>", 1)[1].split("</p>", 1)[0] == "Not found."
+    assert status == 503
+    assert body == '{"error":"Set CLOUDEASE_BOT_TOKEN and CLOUDEASE_BOT_USER."}'
+    assert dict(headers)["Content-Type"] == "application/json; charset=utf-8"
+    assert BOT_TOKEN not in body
 
     monkeypatch.setenv("CLOUDEASE_BOT_TOKEN", "short-bot-token")
     monkeypatch.setenv("CLOUDEASE_BOT_USER", "ada")
-    status, page, _headers = controlplane.control_request(
+    status, body, _headers = controlplane.control_request(
         "POST",
         "/bot/deploy",
         b"{}",
         {"Authorization": "Bearer short-bot-token"},
         store=store,
     )
-    assert status == 404
-    assert page == unknown[1]
-    assert "short-bot-token" not in page
+    assert status == 503
+    assert body == '{"error":"Set CLOUDEASE_BOT_TOKEN to at least 16 characters."}'
+    assert "short-bot-token" not in body
 
     monkeypatch.setenv("CLOUDEASE_BOT_TOKEN", BOT_TOKEN)
     monkeypatch.delenv("CLOUDEASE_BOT_USER", raising=False)
-    status, page, _headers = _bot_call(store, "GET", "/bot/sites")
-    assert status == 404
-    assert page == unknown[1]
+    status, body, _headers = _bot_call(store, "GET", "/bot/sites")
+    assert status == 503
+    assert body == '{"error":"Set CLOUDEASE_BOT_USER."}'
 
 
 def test_bot_rejects_a_wrong_token_without_echoing_it(
@@ -1883,10 +1883,24 @@ def test_bot_rejects_a_wrong_token_without_echoing_it(
     assert status == 401
     assert body == _BOT_UNAUTHORIZED
 
-    monkeypatch.setenv("CLOUDEASE_BOT_USER", "missing-user")
+    monkeypatch.setenv("CLOUDEASE_BOT_USER", "bad name")
     status, body, _headers = _bot_call(store, "GET", "/bot/sites")
     assert status == 503
-    assert body == '{"error":"The bot user is not available."}'
+    assert body == (
+        '{"error":"Username must be 1 to 64 letters, numbers, or . _ @ + -."}'
+    )
+    with store._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+
+    monkeypatch.setenv("CLOUDEASE_BOT_USER", "missing-user")
+    status, body, _headers = _bot_call(store, "GET", "/bot/sites")
+    assert status == 200
+    assert json.loads(body) == {"sites": []}
+    created = store.find_user_id("missing-user")
+    assert created is not None
+    assert store.plan_for(created).status == "trial"
+    with pytest.raises(accounts.AccountError):
+        store.login("missing-user", "password1")
 
 
 def test_bot_lists_only_that_users_sites(
