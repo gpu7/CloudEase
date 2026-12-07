@@ -979,6 +979,54 @@ def invalidate_and_wait(
         sleep(POLL_SECONDS)
 
 
+def _canonical_folder(raw: str | Path) -> str:
+    """Resolve a site folder. Reject a null byte and the filesystem root."""
+    text = os.fspath(raw)
+    if "\x00" in text:
+        raise DeployError(
+            "Folder path is not valid because it contains a null character. "
+            f"Entered: {text}"
+        )
+    fullpath = os.path.realpath(os.path.expanduser(text))
+    parent = os.path.dirname(fullpath)
+    # The resolved path has to sit under its parent. "/" is not a site folder.
+    prefix = os.sep if parent == os.sep else parent + os.sep
+    invalid = f"Folder path is not valid.\nEntered: {text}\nResolved to: {fullpath}"
+    if not fullpath.startswith(prefix):
+        raise DeployError(invalid)
+    if fullpath == parent:
+        raise DeployError(invalid)
+    return fullpath
+
+
+def _home_folder(raw: str) -> tuple[str | None, str]:
+    """Return a folder under the home directory, or (None, message)."""
+    try:
+        fullpath = _canonical_folder(raw)
+        home = os.path.realpath(Path.home())
+    except DeployError as exc:
+        return None, str(exc)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"Could not resolve '{raw}': {exc}"
+    prefix = home + os.sep
+    if fullpath.startswith(prefix):
+        if os.path.isdir(fullpath):
+            return fullpath, ""
+        if os.path.isfile(fullpath):
+            message = f"Not a directory: {fullpath} is a file.\nEntered: {raw}"
+        elif not os.path.exists(fullpath):
+            message = f"No such folder: {fullpath}\nEntered: {raw}"
+        else:
+            message = f"Not a directory: {fullpath}\nEntered: {raw}"
+        return None, message
+    return None, (
+        "Folder must be inside your home directory.\n"
+        f"Entered: {raw}\n"
+        f"Resolved to: {fullpath}\n"
+        f"Home directory: {home}"
+    )
+
+
 def deploy(
     folder: Path,
     session: boto3.Session | None = None,
@@ -992,7 +1040,7 @@ def deploy(
 ) -> str:
     token = _HIDDEN_TEXT.set(tuple(value for value in (role_arn, external_id) if value))
     try:
-        root = folder.resolve()
+        root = Path(_canonical_folder(folder))
         if not root.is_dir():
             raise DeployError(f"Not a directory: {folder}")
         with _folder_lock(root):
@@ -1305,7 +1353,7 @@ def destroy(
     external_id: str | None = None,
 ) -> None:
     """Delete the AWS resources named in this folder's state file."""
-    root = folder.resolve()
+    root = Path(_canonical_folder(folder))
     if not root.is_dir():
         raise DeployError(f"Not a directory: {folder}")
     with _folder_lock(root):
@@ -1383,7 +1431,7 @@ def show_status(
     external_id: str | None = None,
 ) -> str:
     """Report distribution, certificate, and WAF status. Do not change AWS."""
-    root = folder.resolve()
+    root = Path(_canonical_folder(folder))
     if not root.is_dir():
         raise DeployError(f"Not a directory: {folder}")
     state_path = root / STATE_NAME
@@ -1715,19 +1763,12 @@ def form_response(
         return 400, page(INACTIVE_MESSAGE)
     if not raw_folder:
         return 400, page("Folder is required.")
-    if "\x00" in raw_folder:
-        return 400, page(
-            "Folder path is not valid because it contains a null character. "
-            f"Entered: {raw_folder}"
-        )
-    try:
-        # The form reads and uploads every file in the folder. Normalize first,
-        # then keep the path under the home directory. The command line can
-        # still deploy any folder; only this request is limited.
-        fullpath = os.path.realpath(os.path.expanduser(raw_folder))
-        home = os.path.realpath(Path.home())
-    except (OSError, RuntimeError, ValueError) as exc:
-        return 400, page(f"Could not resolve '{raw_folder}': {exc}")
+    # The form reads every file in the folder. Resolve the path, then keep it
+    # under the home directory. The command line can still deploy any folder.
+    fullpath, folder_error = _home_folder(raw_folder)
+    if folder_error or fullpath is None:
+        return 400, page(folder_error)
+    home = os.path.realpath(Path.home())
     prefix = home + os.sep
     if fullpath.startswith(prefix):
         if not os.path.isdir(fullpath):
@@ -2247,23 +2288,12 @@ def redeploy_response(
     if record is None or not record.folder:
         return show("Site was not found.")
     raw_folder = record.folder
-    try:
-        fullpath = os.path.realpath(os.path.expanduser(raw_folder))
-        home = os.path.realpath(Path.home())
-    except (OSError, RuntimeError, ValueError) as exc:
-        return show(f"Could not resolve '{raw_folder}': {exc}")
+    fullpath, folder_error = _home_folder(raw_folder)
+    if folder_error or fullpath is None:
+        return show(folder_error)
+    home = os.path.realpath(Path.home())
     prefix = home + os.sep
     if fullpath.startswith(prefix):
-        if not os.path.isdir(fullpath):
-            if os.path.isfile(fullpath):
-                message = (
-                    f"Not a directory: {fullpath} is a file.\nEntered: {raw_folder}"
-                )
-            elif not os.path.exists(fullpath):
-                message = f"No such folder: {fullpath}\nEntered: {raw_folder}"
-            else:
-                message = f"Not a directory: {fullpath}\nEntered: {raw_folder}"
-            return show(message)
         role_arn = record.role_arn or None
         external_id = record.external_id or None
         if role_arn:
@@ -2379,23 +2409,12 @@ def destroy_response(
     if record is None or not record.folder:
         return show("Site was not found.")
     raw_folder = record.folder
-    try:
-        fullpath = os.path.realpath(os.path.expanduser(raw_folder))
-        home = os.path.realpath(Path.home())
-    except (OSError, RuntimeError, ValueError) as exc:
-        return show(f"Could not resolve '{raw_folder}': {exc}")
+    fullpath, folder_error = _home_folder(raw_folder)
+    if folder_error or fullpath is None:
+        return show(folder_error)
+    home = os.path.realpath(Path.home())
     prefix = home + os.sep
     if fullpath.startswith(prefix):
-        if not os.path.isdir(fullpath):
-            if os.path.isfile(fullpath):
-                message = (
-                    f"Not a directory: {fullpath} is a file.\nEntered: {raw_folder}"
-                )
-            elif not os.path.exists(fullpath):
-                message = f"No such folder: {fullpath}\nEntered: {raw_folder}"
-            else:
-                message = f"Not a directory: {fullpath}\nEntered: {raw_folder}"
-            return show(message)
         role_arn = record.role_arn or None
         external_id = record.external_id or None
         if role_arn:
@@ -2810,7 +2829,18 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if folder is None or not folder.is_dir():
+    if folder is None:
+        print(f"Not a directory: {folder}", file=sys.stderr)
+        return 2
+    try:
+        folder = Path(_canonical_folder(folder))
+    except DeployError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Could not resolve '{folder}': {exc}", file=sys.stderr)
+        return 2
+    if not folder.is_dir():
         print(f"Not a directory: {folder}", file=sys.stderr)
         return 2
     if domain is not None:
