@@ -1362,6 +1362,227 @@ def _boundary(content_type: str) -> bytes | None:
     return b"--" + raw.encode()
 
 
+_HEAD_EXTRA = """<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root {
+  color-scheme: light;
+  --ink: #1c1e21;
+  --muted: #5c6570;
+  --line: #e2e4e8;
+  --paper: #f4f5f7;
+  --card: #fff;
+  --ok: #0f6b3c;
+  --ok-bg: #e7f6ee;
+  --run: #1d4ed8;
+  --run-bg: #e8f0fe;
+  --bad: #9b1c1c;
+  --bad-bg: #fdecec;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 1.5rem 1.25rem 3rem;
+  font: 16px/1.5 ui-sans-serif, system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+header.bar, .wrap {
+  max-width: 60rem;
+  margin-right: auto;
+  margin-left: auto;
+}
+header.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+header.bar .brand {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--ink);
+  text-decoration: none;
+}
+header.bar .who {
+  margin: 0;
+  margin-right: auto;
+  color: var(--muted);
+}
+header.bar form { margin: 0; }
+h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.5rem;
+  line-height: 1.3;
+}
+h2 {
+  margin: 0 0 0.75rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+section.card {
+  margin: 0 0 1rem;
+  padding: 1.25rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+p { margin: 0.45rem 0; }
+a { color: var(--run); }
+label {
+  display: block;
+  margin: 0.75rem 0 0.25rem;
+  font-weight: 600;
+}
+input:not([type="hidden"]):not([type="file"]) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: min(32rem, 100%);
+  min-width: 0;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  border: 1px solid #c8ced6;
+  border-radius: 6px;
+}
+input[type="file"] {
+  display: block;
+  margin: 0.25rem 0 0.5rem;
+}
+button, a.primary, a.secondary {
+  display: inline-block;
+  margin: 0.35rem 0.35rem 0.35rem 0;
+  padding: 0.45rem 0.9rem;
+  font: inherit;
+  font-weight: 600;
+  color: var(--ink);
+  text-decoration: none;
+  background: #fff;
+  border: 1px solid #c8ced6;
+  border-radius: 6px;
+  cursor: pointer;
+}
+button.primary, a.primary {
+  color: #fff;
+  background: var(--ink);
+  border-color: var(--ink);
+}
+button.danger {
+  color: var(--bad);
+  background: #fff;
+  border-color: #e4b4b4;
+}
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.1rem 0.55rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #3c424a;
+  background: #eef0f3;
+  border-radius: 999px;
+}
+.status.ok { color: var(--ok); background: var(--ok-bg); }
+.status.run { color: var(--run); background: var(--run-bg); }
+.status.bad { color: var(--bad); background: var(--bad-bg); }
+.spinner {
+  width: 0.85rem;
+  height: 0.85rem;
+  border: 2px solid #c5d4f5;
+  border-top-color: var(--run);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; }
+}
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+p.alert, p.banner {
+  padding: 0.75rem 0.9rem;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+}
+p.alert {
+  color: var(--bad);
+  background: var(--bad-bg);
+  border: 1px solid #f3c7c7;
+}
+p.banner {
+  color: var(--ok);
+  background: var(--ok-bg);
+  border: 1px solid #c9ead7;
+}
+ul#sites { margin: 0; padding: 0; list-style: none; }
+ul#sites > li {
+  padding: 1rem 0;
+  border-top: 1px solid var(--line);
+}
+ul#sites > li:first-child { padding-top: 0; border-top: 0; }
+.site-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+.name { font-size: 1.05rem; font-weight: 600; }
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  align-items: flex-end;
+  margin-top: 0.75rem;
+}
+.actions form { flex: 1 1 16rem; min-width: 0; margin: 0; }
+p, a, pre, label { overflow-wrap: anywhere; }
+pre {
+  overflow: auto;
+  max-width: 100%;
+  padding: 0.75rem;
+  font: 0.85rem/1.45 ui-monospace, monospace;
+  white-space: pre-wrap;
+  background: #f7f8fa;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+:focus-visible {
+  outline: 2px solid var(--run);
+  outline-offset: 2px;
+}
+body > form button[type="submit"] {
+  color: #fff;
+  background: var(--ink);
+  border-color: var(--ink);
+}
+@media (max-width: 640px) {
+  body { padding: 1rem 0.75rem 2rem; }
+  header.bar, .wrap, section.card { max-width: 100%; }
+  header.bar .who {
+    flex: 1 0 100%;
+    order: 1;
+    margin-right: 0;
+  }
+  header.bar form { margin-left: auto; }
+}
+</style>
+"""
+
+
 def _dashboard(
     status: int,
     store: AccountStore,
@@ -1380,21 +1601,36 @@ def _dashboard_page(
     token: str,
     message: str,
 ) -> str:
-    note = f'<p id="message">{html.escape(message)}</p>' if message else ""
+    note = (
+        f'<p class="alert" id="message">{html.escape(message)}</p>' if message else ""
+    )
     return _page(
         "CloudEase",
         f"""
-<p><a href="/">CloudEase</a></p>
-<p>Logged in as {html.escape(username)}.</p>
-{note}
-{_billing_html(store, user_id, token)}
-{_connect_html(store, user_id, token)}
-{_deploy_form(token)}
-{_sites_html(store, user_id, token)}
+<header class="bar">
+<a class="brand" href="/">CloudEase</a>
+<p class="who">Logged in as {html.escape(username)}.</p>
 <form method="post" action="/logout">
 {csrf_input(token)}
-<p><button type="submit">Log out</button></p>
+<button class="secondary" type="submit">Log out</button>
 </form>
+</header>
+<main class="wrap">
+{note}
+<section class="card">
+<h2>Account</h2>
+{_billing_html(store, user_id, token)}
+{_connect_html(store, user_id, token)}
+</section>
+<section class="card">
+<h2>New site</h2>
+{_deploy_form(token)}
+</section>
+<section class="card">
+<h2>Sites</h2>
+{_sites_html(store, user_id, token)}
+</section>
+</main>
 """,
     )
 
@@ -1416,7 +1652,7 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
         parts.append(
             f"""<form method="post" action="/billing/checkout">
 {csrf_input(token)}
-<p><button type="submit">Subscribe</button></p>
+<p><button class="primary" type="submit">Subscribe</button></p>
 </form>"""
         )
     if plan.stripe_customer_id:
@@ -1447,11 +1683,14 @@ def _connect_html(store: AccountStore, user_id: int, token: str) -> str:
         role_line = (
             f'<p id="role">Role {html.escape(role_name)}.</p>' if role_name else ""
         )
-        return f"""<p id="account">AWS account {account_id} is connected.</p>
+        return f"""<p class="status ok">Connected</p>
+<p id="account">AWS account {account_id} is connected.</p>
 {role_line}
 <form method="post" action="/disconnect">
 {csrf_input(token)}
-<p><button id="disconnect" type="submit">Disconnect AWS</button></p>
+<p>
+<button class="secondary" id="disconnect" type="submit">Disconnect AWS</button>
+</p>
 </form>
 <p id="disconnect-note">Disconnecting forgets the saved role.
 Sites and AWS resources stay.
@@ -1464,12 +1703,14 @@ Connect AWS again to launch a new stack.</p>
     if launch:
         href = html.escape(launch, quote=True)
         return (
-            f'<p><a id="connect" href="{href}">Connect AWS</a></p>'
+            '<p class="status">Not connected</p>'
+            f'<p><a class="primary" id="connect" href="{href}">Connect AWS</a></p>'
             "<p>After the stack finishes, reload this page. "
             "You do not copy a role ARN or an external id.</p>"
         )
     note = TEMPLATE_NOTE if published else OPERATOR_NOTE
     return (
+        '<p class="status">Not connected</p>'
         '<p><button id="connect" disabled>Connect AWS</button></p>'
         f'<p id="connect-note">{html.escape(note)}</p>'
     )
@@ -1527,7 +1768,7 @@ CSS, JavaScript, and images.
 If you also paste a Git URL, the folder is deployed.</p>
 <p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
 <p><label>Domain <input name="domain" autocomplete="off"></label></p>
-<p><button type="submit">Deploy</button></p>
+<p><button class="primary" type="submit">Deploy</button></p>
 </form>
 {_UPLOAD_SCRIPT}
 """
@@ -1552,10 +1793,17 @@ def _site_dns(store: AccountStore, site: HostedSite) -> str:
     return f'<pre id="dns-{site.id}">{html.escape(checklist)}</pre>'
 
 
+def _site_status(site: HostedSite) -> str:
+    """Visible deploy state for a site row."""
+    if site.url.startswith("https://") and " " not in site.url:
+        return '<span class="status ok">Deployed</span>'
+    return '<span class="status">Not deployed</span>'
+
+
 def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
     rows = store.list_hosted_sites(user_id)
     if not rows:
-        return '<ul id="sites"></ul>'
+        return '<p class="empty">No sites yet.</p><ul id="sites"></ul>'
     items: list[str] = []
     for site in rows:
         link = ""
@@ -1583,21 +1831,26 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             )
         items.append(
             f"""<li id="site-{site.id}">
+<div class="site-head">
 <span class="name">{html.escape(site.name)}</span>
-{link}
+{_site_status(site)}
+</div>
+<p class="url">{link}</p>
 {_site_dns(store, site)}
+<div class="actions">
 <form method="post" action="/redeploy"{form_enctype}>
 {csrf_input(token)}
 <input type="hidden" name="site_id" value="{site.id}">
 {folder_field}
 {domain_field}
-<p><button type="submit">Redeploy</button></p>
+<p><button class="primary" type="submit">Redeploy</button></p>
 </form>
 <form method="post" action="/destroy">
 {csrf_input(token)}
 <input type="hidden" name="site_id" value="{site.id}">
-<p><button type="submit">Destroy</button></p>
+<p><button class="danger" type="submit">Destroy</button></p>
 </form>
+</div>
 </li>"""
         )
     return '<ul id="sites">' + "".join(items) + "</ul>"
@@ -1607,14 +1860,17 @@ def _confirm_page(token: str, site_id: int, name: str) -> str:
     return _page(
         "Destroy",
         f"""
-<p>Destroy {html.escape(name)}? This deletes the CloudFront distribution and bucket.</p>
+<main class="wrap">
+<h1>Destroy {html.escape(name)}?</h1>
+<p>This deletes the CloudFront distribution and bucket.</p>
 <form method="post" action="/destroy">
 {csrf_input(token)}
 <input type="hidden" name="site_id" value="{site_id}">
 <input type="hidden" name="confirm" value="yes">
-<p><button type="submit">Destroy this site</button></p>
+<p><button class="danger" type="submit">Destroy this site</button></p>
 </form>
 <p><a href="/">Back</a></p>
+</main>
 """,
     )
 
@@ -1630,31 +1886,55 @@ def _progress_header(job: Job) -> list[tuple[str, str]]:
     return [("X-CloudEase-Progress", token)]
 
 
+def _job_status_view(job: Job) -> tuple[str, str]:
+    """Visible label and badge class for a job."""
+    if job.status == "running":
+        return "Deploying", "run"
+    if job.status == "error":
+        return "Error", "bad"
+    if job.message == "Destroyed.":
+        return "Destroyed", "ok"
+    if job.url:
+        return "Deployed", "ok"
+    return "Done", "ok"
+
+
 def _job_page(job: Job) -> str:
+    label, kind = _job_status_view(job)
     refresh = ""
+    waiting = ""
+    spinner = ""
     if job.status == "running":
         refresh = '<meta http-equiv="refresh" content="3">'
+        waiting = "<p>This page refreshes every few seconds.</p>"
+        spinner = '<span class="spinner" aria-hidden="true"></span>'
     url = ""
     if job.url:
         safe = html.escape(job.url, quote=True)
         url = f'<p id="url"><a href="{safe}">{safe}</a></p>'
     message = ""
     if job.message:
-        message = f'<p id="message">{html.escape(job.message)}</p>'
+        tone = "alert" if job.status == "error" else "banner"
+        message = f'<p class="{tone}" id="message">{html.escape(job.message)}</p>'
     with _jobs_lock:
         lines = list(job.lines)
     log = ""
     if lines:
-        log = f'<pre id="log">{html.escape(chr(10).join(lines))}</pre>'
+        log = f'<h2>Log</h2><pre id="log">{html.escape(chr(10).join(lines))}</pre>'
     return _page(
-        "Deploy",
-        f"""{refresh}
-<p id="job">{html.escape(job.status)}</p>
+        label,
+        f"""
+<main class="wrap">
+<p class="status {kind}">{spinner}{html.escape(label)}</p>
+<p class="sr" id="job">{html.escape(job.status)}</p>
 {url}
 {message}
+{waiting}
 {log}
 <p><a href="/">Sites</a></p>
+</main>
 """,
+        refresh,
     )
 
 
@@ -1662,17 +1942,27 @@ def _landing() -> str:
     return _page(
         "CloudEase",
         """
+<main class="wrap">
+<h1>CloudEase</h1>
 <p>Deploy a static site to your own AWS account.</p>
-<p><a href="/login">Log in</a></p>
-<p><a href="/register">Register</a></p>
+<p>
+<a class="primary" href="/login">Log in</a>
+<a class="secondary" href="/register">Register</a>
+</p>
+</main>
 """,
     )
 
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, head: str = "") -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>{html.escape(title)}</title></head>
+<head>
+<meta charset="utf-8">
+{_HEAD_EXTRA}
+{head}
+<title>{html.escape(title)}</title>
+</head>
 <body>
 {body}
 </body>
@@ -1680,12 +1970,19 @@ def _page(title: str, body: str) -> str:
 """
 
 
+def _with_style(body: str) -> str:
+    """Add the hosted stylesheet to a page built outside this module."""
+    if 'name="viewport"' in body or "</head>" not in body:
+        return body
+    return body.replace("</head>", _HEAD_EXTRA + "</head>", 1)
+
+
 def _html(
     status: int, body: str, headers: list[tuple[str, str]] | None = None
 ) -> tuple[int, str, list[tuple[str, str]]]:
     extra = list(headers or [])
     extra.append(("Content-Type", "text/html; charset=utf-8"))
-    return status, body, extra
+    return status, _with_style(body), extra
 
 
 def _plain(status: int, body: str) -> tuple[int, str, list[tuple[str, str]]]:
@@ -1702,7 +1999,13 @@ def _redirect(location: str, cookie: str | None = None):
 def _missing() -> tuple[int, str, list[tuple[str, str]]]:
     return _html(
         404,
-        _page("Not found", '<p>Not found.</p><p><a href="/">CloudEase</a></p>'),
+        _page(
+            "Not found",
+            '<main class="wrap">'
+            "<p>Not found.</p>"
+            '<p><a href="/">CloudEase</a></p>'
+            "</main>",
+        ),
     )
 
 

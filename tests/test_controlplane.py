@@ -1646,6 +1646,77 @@ def test_hosted_deploy_assumes_the_deployer_before_the_customer(
     assert seen["destroy"]["role_arn"] == ROLE
 
 
+def test_dashboard_shows_status_words(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    status, login, _headers = controlplane.control_request(
+        "GET", "/login", b"", {}, store=store
+    )
+    assert status == 200
+    assert login.count('name="viewport"') == 1
+    assert "<style>" in login
+
+    status, bare, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert bare.count('name="viewport"') == 1
+    assert bare.split('class="status">', 1)[1].split("<", 1)[0] == "Not connected"
+    assert '<button id="connect" disabled>' in bare
+    assert "No sites yet." in bare
+
+    _connect(store, user_id)
+    live = store.add_hosted_site(user_id, "live", "upload", "live", str(tmp_path))
+    store.set_hosted_site_url(user_id, live, SITE_URL)
+    pending = store.add_hosted_site(
+        user_id, "pending", "upload", "pending", str(tmp_path)
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('class="status ok">', 1)[1].split("<", 1)[0] == "Connected"
+    live_item = page.split(f'id="site-{live}"', 1)[1].split("</li>", 1)[0]
+    pending_item = page.split(f'id="site-{pending}"', 1)[1].split("</li>", 1)[0]
+    assert live_item.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+    assert pending_item.split('class="status">', 1)[1].split("<", 1)[0] == (
+        "Not deployed"
+    )
+    assert 'class="primary" type="submit">Redeploy' in live_item
+    assert 'class="danger" type="submit">Destroy' in live_item
+
+    running = controlplane.Job("job-running", user_id)
+    running_page = controlplane._job_page(running)
+    assert running_page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+    assert 'class="spinner"' in running_page
+    assert "Deploying" in running_page
+    assert 'http-equiv="refresh"' in running_page
+    assert "refreshes every few seconds" in running_page
+
+    failed = controlplane.Job("job-error", user_id)
+    failed.status = "error"
+    failed.message = "error: ClientError: AccessDeniedException"
+    error_page = controlplane._job_page(failed)
+    assert error_page.split('id="job">', 1)[1].split("<", 1)[0] == "error"
+    assert error_page.split('class="status bad">', 1)[1].split("<", 1)[0] == "Error"
+    shown = html.unescape(error_page.split('id="message">', 1)[1].split("<", 1)[0])
+    assert shown == "error: ClientError: AccessDeniedException"
+    assert 'class="alert" id="message"' in error_page
+
+    finished = controlplane.Job("job-done", user_id)
+    finished.status = "done"
+    finished.url = SITE_URL
+    done_page = controlplane._job_page(finished)
+    assert done_page.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+
+    destroyed = controlplane.Job("job-destroyed", user_id)
+    destroyed.status = "done"
+    destroyed.message = "Destroyed."
+    gone = controlplane._job_page(destroyed)
+    assert gone.split('class="status ok">', 1)[1].split("<", 1)[0] == "Destroyed"
+
+
 def test_wrangler_builds_the_image_from_the_repo_root() -> None:
     config = json.loads(
         (
