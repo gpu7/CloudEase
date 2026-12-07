@@ -1541,6 +1541,7 @@ ul#sites > li:first-child { padding-top: 0; border-top: 0; }
   gap: 0.5rem 0.75rem;
 }
 .name { font-size: 1.05rem; font-weight: 600; }
+.cost, .hint { color: var(--muted); font-size: 0.85rem; }
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -1774,18 +1775,22 @@ If you also paste a Git URL, the folder is deployed.</p>
 """
 
 
+def _site_state(store: AccountStore, site: HostedSite) -> dict[str, str]:
+    """Saved deploy state when the site folder is under the sites root."""
+    base = os.path.realpath(sites_root_for(store))
+    target = os.path.realpath(site.folder)
+    if not target.startswith(base + os.sep):
+        return {}
+    return deploy.load_state(Path(target))
+
+
 def _site_dns(store: AccountStore, site: HostedSite) -> str:
     """Validation and site DNS records for a saved custom domain."""
     if not site.domain:
         return ""
-    base = os.path.realpath(sites_root_for(store))
-    target = os.path.realpath(site.folder)
-    name = ""
-    value = ""
-    if target.startswith(base + os.sep):
-        state = deploy.load_state(Path(target))
-        name = state.get("validation_name", "")
-        value = state.get("validation_value", "")
+    state = _site_state(store, site)
+    name = state.get("validation_name", "")
+    value = state.get("validation_value", "")
     host = ""
     if site.url.startswith("https://") and " " not in site.url:
         host = site.url.removeprefix("https://")
@@ -1793,11 +1798,25 @@ def _site_dns(store: AccountStore, site: HostedSite) -> str:
     return f'<pre id="dns-{site.id}">{html.escape(checklist)}</pre>'
 
 
+def _site_deployed(site: HostedSite) -> bool:
+    return site.url.startswith("https://") and " " not in site.url
+
+
 def _site_status(site: HostedSite) -> str:
     """Visible deploy state for a site row."""
-    if site.url.startswith("https://") and " " not in site.url:
+    if _site_deployed(site):
         return '<span class="status ok">Deployed</span>'
     return '<span class="status">Not deployed</span>'
+
+
+def _site_cost(store: AccountStore, site: HostedSite) -> str:
+    """Short monthly estimate for a site that already has a URL."""
+    if not _site_deployed(site):
+        return ""
+    state = _site_state(store, site)
+    waf = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
+    text = html.escape(deploy.monthly_cost_brief(waf))
+    return f'<span class="cost" id="cost-{site.id}">{text}</span>'
 
 
 def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
@@ -1805,6 +1824,7 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
     if not rows:
         return '<p class="empty">No sites yet.</p><ul id="sites"></ul>'
     items: list[str] = []
+    showed_cost = False
     for site in rows:
         link = ""
         if site.url.startswith("https://") and " " not in site.url:
@@ -1829,11 +1849,15 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
                 '<input type="file" name="files" webkitdirectory multiple>'
                 "</label></p>"
             )
+        cost = _site_cost(store, site)
+        if cost:
+            showed_cost = True
         items.append(
             f"""<li id="site-{site.id}">
 <div class="site-head">
 <span class="name">{html.escape(site.name)}</span>
 {_site_status(site)}
+{cost}
 </div>
 <p class="url">{link}</p>
 {_site_dns(store, site)}
@@ -1853,7 +1877,12 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
 </div>
 </li>"""
         )
-    return '<ul id="sites">' + "".join(items) + "</ul>"
+    note = ""
+    if showed_cost:
+        note = (
+            '<p class="hint">Rough monthly estimate for a small site. Not a bill.</p>'
+        )
+    return note + '<ul id="sites">' + "".join(items) + "</ul>"
 
 
 def _confirm_page(token: str, site_id: int, name: str) -> str:

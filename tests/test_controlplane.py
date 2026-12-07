@@ -1717,6 +1717,42 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     assert gone.split('class="status ok">', 1)[1].split("<", 1)[0] == "Destroyed"
 
 
+def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    root = controlplane.sites_root_for(store)
+    waf_folder = root / "priced"
+    waf_folder.mkdir()
+    acl = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/cloudease-1/id"
+    deploy.save_state(waf_folder, {"web_acl_arn": acl, "web_acl_id": "acl-1"})
+    priced = store.add_hosted_site(
+        user_id, "priced", "upload", "priced", str(waf_folder)
+    )
+    store.set_hosted_site_url(user_id, priced, SITE_URL)
+    plain_folder = root / "plain"
+    plain_folder.mkdir()
+    plain = store.add_hosted_site(
+        user_id, "plain", "upload", "plain", str(plain_folder)
+    )
+    store.set_hosted_site_url(user_id, plain, SITE_URL)
+    waiting = store.add_hosted_site(
+        user_id, "waiting", "upload", "waiting", str(root / "waiting")
+    )
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    priced_cost = page.split(f'id="cost-{priced}">', 1)[1].split("<", 1)[0]
+    plain_cost = page.split(f'id="cost-{plain}">', 1)[1].split("<", 1)[0]
+    assert priced_cost == deploy.monthly_cost_brief(waf=True)
+    assert plain_cost == deploy.monthly_cost_brief()
+    assert f'id="cost-{waiting}"' not in page
+    assert "Not a bill." in page
+    assert "webacl" not in page
+
+
 def test_wrangler_builds_the_image_from_the_repo_root() -> None:
     config = json.loads(
         (
