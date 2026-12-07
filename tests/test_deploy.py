@@ -1110,6 +1110,48 @@ def test_main_prints_waf_confirmation(
     ]
 
 
+def test_main_resolves_a_relative_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = _site(tmp_path)
+    seen: dict[str, Path] = {}
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        seen["folder"] = folder
+        return "https://d111.cloudfront.net"
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.chdir(site)
+    assert deploy.main(["."]) == 0
+    assert seen["folder"] == Path(os.path.realpath(site))
+    assert "https://d111.cloudfront.net" in capsys.readouterr().out
+
+
+def test_main_rejects_a_null_byte_in_the_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert deploy.main([str(tmp_path) + "\x00"]) == 2
+    assert "null character" in capsys.readouterr().err
+
+
+def test_canonical_folder_rejects_the_filesystem_root() -> None:
+    with pytest.raises(deploy.DeployError, match="not valid"):
+        deploy._canonical_folder("/")
+
+
+def test_canonical_folder_rejects_a_null_byte(tmp_path: Path) -> None:
+    with pytest.raises(deploy.DeployError, match="null character"):
+        deploy._canonical_folder(str(tmp_path) + "\x00")
+
+
+def test_canonical_folder_accepts_a_temp_directory(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    assert deploy._canonical_folder(site) == os.path.realpath(site)
+    assert deploy._canonical_folder(site / "assets" / "..") == os.path.realpath(site)
+
+
 def test_main_prints_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2004,6 +2046,7 @@ def test_form_get_shows_fields() -> None:
     assert 'name="role_arn" value=""' in page
     assert 'name="external_id" value=""' in page
     assert 'autocomplete="off"' in page
+    # CodeQL [py/incomplete-url-substring-sanitization] -- test, not a URL check.
     assert "example.com" not in page
     assert "placeholder" not in page
 
@@ -2195,6 +2238,22 @@ def test_form_rejects_folder_outside_home(
     assert f"Entered: {outside}" in page
     assert f"Resolved to: {os.path.realpath(outside)}" in page
     assert f"Home directory: {os.path.realpath(tmp_path)}" in page
+
+
+def test_form_rejects_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _form_site(tmp_path, monkeypatch)
+    traversed = site / ".." / ".."
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        raise AssertionError("deploy should not be called")
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    status, page = deploy.form_response("POST", _body({"folder": str(traversed)}))
+    assert status == 400
+    assert "home directory" in page
+    assert f"Resolved to: {os.path.realpath(traversed)}" in page
 
 
 def test_form_post_without_folder_does_not_deploy(
