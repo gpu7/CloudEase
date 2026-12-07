@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Self
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
@@ -699,16 +700,59 @@ def test_account_page_polls_a_stored_subscription(
     assert ">Subscribe</button>" in page
 
 
-def test_request_path_must_stay_on_the_stripe_api() -> None:
-    for path in (
-        "/v1/subscriptions/sub_test?expand=1",
-        "/v1/subscriptions/../../admin",
-        "v1/subscriptions/sub_test",
-    ):
+def test_request_path_must_stay_on_the_stripe_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rejected = (
+        ("GET", "/v1/subscriptions/sub_test?expand=1"),
+        ("GET", "/v1/subscriptions/../../admin"),
+        ("GET", "v1/subscriptions/sub_test"),
+        ("GET", "/v1/charges"),
+        ("GET", "/v1/customers/cus_test_ada"),
+        ("GET", "/v1/checkout/sessions/cs_test_ada/extra"),
+        ("POST", "/v1/subscriptions/sub_test_ada"),
+        ("GET", "https://evil.example/v1/checkout/sessions"),
+        ("POST", "/v1/checkout/sessions?x=1"),
+    )
+    for method, path in rejected:
         with pytest.raises(
             billing.BillingError, match="Stripe request path is not valid."
         ):
-            billing._request("GET", path, SECRET)
+            billing._request(method, path, SECRET)
+
+    seen: list[str] = []
+
+    class _Response(io.BytesIO):
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def fake_urlopen(
+        request: billing.urllib.request.Request, timeout: int = 15
+    ) -> _Response:
+        assert timeout == 15
+        seen.append(request.full_url)
+        return _Response(b'{"id": "ok"}')
+
+    monkeypatch.setattr(billing.urllib.request, "urlopen", fake_urlopen)
+    assert billing._request("GET", f"/v1/checkout/sessions/{SESSION}", SECRET) == {
+        "id": "ok"
+    }
+    assert billing._request("GET", f"/v1/subscriptions/{SUBSCRIPTION}", SECRET) == {
+        "id": "ok"
+    }
+    assert billing._request("POST", "/v1/checkout/sessions", SECRET, {}) == {"id": "ok"}
+    assert billing._request("POST", "/v1/billing_portal/sessions", SECRET, {}) == {
+        "id": "ok"
+    }
+    assert seen == [
+        f"https://api.stripe.com/v1/checkout/sessions/{SESSION}",
+        f"https://api.stripe.com/v1/subscriptions/{SUBSCRIPTION}",
+        "https://api.stripe.com/v1/checkout/sessions",
+        "https://api.stripe.com/v1/billing_portal/sessions",
+    ]
 
 
 def test_stripe_http_error_uses_the_stripe_message(
