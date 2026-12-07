@@ -2,11 +2,8 @@
 
 Set CLOUDEASE_MOTO=1 and install the moto dependency group. These tests use
 moto's local AWS mock. They do not call live AWS. Domain and ACM stay on the
-FakeSession tests.
-
-botocore's CreateDistribution input does not accept Tags. Deploy still passes
-Tags. This file translates that one call to CreateDistributionWithTags so the
-rest of deploy and destroy run against moto. It does not change deploy.py.
+FakeSession tests. CreateDistribution is called with DistributionConfig only.
+A new distribution is tagged with TagResource.
 """
 
 import os
@@ -20,26 +17,6 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("CLOUDEASE_MOTO") != "1",
     reason="Set CLOUDEASE_MOTO=1 to run the moto deploy and destroy tests.",
 )
-
-
-class _CloudFrontCreate:
-    """Translate the Tags argument botocore rejects on CreateDistribution."""
-
-    def __init__(self, raw) -> None:
-        self._raw = raw
-
-    def __getattr__(self, name: str):
-        return getattr(self._raw, name)
-
-    def create_distribution(self, DistributionConfig: dict, Tags: dict | None = None):
-        if not Tags:
-            return self._raw.create_distribution(DistributionConfig=DistributionConfig)
-        return self._raw.create_distribution_with_tags(
-            DistributionConfigWithTags={
-                "DistributionConfig": DistributionConfig,
-                "Tags": Tags,
-            }
-        )
 
 
 def _clock():
@@ -65,17 +42,6 @@ def test_moto_deploy_redeploy_and_destroy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     moto = pytest.importorskip("moto")
-    original_client = deploy.boto3.Session.client
-
-    def client(self, service_name: str, region_name: str | None = None, config=None):
-        raw = original_client(
-            self, service_name, region_name=region_name, config=config
-        )
-        if service_name == "cloudfront":
-            return _CloudFrontCreate(raw)
-        return raw
-
-    monkeypatch.setattr(deploy.boto3.Session, "client", client)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")

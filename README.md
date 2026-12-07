@@ -110,13 +110,13 @@ The credentials need permission for:
 
 - `sts:GetCallerIdentity`
 - `s3:CreateBucket`, `s3:HeadBucket`, `s3:PutObject`, `s3:DeleteObject`, `s3:PutBucketPolicy`, `s3:PutPublicAccessBlock`, `s3:PutBucketTagging`
-- `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`
+- `cloudfront:CreateOriginAccessControl`, `cloudfront:CreateDistribution`, `cloudfront:GetDistribution`, `cloudfront:GetDistributionConfig`, `cloudfront:UpdateDistribution`, `cloudfront:CreateInvalidation`, `cloudfront:GetInvalidation`, `cloudfront:TagResource`
 - `wafv2:CreateWebACL`, `wafv2:GetWebACL`, and `wafv2:TagResource` unless you pass `--no-waf`. `CreateWebACL` is also allowed on `managedruleset/*/*` in this account, which is the resource IAM checks when the web ACL uses an AWS managed rule group. Deploy does not call `wafv2:ListWebACLs`.
 - `acm:RequestCertificate`, `acm:DescribeCertificate`, `acm:ListCertificates` when you pass `--domain`
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
 
-A new bucket, distribution, web ACL, and certificate are tagged `cloudease=true`. Origin access controls are not tagged. The policy does not require the tag yet. Adding `s3:PutBucketTagging` to this file does not change a role you already attached. That role needs the new action before it can create another bucket.
+A new bucket, distribution, web ACL, and certificate are tagged `cloudease=true`. Origin access controls are not tagged. The distribution tag is a `cloudfront:TagResource` call after `CreateDistribution`. `CreateDistribution` accepts only `DistributionConfig`. The policy does not require the tag yet. Adding `s3:PutBucketTagging` or `cloudfront:TagResource` to this file does not change a role you already attached. That role needs the new action before the next new bucket or distribution can be tagged.
 
 ## How a customer connects their AWS account
 
@@ -295,7 +295,7 @@ uv run ruff format --check .
 uv run pytest
 ```
 
-An opt-in test runs the core deploy, redeploy, and destroy flow against [moto](https://docs.getmoto.org/), a local AWS mock. It does not call live AWS. botocore's `CreateDistribution` input does not accept `Tags`, so that test translates the one call to `CreateDistributionWithTags` and leaves `deploy.py` unchanged. Set `CLOUDEASE_MOTO=1` or the file stays skipped:
+An opt-in test runs the core deploy, redeploy, and destroy flow against [moto](https://docs.getmoto.org/), a local AWS mock. It does not call live AWS. Set `CLOUDEASE_MOTO=1` or the file stays skipped:
 
 ```bash
 uv sync --group moto

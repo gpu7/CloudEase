@@ -807,14 +807,29 @@ def ensure_distribution(
         config["WebACLId"] = web_acl_arn
     created = aws_call(
         "CreateDistribution",
-        lambda: cloudfront.create_distribution(
-            DistributionConfig=config,
-            Tags={"Items": [{"Key": TAG_KEY, "Value": TAG_VALUE}]},
-        ),
+        lambda: cloudfront.create_distribution(DistributionConfig=config),
         progress,
     )
     distribution = created["Distribution"]
     return distribution["Id"], distribution["DomainName"], False
+
+
+def tag_distribution(
+    cloudfront,
+    account_id: str,
+    distribution_id: str,
+    progress: Callable[[str], None] | None = None,
+) -> None:
+    """Tag a distribution that was just created. CreateDistribution cannot take tags."""
+    resource = f"arn:aws:cloudfront::{account_id}:distribution/{distribution_id}"
+    aws_call(
+        "TagResource",
+        lambda: cloudfront.tag_resource(
+            Resource=resource,
+            Tags={"Items": [{"Key": TAG_KEY, "Value": TAG_VALUE}]},
+        ),
+        progress,
+    )
 
 
 def sync_distribution(
@@ -1090,6 +1105,8 @@ def _deploy_locked(
     save_state(root, state)
 
     account_id = sts.get_caller_identity()["Account"]
+    if not reused:
+        tag_distribution(cloudfront, account_id, distribution_id, progress)
     put_bucket_policy(s3, bucket, account_id, distribution_id, progress)
     if reused:
         sync_distribution(
