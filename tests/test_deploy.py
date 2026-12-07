@@ -64,6 +64,15 @@ class FakeS3:
         if Bucket not in self.buckets:
             raise _client_error("404", "HeadBucket", 404)
 
+    def head_object(self, Bucket: str, Key: str) -> dict:
+        for _filename, bucket, key, _extra in reversed(self.uploads):
+            if bucket == Bucket and key == Key:
+                return {
+                    "ETag": f'"{Key}-etag"',
+                    "LastModified": "2026-12-07T16:52:29Z",
+                }
+        raise _client_error("404", "HeadObject", 404)
+
     def create_bucket(self, **kwargs) -> None:
         name = kwargs["Bucket"]
         self.buckets.add(name)
@@ -773,6 +782,11 @@ def test_deploy_progress_names_steps_without_secrets(
     assert "assuming role" in err
     assert "creating S3 bucket" in err
     assert "uploading files (3)" in err
+    assert f"reading {site / 'index.html'}" in err
+    assert "writing s3://" in err
+    assert (
+        "index.html etag index.html-etag modified 2026-12-07T16:52:29Z changed" in err
+    )
     assert "preparing web ACL" in err
     assert "calling CreateWebACL" in err
     assert "finished CreateWebACL" in err
@@ -805,6 +819,12 @@ def test_deploy_progress_names_steps_without_secrets(
     assert "updating CloudFront distribution" in again
     assert "calling GetDistribution" in again
     assert "waiting for invalidation" in again
+    assert "creating invalidation /*" in again
+    assert "invalidation INV1 created for /*" in again
+    assert (
+        "index.html etag index.html-etag modified 2026-12-07T16:52:29Z unchanged"
+        in again
+    )
     assert "calling TagResource" not in again
     assert "calling CreateInvalidation" in again
     assert "finished CreateInvalidation" in again

@@ -805,7 +805,12 @@ def _redeploy(
     if method != "POST":
         return _missing()
     user_id, username, token = _session(store, headers)
-    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    try:
+        fields, files = _form_values(body, _header(headers, "Content-Type"))
+    except ControlError as exc:
+        if user_id is None:
+            return _html(400, login_page(str(exc)))
+        return _dashboard(400, store, user_id, username, token, str(exc))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
             return _html(403, login_page(CSRF_EXPIRED))
@@ -829,10 +834,11 @@ def _redeploy(
     if not _deploy_gate.acquire(blocking=False):
         return _dashboard(409, store, user_id, username, token, BUSY)
     refresh = site.source_kind == "git"
+    uploaded = files if site.source_kind == "upload" else []
     job_id = _start_job(
         user_id,
-        lambda current, site_id=site.id, pull=refresh: _run_deploy(
-            store, user_id, site_id, current, pull
+        lambda current, site_id=site.id, pull=refresh, uploaded=uploaded: _run_deploy(
+            store, user_id, site_id, current, pull, uploaded
         ),
     )
     return _redirect(f"/jobs/{job_id}")
@@ -941,6 +947,7 @@ def _run_deploy(
     site_id: int,
     job_id: str,
     refresh: bool,
+    uploaded: list[tuple[str, bytes]] | None = None,
 ) -> None:
     def record(line: str) -> None:
         _record_progress(job_id, line)
@@ -961,6 +968,9 @@ def _run_deploy(
     folder = Path(target)
     hidden = (secrets[0], secrets[1])
     try:
+        if uploaded and site.source_kind == "upload":
+            replace_saved_upload(folder, uploaded)
+            deploy.report(f"replaced saved site files ({len(uploaded)})", record)
         deploy.report("starting deploy", record)
         role_name = _role_name(secrets[0])
         if role_name:
@@ -1066,6 +1076,25 @@ def _require_job(user_id: int, job_id: str) -> Job:
     if job is None:
         raise ControlError("Deploy status is not available.")
     return job
+
+
+def replace_saved_upload(folder: Path, files: list[tuple[str, bytes]]) -> None:
+    """Replace an uploaded site and keep the CloudEase state files."""
+    preserved: dict[str, bytes] = {}
+    for name in _SKIP_UPLOAD:
+        path = folder / name
+        if path.is_file():
+            preserved[name] = path.read_bytes()
+    for child in list(folder.iterdir()):
+        if child.name in preserved:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    write_upload(files, folder)
+    for name, data in preserved.items():
+        (folder / name).write_bytes(data)
 
 
 def write_upload(files: list[tuple[str, bytes]], root: Path) -> str:
@@ -1396,38 +1425,42 @@ Connect AWS again to launch a new stack.</p>
 
 _UPLOAD_SCRIPT = """
 <script>
-document.getElementById("deploy").addEventListener("submit", function (event) {
-  var form = event.currentTarget;
-  var input = form.querySelector('input[type="file"]');
-  if (!input || !input.files || !input.files.length) return;
-  event.preventDefault();
-  var data = new FormData();
-  for (var i = 0; i < form.elements.length; i++) {
-    var field = form.elements[i];
-    if (!field.name || field.type === "file" || field.type === "submit") continue;
-    data.append(field.name, field.value);
-  }
-  for (var j = 0; j < input.files.length; j++) {
-    var file = input.files[j];
-    data.append(input.name, file, file.webkitRelativePath || file.name);
-  }
-  fetch(form.action, {
-    method: "POST",
-    body: data,
-    credentials: "same-origin",
-    redirect: "follow"
-  }).then(function (response) {
-    if (response.redirected) {
-      window.location = response.url;
-      return;
+var uploadForms = document.querySelectorAll("form");
+for (var f = 0; f < uploadForms.length; f++) {
+  if (!uploadForms[f].querySelector('input[type="file"]')) continue;
+  uploadForms[f].addEventListener("submit", function (event) {
+    var form = event.currentTarget;
+    var input = form.querySelector('input[type="file"]');
+    if (!input || !input.files || !input.files.length) return;
+    event.preventDefault();
+    var data = new FormData();
+    for (var i = 0; i < form.elements.length; i++) {
+      var field = form.elements[i];
+      if (!field.name || field.type === "file" || field.type === "submit") continue;
+      data.append(field.name, field.value);
     }
-    response.text().then(function (html) {
-      document.open();
-      document.write(html);
-      document.close();
+    for (var j = 0; j < input.files.length; j++) {
+      var file = input.files[j];
+      data.append(input.name, file, file.webkitRelativePath || file.name);
+    }
+    fetch(form.action, {
+      method: "POST",
+      body: data,
+      credentials: "same-origin",
+      redirect: "follow"
+    }).then(function (response) {
+      if (response.redirected) {
+        window.location = response.url;
+        return;
+      }
+      response.text().then(function (html) {
+        document.open();
+        document.write(html);
+        document.close();
+      });
     });
   });
-});
+}
 </script>
 """
 
@@ -1461,13 +1494,23 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             link = html.escape(site.url)
         else:
             link = "Not deployed yet"
+        folder_field = ""
+        form_enctype = ""
+        if site.source_kind == "upload":
+            form_enctype = ' enctype="multipart/form-data"'
+            folder_field = (
+                "<p><label>Updated folder "
+                '<input type="file" name="files" webkitdirectory multiple>'
+                "</label></p>"
+            )
         items.append(
             f"""<li id="site-{site.id}">
 <span class="name">{html.escape(site.name)}</span>
 {link}
-<form method="post" action="/redeploy">
+<form method="post" action="/redeploy"{form_enctype}>
 {csrf_input(token)}
 <input type="hidden" name="site_id" value="{site.id}">
+{folder_field}
 <p><button type="submit">Redeploy</button></p>
 </form>
 <form method="post" action="/destroy">
@@ -1518,12 +1561,18 @@ def _job_page(job: Job) -> str:
     message = ""
     if job.message:
         message = f'<p id="message">{html.escape(job.message)}</p>'
+    with _jobs_lock:
+        lines = list(job.lines)
+    log = ""
+    if lines:
+        log = f'<pre id="log">{html.escape(chr(10).join(lines))}</pre>'
     return _page(
         "Deploy",
         f"""{refresh}
 <p id="job">{html.escape(job.status)}</p>
 {url}
 {message}
+{log}
 <p><a href="/">Sites</a></p>
 """,
     )

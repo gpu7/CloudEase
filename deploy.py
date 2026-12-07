@@ -385,7 +385,35 @@ def ensure_bucket(s3, bucket: str | None, region: str) -> str:
     raise DeployError("Could not allocate a unique S3 bucket name.")
 
 
-def _upload_one(s3, bucket: str, path: Path, key: str) -> None:
+def _object_stamp(s3, bucket: str, key: str) -> tuple[str, str] | None:
+    try:
+        found = s3.head_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        missing = _error_code(exc) in {"404", "NoSuchKey", "NotFound"}
+        if missing or _status_code(exc) == 404:
+            return None
+        raise
+    etag = str(found.get("ETag", "")).strip('"')
+    modified = found.get("LastModified")
+    if isinstance(modified, datetime):
+        if modified.tzinfo is None:
+            modified = modified.replace(tzinfo=UTC)
+        stamp = modified.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        stamp = str(modified or "")
+    return etag, stamp
+
+
+def _upload_one(
+    s3,
+    bucket: str,
+    path: Path,
+    key: str,
+    progress: Callable[[str], None] | None = None,
+) -> None:
+    report(f"reading {path}", progress)
+    report(f"writing s3://{bucket}/{key}", progress)
+    before = _object_stamp(s3, bucket, key)
     s3.upload_file(
         str(path),
         bucket,
@@ -395,16 +423,30 @@ def _upload_one(s3, bucket: str, path: Path, key: str) -> None:
             "CacheControl": cache_control(path),
         },
     )
+    after = _object_stamp(s3, bucket, key)
+    if after is None:
+        raise DeployError(f"Uploaded {key} was not found in {bucket}.")
+    changed = "changed" if before is None or before[0] != after[0] else "unchanged"
+    report(
+        f"wrote s3://{bucket}/{key} etag {after[0]} modified {after[1]} {changed}",
+        progress,
+    )
     print(f"uploaded {key}", file=sys.stderr)
 
 
-def upload_files(s3, bucket: str, files: list[tuple[Path, str]]) -> None:
+def upload_files(
+    s3,
+    bucket: str,
+    files: list[tuple[Path, str]],
+    progress: Callable[[str], None] | None = None,
+) -> None:
     if not files:
         return
     workers = min(UPLOAD_WORKERS, len(files))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_upload_one, s3, bucket, path, key) for path, key in files
+            pool.submit(_upload_one, s3, bucket, path, key, progress)
+            for path, key in files
         ]
         for future in futures:
             future.result()
@@ -943,6 +985,7 @@ def invalidate_and_wait(
     now=time.monotonic,
     progress: Callable[[str], None] | None = None,
 ) -> None:
+    report("creating invalidation /*", progress)
     created = aws_call(
         "CreateInvalidation",
         lambda: cloudfront.create_invalidation(
@@ -955,6 +998,7 @@ def invalidate_and_wait(
         progress,
     )
     invalidation_id = created["Invalidation"]["Id"]
+    report(f"invalidation {invalidation_id} created for /*", progress)
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     report("waiting for invalidation", progress)
     while True:
@@ -1103,7 +1147,7 @@ def _deploy_locked(
     save_state(root, state)
 
     report(f"uploading files ({len(files)})", progress)
-    upload_files(s3, bucket, files)
+    upload_files(s3, bucket, files, progress)
     if saved_bucket:
         prune_stale_objects(s3, bucket, {key for _path, key in files})
 

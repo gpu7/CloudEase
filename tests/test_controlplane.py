@@ -1046,6 +1046,121 @@ def test_redeploy_and_destroy_use_the_saved_role(
     assert store.list_hosted_sites(user_id) == []
 
 
+def test_redeploy_folder_replaces_the_saved_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        seen["index"] = (folder / "index.html").read_bytes()
+        seen["state"] = (folder / ".cloudease.json").read_text()
+        seen["old"] = (folder / "old.js").exists()
+        seen["kwargs"] = kwargs
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"old", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    site = store.list_hosted_sites(user_id)[0]
+    folder = Path(site.folder)
+    (folder / ".cloudease.json").write_text('{"bucket": "cloudease-test"}\n')
+    (folder / "old.js").write_text("stale", encoding="utf-8")
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    item = page.split(f'id="site-{site.id}"', 1)[1].split("</li>", 1)[0]
+    assert "webkitdirectory" in item
+    assert 'action="/redeploy"' in item
+
+    body, headers = _upload(
+        token, "docs/index.html", b"new text", {"site_id": str(site.id)}
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert "replaced saved site files (1)" in page
+    assert seen["index"] == b"new text"
+    assert seen["state"] == '{"bucket": "cloudease-test"}\n'
+    assert seen["old"] is False
+    assert seen["kwargs"]["role_arn"] == ROLE
+
+    (folder / "index.html").write_bytes(b"kept")
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": str(site.id)}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert seen["index"] == b"kept"
+
+
+def test_git_redeploy_ignores_an_attached_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_refresh(folder: Path, url: str) -> None:
+        seen["refresh"] = (folder, url)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        seen["index"] = (folder / "index.html").read_bytes()
+        return SITE_URL
+
+    monkeypatch.setattr(controlplane, "refresh_source", fake_refresh)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    root = controlplane.sites_root_for(store) / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "index.html").write_bytes(b"from-git")
+    site_id = store.add_hosted_site(
+        user_id,
+        "repo",
+        "git",
+        "https://github.com/gpu7/CloudEase.git",
+        str(root),
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    item = page.split(f'id="site-{site_id}"', 1)[1].split("</li>", 1)[0]
+    assert "webkitdirectory" not in item
+
+    body, headers = _upload(
+        token, "docs/index.html", b"from-laptop", {"site_id": str(site_id)}
+    )
+    headers.update(_cookie(token))
+    status, _page, _response_headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 303
+    assert seen["index"] == b"from-git"
+    assert Path(seen["refresh"][0]).resolve() == root.resolve()
+    assert seen["refresh"][1] == "https://github.com/gpu7/CloudEase.git"
+
+
 def test_checkout_uses_the_public_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
