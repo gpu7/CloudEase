@@ -590,6 +590,7 @@ def test_hosted_deploy_logs_progress_without_secrets(
         assert kwargs["waf"] is True
         assert kwargs["role_arn"] == ROLE
         assert kwargs["external_id"] == EXTERNAL
+        assert kwargs["domain"] is None
         assert callable(kwargs["progress"])
         return SITE_URL
 
@@ -623,6 +624,113 @@ def test_hosted_deploy_logs_progress_without_secrets(
         assert ROLE not in text
         assert EXTERNAL not in text
     assert progress.split("\n", 1)[0] == location.rsplit("/", 1)[-1]
+
+
+def test_hosted_deploy_stores_a_custom_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+    seen: list[object] = []
+    certificate = "arn:aws:acm:us-east-1:123456789012:certificate/cert-1"
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        seen.append(kwargs["domain"])
+        if kwargs["domain"] is not None:
+            deploy.save_state(
+                folder,
+                {
+                    "domain": "www.example.com",
+                    "certificate_arn": certificate,
+                    "validation_name": "_abc.www.example.com.",
+                    "validation_value": "_xyz.acm-validations.aws.",
+                    "region": "us-east-1",
+                },
+            )
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(
+        token,
+        "docs/index.html",
+        b"<h1>Hi</h1>",
+        {"name": "docs", "domain": "www.example.com"},
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    location = _location(response_headers)
+    status, page, job_headers = controlplane.control_request(
+        "GET", location, b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert seen == ["www.example.com"]
+    progress = _progress_text(job_headers)
+    assert certificate not in progress
+    assert certificate not in capsys.readouterr().err
+    saved = store.list_hosted_sites(user_id)[0]
+    assert saved.domain == "www.example.com"
+    assert saved.certificate_arn == certificate
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    value = page.split('name="domain" value="', 1)[1].split('"', 1)[0]
+    assert value == "www.example.com"
+    block = html.unescape(
+        page.split(f'id="dns-{saved.id}">', 1)[1].split("</pre>", 1)[0]
+    )
+    assert block == deploy.dns_checklist(
+        "www.example.com",
+        SITE_URL.removeprefix("https://"),
+        "_abc.www.example.com.",
+        "_xyz.acm-validations.aws.",
+    )
+
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": str(saved.id)}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    assert seen == ["www.example.com", None]
+    kept = store.list_hosted_sites(user_id)[0]
+    assert kept.domain == "www.example.com"
+    assert kept.certificate_arn == certificate
+
+
+def test_hosted_deploy_rejects_a_bad_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    monkeypatch.setattr(deploy, "deploy", lambda *_args, **_kwargs: SITE_URL)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(
+        token, "docs/index.html", b"<h1>Hi</h1>", {"domain": "not a host"}
+    )
+    headers.update(_cookie(token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 400
+    assert "hostname" in page
 
 
 def test_hosted_deploy_error_log_redacts_secrets(

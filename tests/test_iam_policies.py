@@ -89,6 +89,10 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
         by_sid["CloudFrontCreate"]
     )
     assert by_sid["CertificateRequest"]["Resource"] == "*"
+    assert _actions(by_sid["CertificateRequest"]) == {
+        "acm:RequestCertificate",
+        "acm:AddTagsToCertificate",
+    }
     assert by_sid["CertificateList"]["Resource"] == "*"
     assert by_sid["CallerIdentity"]["Resource"] == "*"
     deploy_actions: set[str] = set()
@@ -173,6 +177,8 @@ def test_teardown_stays_a_separate_scoped_policy() -> None:
     assert "${aws:PrincipalAccount}" not in text
     assert "111111111111" not in text
     assert "cloudfront:DeleteDistribution" not in deploy_text
+    assert "acm:AddTagsToCertificate" in deploy_text
+    assert "acm:AddTagsToCertificate" not in text
     by_sid = {item["Sid"]: item for item in policy["Statement"]}
     assert _actions(by_sid["S3Teardown"]) == {
         "s3:ListBucket",

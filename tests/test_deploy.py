@@ -1807,9 +1807,14 @@ def test_domain_requests_certificate_and_sets_alias(
     site = _site(tmp_path)
     (site / ".cloudease.json").unlink()
     session = FakeSession()
+    lines: list[str] = []
 
     url = deploy.deploy(
-        site, session=session, sleep=lambda _seconds: None, domain="example.com"
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        domain="example.com",
+        progress=lines.append,
     )
 
     requested = session.acm.requested[0]
@@ -1836,7 +1841,21 @@ def test_domain_requests_certificate_and_sets_alias(
     assert state["validation_value"] == "_xyz.acm-validations.aws."
     err = capsys.readouterr().err
     assert "You must control DNS for example.com." in err
-    assert "CNAME  _abc.example.com.  _xyz.acm-validations.aws." in err
+    assert "CNAME _abc.example.com. _xyz.acm-validations.aws." in err
+    phrases = [
+        "requesting certificate",
+        "waiting for certificate",
+        "CNAME _abc.example.com. _xyz.acm-validations.aws.",
+        "certificate example.com status ISSUED",
+        "attaching domain",
+    ]
+    positions = []
+    for phrase in phrases:
+        found = [index for index, line in enumerate(lines) if line.endswith(phrase)]
+        assert found
+        positions.append(found[0])
+    assert positions == sorted(positions)
+    assert all("certificate/cert-" not in line for line in lines)
 
 
 def test_domain_reuses_certificate(tmp_path: Path) -> None:
