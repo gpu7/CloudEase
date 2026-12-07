@@ -630,7 +630,12 @@ def _find_certificate(acm, domain: str) -> str | None:
             return issued or pending
 
 
-def ensure_certificate(acm, state: dict[str, str], domain: str) -> str:
+def ensure_certificate(
+    acm,
+    state: dict[str, str],
+    domain: str,
+    progress: Callable[[str], None] | None = None,
+) -> str:
     saved_domain = state.get("domain")
     if saved_domain and saved_domain != domain:
         raise DeployError(
@@ -646,11 +651,14 @@ def ensure_certificate(acm, state: dict[str, str], domain: str) -> str:
                 f"Saved certificate is for {cert_domain}, not {domain}. "
                 "Delete .cloudease.json in the site folder to start over."
             )
+        report("reusing certificate", progress)
         return certificate_arn
     found = _find_certificate(acm, domain)
     if found:
         state.pop("certificate_requested", None)
+        report("reusing certificate", progress)
         return found
+    report("requesting certificate", progress)
     created = acm.request_certificate(
         DomainName=domain,
         ValidationMethod="DNS",
@@ -672,14 +680,18 @@ def _validation_cnames(certificate: dict) -> list[tuple[str, str]]:
     return records
 
 
-def _print_validation_records(domain: str, records: list[tuple[str, str]]) -> None:
-    print(f"You must control DNS for {domain}.", file=sys.stderr)
-    print(
+def _print_validation_records(
+    domain: str,
+    records: list[tuple[str, str]],
+    progress: Callable[[str], None] | None = None,
+) -> None:
+    report(f"You must control DNS for {domain}.", progress)
+    report(
         "Add this CNAME and leave it in place so ACM can renew the certificate:",
-        file=sys.stderr,
+        progress,
     )
     for name, value in records:
-        print(f"CNAME  {name}  {value}", file=sys.stderr)
+        report(f"CNAME {name} {value}", progress)
 
 
 def wait_for_certificate(
@@ -688,17 +700,19 @@ def wait_for_certificate(
     domain: str,
     sleep=time.sleep,
     now=time.monotonic,
+    progress: Callable[[str], None] | None = None,
 ) -> list[tuple[str, str]]:
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     printed = False
+    report("waiting for certificate", progress)
     while True:
         certificate = _saved_certificate(acm, certificate_arn)
         records = _validation_cnames(certificate)
         if records and not printed:
-            _print_validation_records(domain, records)
+            _print_validation_records(domain, records, progress)
             printed = True
         status = str(certificate.get("Status", ""))
-        print(f"certificate {domain} status {status}", file=sys.stderr)
+        report(f"certificate {domain} status {status}", progress)
         if status == "ISSUED":
             return records
         if status in _CERTIFICATE_FAILURES:
@@ -1225,12 +1239,17 @@ def _deploy_locked(
     if domain:
         # CloudFront alternate domains require the certificate to live in us-east-1.
         acm = aws_client(session, "acm", "us-east-1")
-        certificate_arn = ensure_certificate(acm, state, domain)
+        certificate_arn = ensure_certificate(acm, state, domain, progress)
         state["domain"] = domain
         state["certificate_arn"] = certificate_arn
         save_state(root, state)
         records = wait_for_certificate(
-            acm, certificate_arn, domain, sleep=sleep, now=now
+            acm,
+            certificate_arn,
+            domain,
+            sleep=sleep,
+            now=now,
+            progress=progress,
         )
         if records:
             state["validation_name"], state["validation_value"] = records[0]
@@ -1244,6 +1263,8 @@ def _deploy_locked(
         save_state(root, state)
         web_acl_arn = state["web_acl_arn"]
 
+    if domain and certificate_arn:
+        report("attaching domain", progress)
     if state.get("distribution_id"):
         report("updating CloudFront distribution", progress)
     else:

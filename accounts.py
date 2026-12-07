@@ -81,6 +81,8 @@ class HostedSite:
     folder: str
     url: str
     created_at: str
+    domain: str = ""
+    certificate_arn: str = ""
 
 
 def session_hours() -> int:
@@ -268,7 +270,9 @@ class AccountStore:
                     source TEXT NOT NULL,
                     folder TEXT NOT NULL,
                     url TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    certificate_arn TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -651,7 +655,8 @@ class AccountStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, name, source_kind, source, folder, url, created_at
+                SELECT id, name, source_kind, source, folder, url, created_at,
+                       domain, certificate_arn
                 FROM hosted_sites
                 WHERE user_id = ?
                 ORDER BY id DESC
@@ -664,7 +669,8 @@ class AccountStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, name, source_kind, source, folder, url, created_at
+                SELECT id, name, source_kind, source, folder, url, created_at,
+                       domain, certificate_arn
                 FROM hosted_sites
                 WHERE user_id = ? AND id = ?
                 """,
@@ -683,6 +689,19 @@ class AccountStore:
                 WHERE user_id = ? AND id = ?
                 """,
                 (url, user_id, site_id),
+            )
+
+    def set_hosted_site_certificate(
+        self, user_id: int, site_id: int, domain: str, certificate_arn: str
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE hosted_sites
+                SET domain = ?, certificate_arn = ?
+                WHERE user_id = ? AND id = ?
+                """,
+                (domain, certificate_arn, user_id, site_id),
             )
 
     def delete_hosted_site(self, user_id: int, site_id: int) -> None:
@@ -716,10 +735,24 @@ class AccountStore:
                 source TEXT NOT NULL,
                 folder TEXT NOT NULL,
                 url TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                domain TEXT NOT NULL DEFAULT '',
+                certificate_arn TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        hosted_columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(hosted_sites)")
+        }
+        hosted_additions = (
+            ("domain", "TEXT NOT NULL DEFAULT ''"),
+            ("certificate_arn", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, declaration in hosted_additions:
+            if name not in hosted_columns:
+                conn.execute(
+                    f"ALTER TABLE hosted_sites ADD COLUMN {name} {declaration}"
+                )
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(deploys)")}
         additions = (
             ("folder", "TEXT NOT NULL DEFAULT ''"),
@@ -950,6 +983,8 @@ def _hosted_site(row: sqlite3.Row) -> HostedSite:
         str(row["folder"]),
         str(row["url"]),
         str(row["created_at"]),
+        str(row["domain"]),
+        str(row["certificate_arn"]),
     )
 
 

@@ -148,7 +148,10 @@
                 {
                   "Sid": "CertificateRequest",
                   "Effect": "Allow",
-                  "Action": "acm:RequestCertificate",
+                  "Action": [
+                    "acm:RequestCertificate",
+                    "acm:AddTagsToCertificate"
+                  ],
                   "Resource": "*",
                   "Condition": {
                     "StringEquals": {

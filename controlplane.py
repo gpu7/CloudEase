@@ -36,6 +36,7 @@ from accounts import (
     PLAN_OVERRIDE_DENIED,
     AccountError,
     AccountStore,
+    HostedSite,
     clear_cookie_header,
     cookie_token,
     csrf_input,
@@ -775,6 +776,10 @@ def _deploy(
             token,
             "Upload a folder or paste a Git URL.",
         )
+    try:
+        domain = _optional_domain(fields.get("domain", ""))
+    except deploy.DeployError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
     if store.connection_secrets(user_id) is None:
         return _dashboard(
             400,
@@ -793,8 +798,8 @@ def _deploy(
         )
         job_id = _start_job(
             user_id,
-            lambda current, site=site_id: _run_deploy(
-                store, user_id, site, current, False
+            lambda current, site=site_id, chosen=domain: _run_deploy(
+                store, user_id, site, current, False, domain=chosen
             ),
         )
         release = False
@@ -832,6 +837,10 @@ def _redeploy(
     site = _owned_site(store, user_id, fields)
     if site is None:
         return _dashboard(400, store, user_id, username, token, "Site was not found.")
+    try:
+        domain = _optional_domain(fields.get("domain", ""))
+    except deploy.DeployError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
     if store.connection_secrets(user_id) is None:
         return _dashboard(
             400,
@@ -847,8 +856,8 @@ def _redeploy(
     uploaded = files if site.source_kind == "upload" else []
     job_id = _start_job(
         user_id,
-        lambda current, site_id=site.id, pull=refresh, uploaded=uploaded: _run_deploy(
-            store, user_id, site_id, current, pull, uploaded
+        lambda current, site_id=site.id, pull=refresh, uploaded=uploaded, chosen=domain: (
+            _run_deploy(store, user_id, site_id, current, pull, uploaded, domain=chosen)
         ),
     )
     return _redirect(f"/jobs/{job_id}")
@@ -958,6 +967,7 @@ def _run_deploy(
     job_id: str,
     refresh: bool,
     uploaded: list[tuple[str, bytes]] | None = None,
+    domain: str | None = None,
 ) -> None:
     def record(line: str) -> None:
         _record_progress(job_id, line)
@@ -997,6 +1007,7 @@ def _run_deploy(
             secrets[1],
             waf=True,
             progress=record,
+            domain=domain,
         )
     except deploy.DeployError as exc:
         _error_job(job_id, str(exc), log=deploy.public_failure(exc, *hidden))
@@ -1008,7 +1019,14 @@ def _run_deploy(
         reason = deploy.public_failure(exc, *hidden)
         _error_job(job_id, reason, log=reason)
         return
+    saved = deploy.load_state(folder)
     store.set_hosted_site_url(user_id, site_id, url)
+    store.set_hosted_site_certificate(
+        user_id,
+        site_id,
+        saved.get("domain", ""),
+        saved.get("certificate_arn", ""),
+    )
     deploy.report("done", record)
     _finish_job(job_id, "done", url, "")
 
@@ -1406,6 +1424,13 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
     return "".join(parts)
 
 
+def _optional_domain(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    return deploy.normalize_domain(text)
+
+
 def _role_name(role_arn: str) -> str:
     """Last path segment of a role ARN, when it is a normal IAM name."""
     name = role_arn.rsplit("/", 1)[-1]
@@ -1501,10 +1526,30 @@ def _deploy_form(token: str) -> str:
 CSS, JavaScript, and images.
 If you also paste a Git URL, the folder is deployed.</p>
 <p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
+<p><label>Domain <input name="domain" autocomplete="off"></label></p>
 <p><button type="submit">Deploy</button></p>
 </form>
 {_UPLOAD_SCRIPT}
 """
+
+
+def _site_dns(store: AccountStore, site: HostedSite) -> str:
+    """Validation and site DNS records for a saved custom domain."""
+    if not site.domain:
+        return ""
+    base = os.path.realpath(sites_root_for(store))
+    target = os.path.realpath(site.folder)
+    name = ""
+    value = ""
+    if target.startswith(base + os.sep):
+        state = deploy.load_state(Path(target))
+        name = state.get("validation_name", "")
+        value = state.get("validation_value", "")
+    host = ""
+    if site.url.startswith("https://") and " " not in site.url:
+        host = site.url.removeprefix("https://")
+    checklist = deploy.dns_checklist(site.domain, host, name, value)
+    return f'<pre id="dns-{site.id}">{html.escape(checklist)}</pre>'
 
 
 def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
@@ -1523,6 +1568,12 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             link = "Not deployed yet"
         folder_field = ""
         form_enctype = ""
+        domain_value = html.escape(site.domain, quote=True)
+        domain_field = (
+            "<p><label>Domain "
+            f'<input name="domain" value="{domain_value}" autocomplete="off">'
+            "</label></p>"
+        )
         if site.source_kind == "upload":
             form_enctype = ' enctype="multipart/form-data"'
             folder_field = (
@@ -1534,10 +1585,12 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             f"""<li id="site-{site.id}">
 <span class="name">{html.escape(site.name)}</span>
 {link}
+{_site_dns(store, site)}
 <form method="post" action="/redeploy"{form_enctype}>
 {csrf_input(token)}
 <input type="hidden" name="site_id" value="{site.id}">
 {folder_field}
+{domain_field}
 <p><button type="submit">Redeploy</button></p>
 </form>
 <form method="post" action="/destroy">
