@@ -45,7 +45,8 @@
         "cloudfront:GetDistributionConfig",
         "cloudfront:UpdateDistribution",
         "cloudfront:CreateInvalidation",
-        "cloudfront:GetInvalidation"
+        "cloudfront:GetInvalidation",
+        "cloudfront:TagResource"
       ],
       "Resource": "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*",
       "Condition": {

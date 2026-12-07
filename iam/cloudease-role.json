@@ -89,7 +89,8 @@
                     "cloudfront:GetDistributionConfig",
                     "cloudfront:UpdateDistribution",
                     "cloudfront:CreateInvalidation",
-                    "cloudfront:GetInvalidation"
+                    "cloudfront:GetInvalidation",
+                    "cloudfront:TagResource"
                   ],
                   "Resource": {
                     "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:distribution/*"

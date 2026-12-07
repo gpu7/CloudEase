@@ -160,7 +160,7 @@ class FakeCloudFront:
         self.updates: list[tuple[str, str, dict]] = []
         self.deleted: list[tuple[str, str]] = []
         self.deleted_oacs: list[tuple[str, str]] = []
-        self.distribution_tags: list[dict | None] = []
+        self.distribution_tags: list[tuple[str, dict]] = []
         self._seq = 0
 
     def create_origin_access_control(self, OriginAccessControlConfig: dict) -> dict:
@@ -184,10 +184,7 @@ class FakeCloudFront:
         self.deleted_oacs.append((Id, IfMatch))
         del self.oacs[Id]
 
-    def create_distribution(
-        self, DistributionConfig: dict, Tags: dict | None = None
-    ) -> dict:
-        self.distribution_tags.append(Tags)
+    def create_distribution(self, DistributionConfig: dict) -> dict:
         self._seq += 1
         dist_id = f"E{self._seq}"
         domain = f"d{self._seq}.cloudfront.net"
@@ -200,6 +197,9 @@ class FakeCloudFront:
         return {
             "Distribution": {"Id": dist_id, "DomainName": domain, "Status": "Deployed"}
         }
+
+    def tag_resource(self, Resource: str, Tags: dict) -> None:
+        self.distribution_tags.append((Resource, Tags))
 
     def get_distribution(self, Id: str) -> dict:
         if Id not in self.distributions:
@@ -779,6 +779,8 @@ def test_deploy_progress_names_steps_without_secrets(
     assert "creating CloudFront distribution" in err
     assert "calling CreateDistribution" in err
     assert "finished CreateDistribution" in err
+    assert "calling TagResource" in err
+    assert "finished TagResource" in err
     assert "calling PutBucketPolicy" in err
     assert "finished PutBucketPolicy" in err
     assert "waiting for distribution status" in err
@@ -803,6 +805,7 @@ def test_deploy_progress_names_steps_without_secrets(
     assert "updating CloudFront distribution" in again
     assert "calling GetDistribution" in again
     assert "waiting for invalidation" in again
+    assert "calling TagResource" not in again
     assert "calling CreateInvalidation" in again
     assert "finished CreateInvalidation" in again
     assert "calling GetInvalidation" in again
@@ -970,16 +973,22 @@ def test_deploy_creates_stack(tmp_path: Path) -> None:
         "PutBucketTagging",
         {"Bucket": bucket, "Tagging": session.s3.tags[0][1]},
     )
-    assert session.cloudfront.distribution_tags == [
-        {"Items": [{"Key": "cloudease", "Value": "true"}]}
+    tagged = session.cloudfront.distribution_tags
+    assert tagged == [
+        (
+            f"arn:aws:cloudfront::123456789012:distribution/{dist['Id']}",
+            {"Items": [{"Key": "cloudease", "Value": "true"}]},
+        )
     ]
     _assert_api_shape(
         "cloudfront",
         "CreateDistribution",
-        {
-            "DistributionConfig": dist["Config"],
-            "Tags": session.cloudfront.distribution_tags[0],
-        },
+        {"DistributionConfig": dist["Config"]},
+    )
+    _assert_api_shape(
+        "cloudfront",
+        "TagResource",
+        {"Resource": tagged[0][0], "Tags": tagged[0][1]},
     )
     assert session.waf.created[0]["Tags"] == [{"Key": "cloudease", "Value": "true"}]
 
