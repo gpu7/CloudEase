@@ -1019,25 +1019,41 @@ def _run_destroy(
     site_id: int,
     job_id: str,
 ) -> None:
+    def record(line: str) -> None:
+        _record_progress(job_id, line)
+
     site = store.get_hosted_site(user_id, site_id)
     secrets = store.connection_secrets(user_id)
     if site is None or secrets is None:
-        _finish_job(job_id, "error", "", "Connect an AWS account before destroying.")
+        _error_job(job_id, "Connect an AWS account before destroying.")
         return
     base = os.path.realpath(sites_root_for(store))
     target = os.path.realpath(site.folder)
     if not target.startswith(base + os.sep):
-        _finish_job(job_id, "error", "", "Saved site folder is not available.")
+        _error_job(job_id, "Saved site folder is not available.")
         return
+    hidden = (secrets[0], secrets[1])
     try:
+        deploy.report("starting destroy", record)
+        role_name = _role_name(secrets[0])
+        if role_name:
+            deploy.report(f"using role {role_name}", record)
         _with_operator(
             deploy.destroy,
             Path(target),
             secrets[0],
             secrets[1],
+            progress=record,
         )
-    except (deploy.DeployError, ControlError) as exc:
-        _finish_job(job_id, "error", "", str(exc))
+    except (
+        deploy.DeployError,
+        ControlError,
+        BotoCoreError,
+        ClientError,
+        OSError,
+    ) as exc:
+        reason = deploy.public_failure(exc, *hidden)
+        _error_job(job_id, reason, log=reason)
         return
     store.delete_hosted_site(user_id, site_id)
     if target.startswith(base + os.sep):
@@ -1045,6 +1061,7 @@ def _run_destroy(
         parent = os.path.dirname(target)
         if parent.startswith(base + os.sep) and not os.listdir(parent):
             os.rmdir(parent)
+    deploy.report("done", record)
     _finish_job(job_id, "done", "", "Destroyed.")
 
 

@@ -2526,8 +2526,14 @@ def test_destroy_removes_the_stack(
     dist_id = state["distribution_id"]
     oac_id = state["oac_id"]
     capsys.readouterr()
+    lines: list[str] = []
 
-    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+    deploy.destroy(
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        progress=lines.append,
+    )
 
     update_id, update_etag, config = session.cloudfront.updates[-1]
     assert update_id == dist_id
@@ -2548,10 +2554,27 @@ def test_destroy_removes_the_stack(
     assert bucket not in session.s3.buckets
     assert not (site / ".cloudease.json").exists()
     assert (site / "index.html").is_file()
-    assert (
-        capsys.readouterr().out.strip()
-        == f"Removed the deployment for {site.resolve()}."
-    )
+    captured = capsys.readouterr()
+    assert captured.out.strip() == f"Removed the deployment for {site.resolve()}."
+    phrases = [
+        "waiting for distribution status",
+        "disabling distribution",
+        "waiting for distribution disabled",
+        "deleting distribution",
+        "deleting web ACL",
+        "emptying and deleting bucket",
+    ]
+    positions = []
+    for phrase in phrases:
+        found = [index for index, line in enumerate(lines) if line.endswith(phrase)]
+        assert found
+        positions.append(found[0])
+        assert re.search(
+            rf"^\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}Z {re.escape(phrase)}$",
+            captured.err,
+            re.MULTILINE,
+        )
+    assert positions == sorted(positions)
     _assert_api_shape(
         "cloudfront",
         "UpdateDistribution",
@@ -2644,10 +2667,19 @@ def test_destroy_skips_disable_when_the_distribution_is_off(tmp_path: Path) -> N
     dist["Config"]["Enabled"] = False
     dist["Config"]["WebACLId"] = ""
     session.cloudfront.updates.clear()
+    lines: list[str] = []
 
-    deploy.destroy(site, session=session, sleep=lambda _seconds: None)
+    deploy.destroy(
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        progress=lines.append,
+    )
 
     assert session.cloudfront.updates == []
+    assert any(line.endswith("deleting distribution") for line in lines)
+    assert not any(line.endswith("disabling distribution") for line in lines)
+    assert not any(line.endswith("waiting for distribution disabled") for line in lines)
     assert session.cloudfront.deleted[0][1] == "etag-1"
     assert not (site / ".cloudease.json").exists()
 
