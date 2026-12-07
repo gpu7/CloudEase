@@ -288,7 +288,7 @@ npx wrangler secret put CLOUDEASE_BOT_USER
 npx wrangler deploy
 ```
 
-`CLOUDEASE_BOT_USER` is the account name, not a password. It does not need to exist yet. The container sees a new secret after that deploy. An old container can keep serving for up to 10 minutes.
+`CLOUDEASE_BOT_USER` is the account name, not a password. It does not need to exist yet. The container sees a new secret after that deploy. An old container can keep serving for up to 10 minutes. If it still returns `The bot user is not available`, the next `/bot` call replaces that container, and the new process creates the account.
 
 Status is the saved site, not a live AWS read. A site response has the id, name, url, domain, whether it is deployed, and the same short monthly estimate as the dashboard. It does not include a certificate ARN or a server path.
 

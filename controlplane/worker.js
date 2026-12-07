@@ -24,6 +24,33 @@ function containerEnvironment(env) {
   return values;
 }
 
+const STALE_BOT_USER = '{"error":"The bot user is not available."}';
+const BOT_RETRY = "X-CloudEase-Bot-Retry";
+
+function secretPresent(value) {
+  return typeof value === "string" && value !== "";
+}
+
+function botSecretsReady(env) {
+  if (!env) {
+    return false;
+  }
+  return (
+    secretPresent(env.CLOUDEASE_BOT_TOKEN) &&
+    secretPresent(env.CLOUDEASE_BOT_USER)
+  );
+}
+
+function isBotPath(url) {
+  let path = "";
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    return false;
+  }
+  return path === "/bot" || path.startsWith("/bot/");
+}
+
 function decodeProgress(encoded) {
   const binary = atob(encoded);
   const bytes = new Uint8Array(binary.length);
@@ -47,7 +74,28 @@ export class ControlPlane extends Container {
   }
 
   async fetch(request) {
+    const response = await this.forward(request);
+    if (!isBotPath(request.url) || request.headers.get(BOT_RETRY) === "1") {
+      return response;
+    }
+    const body = await response.clone().text();
+    if (body !== STALE_BOT_USER || !botSecretsReady(this.env)) {
+      return response;
+    }
+    // The previous image returns this after a valid token when the username
+    // was never registered. Start the current image once; it creates the account.
+    await this.destroy();
+    const headers = new Headers(request.headers);
+    headers.set(BOT_RETRY, "1");
+    return this.fetch(new Request(request, { headers }));
+  }
+
+  async forward(request) {
     const response = await super.fetch(request);
+    return this.logProgress(response);
+  }
+
+  logProgress(response) {
     const encoded = response.headers.get("X-CloudEase-Progress");
     if (!encoded) {
       return response;
