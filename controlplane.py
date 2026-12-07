@@ -162,13 +162,23 @@ def operator_session(progress: Callable[[str], None] | None = None):
     try:
         session = boto3.Session()
         region = session.region_name or "us-east-1"
-        caller = session.client("sts", region_name=region).get_caller_identity()["Arn"]
+
+        def identity() -> str:
+            client = deploy.aws_client(
+                session, "sts", region, config=deploy.CONNECT_CLIENT_CONFIG
+            )
+            return client.get_caller_identity()["Arn"]
+
+        caller = deploy.call_with_backoff("GetCallerIdentity", identity, progress)
         if _caller_is_role(caller, role):
             return session
         deploy.report("assuming role", progress)
         return deploy.assume_role(session, role, None, region)
     except (deploy.DeployError, BotoCoreError, ClientError) as exc:
-        raise ControlError(f"Could not use the deployer role. {exc}") from exc
+        detail = deploy.failure_text(exc)
+        if not isinstance(exc, deploy.CONNECT_ERRORS):
+            deploy.report(detail, progress)
+        raise ControlError(f"Could not use the deployer role. {detail}") from exc
 
 
 def _with_operator(fn, folder: Path, role_arn: str, external_id: str, **extra):

@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 import accounts
 import billing
@@ -1279,6 +1279,47 @@ def test_plan_override_stays_off(
     assert store.plan_for(_user_id(store, token)).status == "trial"
 
 
+def test_operator_session_names_a_connection_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    sleeps: list[float] = []
+    secret = "AKIAIOSFODNN7EXAMPLE"
+
+    class _Sts:
+        def get_caller_identity(self) -> dict[str, str]:
+            raise EndpointConnectionError(
+                endpoint_url="https://sts.us-east-1.amazonaws.com/",
+                error=OSError(f"Name or service not known {secret}"),
+            )
+
+    class _Session:
+        region_name = "us-east-1"
+
+        def client(self, name: str, region_name: str | None = None, config=None):
+            assert name == "sts"
+            assert config is deploy.CONNECT_CLIENT_CONFIG
+            return _Sts()
+
+    monkeypatch.setattr(controlplane.boto3, "Session", _Session)
+    monkeypatch.setattr(deploy.time, "sleep", sleeps.append)
+    with pytest.raises(
+        controlplane.ControlError, match="EndpointConnectionError"
+    ) as caught:
+        controlplane.operator_session()
+    message = str(caught.value)
+    assert message.startswith("Could not use the deployer role. ")
+    assert "OSError" in message
+    assert "during GetCallerIdentity" not in message
+    assert secret not in message
+    assert DEPLOYER not in message
+    assert sleeps == [1, 2, 4]
+    logged = capsys.readouterr().err
+    assert "EndpointConnectionError" in logged
+    assert "during GetCallerIdentity" in logged
+    assert secret not in logged
+
+
 def test_operator_session_is_unused_without_the_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1323,9 +1364,12 @@ def test_hosted_deploy_assumes_the_deployer_before_the_customer(
     class _Session:
         region_name = "us-east-1"
 
-        def client(self, name: str, region_name: str | None = None) -> _Sts:
+        def client(
+            self, name: str, region_name: str | None = None, config=None
+        ) -> _Sts:
             assert name == "sts"
             assert region_name == "us-east-1"
+            assert config is deploy.CONNECT_CLIENT_CONFIG
             return _Sts()
 
     def fake_assume(session, role_arn, external_id, region):
