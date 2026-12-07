@@ -272,7 +272,7 @@ WAF is on for every hosted deploy. The deploy form and each site's redeploy form
 
 Redeploy of an uploaded site publishes the saved copy again. Choose a folder on that site's Redeploy form to replace the saved files first. The saved bucket and distribution stay. A Git site updates with `git pull` and ignores an attached folder.
 
-A hosted deploy writes one progress line per step. Each line starts with a UTC timestamp, for example `2026-12-06T19:53:08Z waiting for distribution status`. An upload line names the local file and the S3 key, then the object ETag and whether that ETag changed. A reused distribution logs `creating invalidation /*`. The lines do not include a role ARN, an external ID, or an access key. The job page shows those lines with running, done, or error. From `controlplane/`, `npx wrangler tail` shows the same lines. A change to this logging needs `npx wrangler deploy` from `controlplane/`.
+A hosted deploy writes one progress line per step. Each line starts with a UTC timestamp, for example `2026-12-06T19:53:08Z waiting for distribution status`. An upload line names the local file and the S3 key, then the object ETag and whether that ETag changed. A reused distribution logs `creating invalidation /*`. The lines do not include a role ARN, an external ID, or an access key. The dashboard shows Connected, Deployed, Deploying, and Error. A running job shows a spinner and refreshes the log every few seconds. The job page still records the status as running, done, or error. From `controlplane/`, `npx wrangler tail` shows the same lines. A change to this logging needs `npx wrangler deploy` from `controlplane/`.
 
 The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentials.
 
