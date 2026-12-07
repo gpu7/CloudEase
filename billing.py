@@ -227,30 +227,66 @@ def _stripe_message(raw: str) -> str:
 def _request(
     method: str, path: str, key: str, body: dict[str, str] | None = None
 ) -> dict:
-    # Join only a fixed /v1/ path onto the Stripe API host.
-    if re.fullmatch(r"/v1/[A-Za-z0-9_/]+", path):
-        data = None
-        headers = {"Authorization": f"Bearer {key}"}
-        if body is not None:
-            data = urllib.parse.urlencode(body).encode()
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-        request = urllib.request.Request(
-            API + path, data=data, headers=headers, method=method
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                payload = response.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
-            message = _stripe_message(detail) or f"Stripe returned HTTP {exc.code}."
-            raise BillingError(message) from exc
-        except urllib.error.URLError as exc:
-            raise BillingError(f"Could not reach Stripe: {exc.reason}") from exc
-        try:
-            parsed = json.loads(payload)
-        except json.JSONDecodeError as exc:
-            raise BillingError("Stripe returned a response that was not JSON.") from exc
-        if not isinstance(parsed, dict):
-            raise BillingError("Stripe returned a response that was not JSON.")
-        return parsed
+    # Only https://api.stripe.com and the four Stripe paths this module calls.
+    url = _stripe_url(method, path)
+    data = None
+    headers = {"Authorization": f"Bearer {key}"}
+    if body is not None:
+        data = urllib.parse.urlencode(body).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        message = _stripe_message(detail) or f"Stripe returned HTTP {exc.code}."
+        raise BillingError(message) from exc
+    except urllib.error.URLError as exc:
+        raise BillingError(f"Could not reach Stripe: {exc.reason}") from exc
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise BillingError("Stripe returned a response that was not JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise BillingError("Stripe returned a response that was not JSON.")
+    return parsed
+
+
+def _stripe_url(method: str, path: str) -> str:
+    """Return one allowlisted Stripe URL, or reject the request."""
+    if method == "POST" and path == "/v1/checkout/sessions":
+        url = f"{API}/v1/checkout/sessions"
+    elif method == "POST" and path == "/v1/billing_portal/sessions":
+        url = f"{API}/v1/billing_portal/sessions"
+    elif method == "GET":
+        url = _stripe_object_url(path)
+    else:
+        raise BillingError("Stripe request path is not valid.")
+    parts = urllib.parse.urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or parts.hostname != "api.stripe.com"
+        or parts.port not in (None, 443)
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+        or parts.path != path
+    ):
+        raise BillingError("Stripe request path is not valid.")
+    return url
+
+
+def _stripe_object_url(path: str) -> str:
+    for prefix, pattern in (
+        ("/v1/checkout/sessions/", r"cs_[A-Za-z0-9_]+"),
+        ("/v1/subscriptions/", r"sub_[A-Za-z0-9_]+"),
+    ):
+        if path.startswith(prefix):
+            object_id = path[len(prefix) :]
+            # The id cannot add another path, query, or host.
+            if re.fullmatch(pattern, object_id):
+                return API + prefix + object_id
+            break
     raise BillingError("Stripe request path is not valid.")
