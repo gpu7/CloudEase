@@ -1126,7 +1126,7 @@ def test_main_resolves_a_relative_folder(
     monkeypatch.chdir(site)
     assert deploy.main(["."]) == 0
     assert seen["folder"] == Path(os.path.realpath(site))
-    assert "https://d111.cloudfront.net" in capsys.readouterr().out
+    assert capsys.readouterr().out.splitlines()[0] == "https://d111.cloudfront.net"
 
 
 def test_main_rejects_a_null_byte_in_the_folder(
