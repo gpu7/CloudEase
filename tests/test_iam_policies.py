@@ -77,6 +77,12 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
     )
     assert by_sid["CloudFrontCreate"]["Resource"] == "*"
     assert "s3:PutBucketTagging" in _actions(by_sid["S3Buckets"])
+    assert _actions(by_sid["S3Objects"]) == {
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload",
+    }
     assert "cloudfront:CreateDistribution" in _actions(by_sid["CloudFrontCreate"])
     assert "cloudfront:TagResource" in _actions(by_sid["CloudFrontDistributions"])
     assert "cloudfront:CreateOriginAccessControl" in _actions(
