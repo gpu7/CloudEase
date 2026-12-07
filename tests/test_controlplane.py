@@ -2200,3 +2200,19 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     names = re.findall(r'"([^"]+)"', listed)
     assert "CLOUDEASE_BOT_TOKEN" in names
     assert "CLOUDEASE_BOT_USER" in names
+
+
+def test_worker_replaces_a_container_that_rejects_the_bot_user() -> None:
+    text = (
+        Path(__file__).resolve().parents[1] / "controlplane" / "worker.js"
+    ).read_text()
+    assert '{"error":"The bot user is not available."}' in text
+    assert "this.destroy()" in text
+    assert 'const BOT_RETRY = "X-CloudEase-Bot-Retry"' in text
+    assert 'headers.set(BOT_RETRY, "1")' in text
+    assert 'request.headers.get(BOT_RETRY) === "1"' in text
+    for line in text.splitlines():
+        if "console.log" not in line:
+            continue
+        assert "CLOUDEASE_BOT_TOKEN" not in line
+        assert "CLOUDEASE_BOT_USER" not in line
