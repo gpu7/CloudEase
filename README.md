@@ -237,7 +237,7 @@ Set these on the container. The Cloudflare script below uploads the ones stored 
 - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for `cloudease-control-plane`. The process uses them to assume `CloudEaseDeployer`. If the process is already that role, it does not assume it again
 - `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
 - `PORT`, set to `8080` by the container image. When `PORT` is set, the app listens on `0.0.0.0`. Without it, `python controlplane.py` listens on `127.0.0.1:8766`
-- `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER`, optional. A Grok bot uses these. Leave either one unset and `/bot` stays off. See below.
+- `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER`. Both are required for a Grok bot. A missing or short token, or a missing username, returns an error that names the setting. See below.
 
 In the image, `CLOUDEASE_CONTROL_DB` is `/var/lib/cloudease/control.sqlite`. A process started without that variable still uses `~/.cloudease/control.sqlite`.
 
@@ -277,7 +277,7 @@ A hosted deploy writes one progress line per step. Each line starts with a UTC t
 
 ### Grok bot
 
-A bot calls the control plane over HTTPS. It does not use the browser cookie. `/bot` stays off until both `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER` are set. The token must be at least 16 characters. The username is one existing account, and every call acts as that account. The request cannot choose a different account.
+A bot calls the control plane over HTTPS. It does not use the browser cookie. Both `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER` are required. The token must be at least 16 characters. If either secret is missing, or the token is shorter than that, the response names the setting to set. The username does not have to be registered first. The control plane creates a trial account for it, and every call acts as that account. An existing account with the same name is reused. The request cannot choose a different account.
 
 Create a token, then store both values from `controlplane/`. The token is a secret. Do not put it in a query string, a JSON body, or a log. Send it only as `Authorization: Bearer $TOKEN`.
 
@@ -288,7 +288,7 @@ npx wrangler secret put CLOUDEASE_BOT_USER
 npx wrangler deploy
 ```
 
-`CLOUDEASE_BOT_USER` is the signup username. The container sees a new secret after that deploy. An old container can keep serving for up to 10 minutes.
+`CLOUDEASE_BOT_USER` is the account name, not a password. It does not need to exist yet. The container sees a new secret after that deploy. An old container can keep serving for up to 10 minutes.
 
 Status is the saved site, not a live AWS read. A site response has the id, name, url, domain, whether it is deployed, and the same short monthly estimate as the dashboard. It does not include a certificate ARN or a server path.
 
