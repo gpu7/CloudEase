@@ -237,6 +237,7 @@ Set these on the container. The Cloudflare script below uploads the ones stored 
 - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for `cloudease-control-plane`. The process uses them to assume `CloudEaseDeployer`. If the process is already that role, it does not assume it again
 - `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
 - `PORT`, set to `8080` by the container image. When `PORT` is set, the app listens on `0.0.0.0`. Without it, `python controlplane.py` listens on `127.0.0.1:8766`
+- `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER`, optional. A Grok bot uses these. Leave either one unset and `/bot` stays off. See below.
 
 In the image, `CLOUDEASE_CONTROL_DB` is `/var/lib/cloudease/control.sqlite`. A process started without that variable still uses `~/.cloudease/control.sqlite`.
 
@@ -273,6 +274,44 @@ WAF is on for every hosted deploy. The deploy form and each site's redeploy form
 Redeploy of an uploaded site publishes the saved copy again. Choose a folder on that site's Redeploy form to replace the saved files first. The saved bucket and distribution stay. A Git site updates with `git pull` and ignores an attached folder.
 
 A hosted deploy writes one progress line per step. Each line starts with a UTC timestamp, for example `2026-12-06T19:53:08Z waiting for distribution status`. An upload line names the local file and the S3 key, then the object ETag and whether that ETag changed. A reused distribution logs `creating invalidation /*`. The lines do not include a role ARN, an external ID, or an access key. The dashboard shows Connected, Deployed, Deploying, and Error. Each deployed site also shows the same small-site monthly estimate as the command line, about $6.62 with WAF, and that figure is not a bill. A running job shows a spinner and refreshes the log every few seconds. A successful job returns to the dashboard after a few seconds. An error stays on the job page. The job page still records the status as running, done, or error. From `controlplane/`, `npx wrangler tail` shows the same lines. A change to this logging needs `npx wrangler deploy` from `controlplane/`.
+
+### Grok bot
+
+A bot calls the control plane over HTTPS. It does not use the browser cookie. `/bot` stays off until both `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER` are set. The token must be at least 16 characters. The username is one existing account, and every call acts as that account. The request cannot choose a different account.
+
+Create a token, then store both values from `controlplane/`. The token is a secret. Do not put it in a query string, a JSON body, or a log. Send it only as `Authorization: Bearer $TOKEN`.
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+npx wrangler secret put CLOUDEASE_BOT_TOKEN
+npx wrangler secret put CLOUDEASE_BOT_USER
+npx wrangler deploy
+```
+
+`CLOUDEASE_BOT_USER` is the signup username. The container sees a new secret after that deploy. An old container can keep serving for up to 10 minutes.
+
+Status is the saved site, not a live AWS read. A site response has the id, name, url, domain, whether it is deployed, and the same short monthly estimate as the dashboard. It does not include a certificate ARN or a server path.
+
+```bash
+ORIGIN=https://cloudease-control-plane.cloudease.workers.dev
+curl -sS -H "Authorization: Bearer $TOKEN" "$ORIGIN/bot/sites"
+curl -sS -H "Authorization: Bearer $TOKEN" "$ORIGIN/bot/sites/1"
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"docs","git":"https://github.com/org/repo"}' \
+  "$ORIGIN/bot/deploy"
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"site_id":1}' \
+  "$ORIGIN/bot/redeploy"
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"site_id":1,"confirm":"destroy"}' \
+  "$ORIGIN/bot/destroy"
+curl -sS -H "Authorization: Bearer $TOKEN" "$ORIGIN/bot/jobs/JOB"
+```
+
+Deploy, redeploy, and destroy return HTTP 202 with `job_id` and the current `status`. Poll the job until that status is `done` or `error`. The job body includes the url, the message, and the redacted log lines. Destroy runs only when `confirm` is the exact string `destroy`. An inactive plan can destroy. It cannot deploy or redeploy. A Git deploy uses an `https` GitHub or GitLab URL. Redeploy of a Git site pulls. Redeploy of an upload publishes the saved copy again.
 
 The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentials.
 

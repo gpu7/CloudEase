@@ -1776,3 +1776,413 @@ def test_wrangler_builds_the_image_from_the_repo_root() -> None:
     assert container["instance_type"] == "basic"
     assert container["max_instances"] == 1
     assert "images" not in container
+
+
+BOT_TOKEN = "bot-token-for-tests-only"
+_BOT_UNAUTHORIZED = '{"error":"Unauthorized."}'
+
+
+def _bot_env(
+    monkeypatch: pytest.MonkeyPatch,
+    user: str = "ada",
+    token: str = BOT_TOKEN,
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_BOT_TOKEN", token)
+    monkeypatch.setenv("CLOUDEASE_BOT_USER", user)
+
+
+def _bot_call(
+    store: accounts.AccountStore,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    token: str | None = BOT_TOKEN,
+    headers: dict[str, str] | None = None,
+):
+    sent = dict(headers or {})
+    if token is not None:
+        sent["Authorization"] = f"Bearer {token}"
+    return controlplane.control_request(method, path, body, sent, store=store)
+
+
+def test_bot_routes_stay_hidden_until_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLOUDEASE_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDEASE_BOT_USER", raising=False)
+    store = _store(tmp_path)
+    hidden = controlplane.control_request(
+        "GET",
+        "/bot/sites",
+        b"",
+        {"Authorization": f"Bearer {BOT_TOKEN}"},
+        store=store,
+    )
+    unknown = controlplane.control_request("GET", "/no-such", b"", {}, store=store)
+    assert hidden[0] == 404
+    assert hidden[1] == unknown[1]
+    assert hidden[1].split("<p>", 1)[1].split("</p>", 1)[0] == "Not found."
+
+    monkeypatch.setenv("CLOUDEASE_BOT_TOKEN", "short-bot-token")
+    monkeypatch.setenv("CLOUDEASE_BOT_USER", "ada")
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/bot/deploy",
+        b"{}",
+        {"Authorization": "Bearer short-bot-token"},
+        store=store,
+    )
+    assert status == 404
+    assert page == unknown[1]
+    assert "short-bot-token" not in page
+
+    monkeypatch.setenv("CLOUDEASE_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.delenv("CLOUDEASE_BOT_USER", raising=False)
+    status, page, _headers = _bot_call(store, "GET", "/bot/sites")
+    assert status == 404
+    assert page == unknown[1]
+
+
+def test_bot_rejects_a_wrong_token_without_echoing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bot_env(monkeypatch)
+    store = _store(tmp_path)
+    secret = "not-the-bot-token-value"
+    status, body, headers = controlplane.control_request(
+        "GET",
+        "/bot/sites?token=" + secret,
+        json.dumps({"token": secret}).encode(),
+        {"Authorization": "Bearer " + secret},
+        store=store,
+    )
+    assert status == 401
+    assert body == _BOT_UNAUTHORIZED
+    assert secret not in body
+    assert dict(headers)["Content-Type"] == "application/json; charset=utf-8"
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+    status, body, _headers = controlplane.control_request(
+        "GET",
+        "/bot/sites?token=" + BOT_TOKEN,
+        json.dumps(
+            {"token": BOT_TOKEN, "git": "https://github.com/acme/site.git"}
+        ).encode(),
+        {},
+        store=store,
+    )
+    assert status == 401
+    assert body == _BOT_UNAUTHORIZED
+    assert BOT_TOKEN not in body
+
+    status, body, _headers = _bot_call(
+        store, "GET", "/bot/sites", token=BOT_TOKEN + "x"
+    )
+    assert status == 401
+    assert body == _BOT_UNAUTHORIZED
+
+    monkeypatch.setenv("CLOUDEASE_BOT_USER", "missing-user")
+    status, body, _headers = _bot_call(store, "GET", "/bot/sites")
+    assert status == 503
+    assert body == '{"error":"The bot user is not available."}'
+
+
+def test_bot_lists_only_that_users_sites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bot_env(monkeypatch, user="Ada")
+    store = _store(tmp_path)
+    ada = _login(store)
+    ada_id = _user_id(store, ada)
+    bea = store.register("bea", "password1", "password1")
+    bea_id = _user_id(store, bea)
+    root = controlplane.sites_root_for(store)
+    ada_folder = root / "ada-site"
+    ada_folder.mkdir()
+    acl = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/cloudease-1/id"
+    deploy.save_state(ada_folder, {"web_acl_arn": acl, "web_acl_id": "acl-1"})
+    ada_site = store.add_hosted_site(ada_id, "docs", "upload", "docs", str(ada_folder))
+    store.set_hosted_site_url(ada_id, ada_site, SITE_URL)
+    cert = "arn:aws:acm:us-east-1:123456789012:certificate/abc"
+    store.set_hosted_site_certificate(ada_id, ada_site, "docs.example.com", cert)
+    bea_folder = root / "bea-site"
+    bea_folder.mkdir()
+    bea_site = store.add_hosted_site(
+        bea_id, "secret-site", "upload", "secret-site", str(bea_folder)
+    )
+    store.set_hosted_site_url(bea_id, bea_site, SITE_URL)
+    waiting = store.add_hosted_site(
+        ada_id, "waiting", "upload", "waiting", str(root / "waiting")
+    )
+
+    status, body, _headers = _bot_call(store, "GET", "/bot/sites")
+    assert status == 200
+    payload = json.loads(body)
+    by_id = {row["id"]: row for row in payload["sites"]}
+    assert set(by_id) == {ada_site, waiting}
+    assert by_id[ada_site] == {
+        "id": ada_site,
+        "name": "docs",
+        "url": SITE_URL,
+        "domain": "docs.example.com",
+        "deployed": True,
+        "estimate": deploy.monthly_cost_brief(waf=True),
+    }
+    assert by_id[waiting]["deployed"] is False
+    assert by_id[waiting]["estimate"] == ""
+    assert cert not in body
+    assert acl not in body
+    assert "secret-site" not in body
+    assert str(bea_folder) not in body
+    assert "certificate_arn" not in body
+
+    status, one, _headers = _bot_call(store, "GET", f"/bot/sites/{ada_site}")
+    assert status == 200
+    assert json.loads(one) == by_id[ada_site]
+    status, missing, _headers = _bot_call(store, "GET", f"/bot/sites/{bea_site}")
+    assert status == 404
+    assert missing == '{"error":"Site was not found."}'
+    assert "secret-site" not in missing
+
+
+def test_bot_git_deploy_and_redeploy_start_a_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+    _bot_env(monkeypatch)
+    cloned: list[str] = []
+    refreshed: list[str] = []
+    deployed: list[dict[str, object]] = []
+
+    def fake_clone(url: str, dest: Path) -> None:
+        cloned.append(url)
+        dest.mkdir(parents=True)
+        (dest / "index.html").write_text("ok", encoding="utf-8")
+
+    def fake_refresh(_folder: Path, url: str) -> None:
+        refreshed.append(url)
+
+    def fake_deploy(_folder: Path, **kwargs: object) -> str:
+        deployed.append(kwargs)
+        return SITE_URL
+
+    monkeypatch.setattr(controlplane, "clone_repo", fake_clone)
+    monkeypatch.setattr(controlplane, "refresh_source", fake_refresh)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    git_url = "https://github.com/acme/site.git"
+    body_token = "body-token-must-not-echo"
+
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/deploy",
+        json.dumps({"git": "https://example.com/repo"}).encode(),
+    )
+    assert status == 400
+    assert json.loads(body)["error"] == (
+        "Git URL must be an https GitHub or GitLab repository."
+    )
+    assert cloned == []
+
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/deploy?token=" + body_token,
+        json.dumps(
+            {"name": "docs", "git": git_url, "domain": "", "token": body_token}
+        ).encode(),
+    )
+    assert status == 202
+    started = json.loads(body)
+    assert started["status"] == "done"
+    assert body_token not in body
+    assert cloned == [git_url]
+    assert refreshed == []
+    assert deployed[0]["waf"] is True
+    assert deployed[0]["domain"] is None
+    captured = capsys.readouterr()
+    assert body_token not in captured.out
+    assert body_token not in captured.err
+
+    status, body, _headers = _bot_call(store, "GET", f"/bot/jobs/{started['job_id']}")
+    job = json.loads(body)
+    assert status == 200
+    assert job["status"] == "done"
+    assert job["url"] == SITE_URL
+    assert job["message"] == ""
+    assert isinstance(job["lines"], list)
+    assert ROLE not in body
+    assert EXTERNAL not in body
+
+    status, body, _headers = _bot_call(store, "GET", "/bot/sites")
+    sites = json.loads(body)["sites"]
+    assert len(sites) == 1
+    site_id = sites[0]["id"]
+    assert sites[0]["name"] == "docs"
+    assert sites[0]["url"] == SITE_URL
+    assert sites[0]["estimate"] == deploy.monthly_cost_brief()
+
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/redeploy",
+        json.dumps({"site_id": site_id}).encode(),
+    )
+    assert status == 202
+    assert json.loads(body)["status"] == "done"
+    assert refreshed == [git_url]
+    assert len(deployed) == 2
+
+    other = controlplane.Job("other-job-id-ok", user_id + 1)
+    with controlplane._jobs_lock:
+        controlplane._jobs[other.id] = other
+    status, body, _headers = _bot_call(store, "GET", "/bot/jobs/other-job-id-ok")
+    assert status == 404
+    assert body == '{"error":"Job was not found."}'
+
+    store.set_plan(user_id, "inactive")
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/redeploy",
+        json.dumps({"site_id": site_id}).encode(),
+    )
+    assert status == 400
+    assert json.loads(body)["error"] == accounts.INACTIVE_MESSAGE
+    assert len(deployed) == 2
+
+    store.set_plan(user_id, "trial")
+    assert controlplane._deploy_gate.acquire(blocking=False)
+    try:
+        status, body, _headers = _bot_call(
+            store,
+            "POST",
+            "/bot/deploy",
+            json.dumps({"git": git_url}).encode(),
+        )
+        assert status == 409
+        assert json.loads(body)["error"] == controlplane.BUSY
+    finally:
+        controlplane._deploy_gate.release()
+    assert len(cloned) == 1
+
+
+def test_bot_destroy_requires_confirm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    _bot_env(monkeypatch)
+    destroyed: list[Path] = []
+    deployed: list[bool] = []
+
+    def fake_destroy(folder: Path, **_kwargs: object) -> None:
+        destroyed.append(folder)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        deployed.append(True)
+        return SITE_URL
+
+    def fake_refresh(_folder: Path, _url: str) -> None:
+        raise AssertionError("refresh")
+
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.setattr(controlplane, "refresh_source", fake_refresh)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    root = controlplane.sites_root_for(store)
+    folder = root / "saved"
+    folder.mkdir()
+    (folder / "index.html").write_text("ok", encoding="utf-8")
+    site_id = store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+    store.set_hosted_site_url(user_id, site_id, SITE_URL)
+    bea = store.register("bea", "password1", "password1")
+    bea_id = _user_id(store, bea)
+    bea_folder = root / "bea"
+    bea_folder.mkdir()
+    bea_site = store.add_hosted_site(
+        bea_id, "secret-site", "upload", "secret-site", str(bea_folder)
+    )
+
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/redeploy",
+        json.dumps({"site_id": str(site_id)}).encode(),
+    )
+    assert status == 202
+    assert json.loads(body)["status"] == "done"
+    assert deployed == [True]
+    assert destroyed == []
+
+    refused = (
+        {"site_id": site_id},
+        {"site_id": site_id, "confirm": "yes"},
+        {"site_id": site_id, "confirm": "DESTROY"},
+    )
+    for fields in refused:
+        status, body, _headers = _bot_call(
+            store, "POST", "/bot/destroy", json.dumps(fields).encode()
+        )
+        assert status == 400
+        assert json.loads(body)["error"] == "Send confirm destroy to delete the site."
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/destroy",
+        json.dumps({"site_id": 1.5, "confirm": "destroy"}).encode(),
+    )
+    assert status == 400
+    assert json.loads(body)["error"] == "Send a JSON object."
+    status, body, _headers = _bot_call(store, "POST", "/bot/destroy", b"[1]")
+    assert status == 400
+    assert json.loads(body)["error"] == "Send a JSON object."
+    assert destroyed == []
+    assert store.get_hosted_site(user_id, site_id) is not None
+
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/destroy",
+        json.dumps({"site_id": bea_site, "confirm": "destroy"}).encode(),
+    )
+    assert status == 404
+    assert body == '{"error":"Site was not found."}'
+    assert store.get_hosted_site(bea_id, bea_site) is not None
+    assert destroyed == []
+
+    store.set_plan(user_id, "inactive")
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/destroy",
+        json.dumps({"site_id": site_id, "confirm": "destroy"}).encode(),
+    )
+    assert status == 202
+    started = json.loads(body)
+    assert started["status"] == "done"
+    assert len(destroyed) == 1
+    assert store.get_hosted_site(user_id, site_id) is None
+    status, body, _headers = _bot_call(store, "GET", f"/bot/jobs/{started['job_id']}")
+    finished = json.loads(body)
+    assert finished["status"] == "done"
+    assert finished["message"] == "Destroyed."
+    assert isinstance(finished["lines"], list)
+
+
+def test_worker_passes_bot_settings_into_the_container() -> None:
+    text = (
+        Path(__file__).resolve().parents[1] / "controlplane" / "worker.js"
+    ).read_text()
+    listed = text.split("const SECRET_NAMES = [", 1)[1].split("];", 1)[0]
+    names = re.findall(r'"([^"]+)"', listed)
+    assert "CLOUDEASE_BOT_TOKEN" in names
+    assert "CLOUDEASE_BOT_USER" in names
