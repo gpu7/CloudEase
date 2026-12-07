@@ -117,6 +117,13 @@ def _location(headers: list[tuple[str, str]]) -> str:
     return dict(headers)["Location"]
 
 
+def _refresh_content(page: str) -> str:
+    marker = 'http-equiv="refresh" content="'
+    if marker not in page:
+        return ""
+    return page.split(marker, 1)[1].split('"', 1)[0]
+
+
 def _job_page(
     store: accounts.AccountStore, token: str, headers: list[tuple[str, str]]
 ) -> str:
@@ -1691,7 +1698,7 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     assert running_page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
     assert 'class="spinner"' in running_page
     assert "Deploying" in running_page
-    assert 'http-equiv="refresh"' in running_page
+    assert _refresh_content(running_page) == "3"
     assert "refreshes every few seconds" in running_page
 
     failed = controlplane.Job("job-error", user_id)
@@ -1699,6 +1706,7 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     failed.message = "error: ClientError: AccessDeniedException"
     error_page = controlplane._job_page(failed)
     assert error_page.split('id="job">', 1)[1].split("<", 1)[0] == "error"
+    assert _refresh_content(error_page) == ""
     assert error_page.split('class="status bad">', 1)[1].split("<", 1)[0] == "Error"
     shown = html.unescape(error_page.split('id="message">', 1)[1].split("<", 1)[0])
     assert shown == "error: ClientError: AccessDeniedException"
@@ -1709,12 +1717,15 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     finished.url = SITE_URL
     done_page = controlplane._job_page(finished)
     assert done_page.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+    assert _refresh_content(done_page) == "3; url=/"
+    assert "Sites" in done_page
 
     destroyed = controlplane.Job("job-destroyed", user_id)
     destroyed.status = "done"
     destroyed.message = "Destroyed."
     gone = controlplane._job_page(destroyed)
     assert gone.split('class="status ok">', 1)[1].split("<", 1)[0] == "Destroyed"
+    assert _refresh_content(gone) == "3; url=/"
 
 
 def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:

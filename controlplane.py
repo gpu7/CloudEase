@@ -1937,6 +1937,9 @@ def _job_page(job: Job) -> str:
         refresh = '<meta http-equiv="refresh" content="3">'
         waiting = "<p>This page refreshes every few seconds.</p>"
         spinner = '<span class="spinner" aria-hidden="true"></span>'
+    elif job.status == "done":
+        refresh = '<meta http-equiv="refresh" content="3; url=/">'
+        waiting = "<p>This page returns to your sites in a few seconds.</p>"
     url = ""
     if job.url:
         safe = html.escape(job.url, quote=True)
