@@ -702,6 +702,118 @@ def test_hosted_aws_error_fails_the_job(
         assert EXTERNAL not in text
 
 
+def test_hosted_destroy_logs_progress_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        return SITE_URL
+
+    def fake_destroy(_folder: Path, **kwargs: object) -> None:
+        assert callable(kwargs["progress"])
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    capsys.readouterr()
+    site_id = store.list_hosted_sites(user_id)[0].id
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/destroy",
+        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    location = _location(response_headers)
+    status, page, job_headers = controlplane.control_request(
+        "GET", location, b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    logged = capsys.readouterr().err
+    progress = _progress_text(job_headers)
+    for text in (logged, progress):
+        assert "starting destroy" in text
+        assert "using role CloudEaseDeploy" in text
+        assert re.search(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z done$", text, re.MULTILINE
+        )
+        assert ROLE not in text
+        assert EXTERNAL not in text
+        assert "AKIAIOSFODNN7EXAMPLE" not in text
+    assert progress.split("\n", 1)[0] == location.rsplit("/", 1)[-1]
+
+
+def test_hosted_destroy_error_log_redacts_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        return SITE_URL
+
+    def fake_destroy(_folder: Path, **_kwargs: object) -> None:
+        raise deploy.DeployError(
+            f"Could not delete {ROLE} external {EXTERNAL} key AKIAIOSFODNN7EXAMPLE"
+        )
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>")
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    capsys.readouterr()
+    site_id = store.list_hosted_sites(user_id)[0].id
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/destroy",
+        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    status, page, job_headers = controlplane.control_request(
+        "GET", _location(response_headers), b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "error"
+    message = html.unescape(page.split('id="message">', 1)[1].split("<", 1)[0])
+    logged = capsys.readouterr().err
+    progress = _progress_text(job_headers)
+    assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z error:", logged)
+    assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z error:", progress)
+    for text in (message, logged, progress):
+        assert "error:" in text
+        assert ROLE not in text
+        assert EXTERNAL not in text
+        assert "AKIA" not in text
+    assert store.list_hosted_sites(user_id)
+
+
 def test_inactive_deploy_does_not_call_deploy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1042,7 +1154,10 @@ def test_redeploy_and_destroy_use_the_saved_role(
     assert status == 303
     page = _job_page(store, token, response_headers)
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
-    assert destroys == [{"role_arn": ROLE, "external_id": EXTERNAL}]
+    assert len(destroys) == 1
+    assert destroys[0]["role_arn"] == ROLE
+    assert destroys[0]["external_id"] == EXTERNAL
+    assert callable(destroys[0]["progress"])
     assert store.list_hosted_sites(user_id) == []
 
 

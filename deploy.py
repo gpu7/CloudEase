@@ -1020,9 +1020,11 @@ def wait_until_deployed(
     sleep=time.sleep,
     now=time.monotonic,
     progress: Callable[[str], None] | None = None,
+    *,
+    waiting: str = "waiting for distribution status",
 ) -> None:
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
-    report("waiting for distribution status", progress)
+    report(waiting, progress)
     while True:
         current = aws_call(
             "GetDistribution",
@@ -1297,28 +1299,45 @@ def _already_gone(exc: ClientError) -> bool:
     return _error_code(exc) in _GONE or _status_code(exc) == 404
 
 
-def _delete_distribution(cloudfront, distribution_id: str, sleep, now) -> None:
+def _delete_distribution(
+    cloudfront,
+    distribution_id: str,
+    sleep,
+    now,
+    progress: Callable[[str], None] | None = None,
+) -> None:
     try:
         cloudfront.get_distribution(Id=distribution_id)
     except ClientError as exc:
         if _already_gone(exc):
             return
         raise
-    wait_until_deployed(cloudfront, distribution_id, sleep=sleep, now=now)
+    wait_until_deployed(
+        cloudfront, distribution_id, sleep=sleep, now=now, progress=progress
+    )
     current = cloudfront.get_distribution_config(Id=distribution_id)
     config = current["DistributionConfig"]
     etag = current["ETag"]
     if config.get("Enabled") or config.get("WebACLId"):
         config["Enabled"] = False
         config["WebACLId"] = ""
+        report("disabling distribution", progress)
         cloudfront.update_distribution(
             DistributionConfig=config,
             Id=distribution_id,
             IfMatch=etag,
         )
-        wait_until_deployed(cloudfront, distribution_id, sleep=sleep, now=now)
+        wait_until_deployed(
+            cloudfront,
+            distribution_id,
+            sleep=sleep,
+            now=now,
+            progress=progress,
+            waiting="waiting for distribution disabled",
+        )
         current = cloudfront.get_distribution_config(Id=distribution_id)
         etag = current["ETag"]
+    report("deleting distribution", progress)
     try:
         cloudfront.delete_distribution(Id=distribution_id, IfMatch=etag)
     except ClientError as exc:
@@ -1327,7 +1346,13 @@ def _delete_distribution(cloudfront, distribution_id: str, sleep, now) -> None:
         raise
 
 
-def _delete_web_acl(waf, name: str, acl_id: str) -> None:
+def _delete_web_acl(
+    waf,
+    name: str,
+    acl_id: str,
+    progress: Callable[[str], None] | None = None,
+) -> None:
+    report("deleting web ACL", progress)
     try:
         current = waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=acl_id)
     except ClientError as exc:
@@ -1437,8 +1462,11 @@ def _list_objects_to_delete(s3, bucket: str) -> list[dict[str, str]]:
     return objects
 
 
-def _delete_bucket(s3, bucket: str) -> None:
+def _delete_bucket(
+    s3, bucket: str, progress: Callable[[str], None] | None = None
+) -> None:
     _cloudease_bucket(bucket)
+    report("emptying and deleting bucket", progress)
     objects = _list_objects_to_delete(s3, bucket)
     for start in range(0, len(objects), 1000):
         batch = objects[start : start + 1000]
@@ -1459,6 +1487,7 @@ def destroy(
     now=time.monotonic,
     role_arn: str | None = None,
     external_id: str | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     """Delete the AWS resources named in this folder's state file."""
     root = Path(_canonical_folder(folder))
@@ -1472,6 +1501,7 @@ def destroy(
             now=now,
             role_arn=role_arn,
             external_id=external_id,
+            progress=progress,
         )
 
 
@@ -1482,6 +1512,7 @@ def _destroy_locked(
     now,
     role_arn: str | None,
     external_id: str | None,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     state_path = root / STATE_NAME
     if not state_path.is_file():
@@ -1499,13 +1530,13 @@ def _destroy_locked(
     distribution_id = state.get("distribution_id")
     if distribution_id:
         cloudfront = aws_client(session, "cloudfront", "us-east-1")
-        _delete_distribution(cloudfront, distribution_id, sleep, now)
+        _delete_distribution(cloudfront, distribution_id, sleep, now, progress)
 
     acl_name = state.get("web_acl_name")
     acl_id = state.get("web_acl_id")
     if acl_name and acl_id:
         waf = aws_client(session, "wafv2", "us-east-1")
-        _delete_web_acl(waf, acl_name, acl_id)
+        _delete_web_acl(waf, acl_name, acl_id, progress)
 
     certificate_arn = state.get("certificate_arn")
     if certificate_arn and state.get("certificate_requested") == "true":
@@ -1526,7 +1557,7 @@ def _destroy_locked(
     bucket = state.get("bucket")
     if bucket:
         s3 = aws_client(session, "s3", region)
-        _delete_bucket(s3, bucket)
+        _delete_bucket(s3, bucket, progress)
 
     state_path.unlink()
     print(f"Removed the deployment for {root}.")
