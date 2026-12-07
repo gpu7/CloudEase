@@ -359,6 +359,8 @@ def control_request(
         return _destroy(method, body, received, store)
     if route.startswith("/jobs/"):
         return _job(method, route[len("/jobs/") :], received, store)
+    if route == "/bot" or route.startswith("/bot/"):
+        return _bot(method, route, body, received, store)
     return _missing()
 
 
@@ -2026,6 +2028,266 @@ def _redirect(location: str, cookie: str | None = None):
     if cookie is not None:
         headers.append(("Set-Cookie", cookie))
     return 303, "", headers
+
+
+_BOT_TOKEN_MIN = 16
+_BOT_JSON_LIMIT = 100_000
+_BOT_DROPPED = ("token", "authorization", "access_token")
+
+
+def _bot_configured() -> bool:
+    token = os.environ.get("CLOUDEASE_BOT_TOKEN", "").strip()
+    user = os.environ.get("CLOUDEASE_BOT_USER", "").strip()
+    return len(token) >= _BOT_TOKEN_MIN and bool(user)
+
+
+def _bot_token_matches(header: str) -> bool:
+    """True when the bearer token matches. A different length does not raise."""
+    expected = os.environ.get("CLOUDEASE_BOT_TOKEN", "").strip()
+    prefix = "Bearer "
+    if len(expected) < _BOT_TOKEN_MIN or not header.startswith(prefix):
+        return False
+    given = header[len(prefix) :].strip()
+    if len(given) != len(expected):
+        return False
+    return secrets.compare_digest(given, expected)
+
+
+def _bot(
+    method: str,
+    route: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if not _bot_configured():
+        return _missing()
+    if not _bot_token_matches(_header(headers, "Authorization")):
+        return _bot_error(401, "Unauthorized.")
+    user_id = store.find_user_id(os.environ.get("CLOUDEASE_BOT_USER", ""))
+    if user_id is None:
+        return _bot_error(503, "The bot user is not available.")
+    if method == "GET" and route == "/bot/sites":
+        return _bot_sites(store, user_id)
+    if method == "GET" and route.startswith("/bot/sites/"):
+        return _bot_one_site(store, user_id, route[len("/bot/sites/") :])
+    if method == "GET" and route.startswith("/bot/jobs/"):
+        return _bot_job_status(user_id, route[len("/bot/jobs/") :])
+    if method == "POST" and route == "/bot/deploy":
+        return _bot_deploy(body, store, user_id)
+    if method == "POST" and route == "/bot/redeploy":
+        return _bot_redeploy(body, store, user_id)
+    if method == "POST" and route == "/bot/destroy":
+        return _bot_destroy(body, store, user_id)
+    return _bot_error(404, "Not found.")
+
+
+def _bot_sites(
+    store: AccountStore, user_id: int
+) -> tuple[int, str, list[tuple[str, str]]]:
+    rows = store.list_hosted_sites(user_id)
+    return _json(200, {"sites": [_bot_site_payload(store, site) for site in rows]})
+
+
+def _bot_one_site(
+    store: AccountStore, user_id: int, raw: str
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if not raw.isdigit():
+        return _bot_error(404, "Site was not found.")
+    site = store.get_hosted_site(user_id, int(raw))
+    if site is None:
+        return _bot_error(404, "Site was not found.")
+    return _json(200, _bot_site_payload(store, site))
+
+
+def _bot_site_payload(store: AccountStore, site: HostedSite) -> dict[str, object]:
+    """Saved site fields a bot can read. No certificate ARN and no folder path."""
+    deployed = _site_deployed(site)
+    estimate = ""
+    if deployed:
+        state = _site_state(store, site)
+        waf = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
+        estimate = deploy.monthly_cost_brief(waf=waf)
+    return {
+        "id": site.id,
+        "name": site.name,
+        "url": site.url,
+        "domain": site.domain,
+        "deployed": deployed,
+        "estimate": estimate,
+    }
+
+
+def _bot_job_status(
+    user_id: int, job_id: str
+) -> tuple[int, str, list[tuple[str, str]]]:
+    job = _job_for(user_id, job_id)
+    if job is None:
+        return _bot_error(404, "Job was not found.")
+    with _jobs_lock:
+        payload = {
+            "job_id": job.id,
+            "status": job.status,
+            "url": job.url,
+            "message": job.message,
+            "lines": list(job.lines),
+        }
+    return _json(200, payload)
+
+
+def _bot_deploy(
+    body: bytes, store: AccountStore, user_id: int
+) -> tuple[int, str, list[tuple[str, str]]]:
+    try:
+        data = _bot_body(body)
+        parsed = parse_git_url(_bot_text(data, "git"))
+        domain = _optional_domain(_bot_text(data, "domain"))
+        name = _bot_text(data, "name")
+    except ControlError as exc:
+        return _bot_error(400, str(exc))
+    except deploy.DeployError as exc:
+        return _bot_error(400, str(exc))
+    if not store.can_deploy(user_id):
+        return _bot_error(400, INACTIVE_MESSAGE)
+    if store.connection_secrets(user_id) is None:
+        return _bot_error(400, "Connect an AWS account before deploying.")
+    if not _deploy_gate.acquire(blocking=False):
+        return _bot_error(409, BUSY)
+    release = True
+    try:
+        site_id = _prepare_site(store, user_id, name, parsed, [])
+        job_id = _start_job(
+            user_id,
+            lambda current, site=site_id, chosen=domain: _run_deploy(
+                store, user_id, site, current, False, domain=chosen
+            ),
+        )
+        release = False
+    except ControlError as exc:
+        return _bot_error(400, str(exc))
+    finally:
+        if release:
+            _deploy_gate.release()
+    return _bot_accepted(user_id, job_id)
+
+
+def _bot_redeploy(
+    body: bytes, store: AccountStore, user_id: int
+) -> tuple[int, str, list[tuple[str, str]]]:
+    try:
+        data = _bot_body(body)
+        site_key = _bot_site_id(data)
+        domain = _optional_domain(_bot_text(data, "domain"))
+    except ControlError as exc:
+        return _bot_error(400, str(exc))
+    except deploy.DeployError as exc:
+        return _bot_error(400, str(exc))
+    site = store.get_hosted_site(user_id, int(site_key)) if site_key else None
+    if site is None:
+        return _bot_error(404, "Site was not found.")
+    if not store.can_deploy(user_id):
+        return _bot_error(400, INACTIVE_MESSAGE)
+    if store.connection_secrets(user_id) is None:
+        return _bot_error(400, "Connect an AWS account before deploying.")
+    if not _deploy_gate.acquire(blocking=False):
+        return _bot_error(409, BUSY)
+    refresh = site.source_kind == "git"
+    job_id = _start_job(
+        user_id,
+        lambda current, site_id=site.id, pull=refresh, chosen=domain: _run_deploy(
+            store, user_id, site_id, current, pull, domain=chosen
+        ),
+    )
+    return _bot_accepted(user_id, job_id)
+
+
+def _bot_destroy(
+    body: bytes, store: AccountStore, user_id: int
+) -> tuple[int, str, list[tuple[str, str]]]:
+    try:
+        data = _bot_body(body)
+        confirm = _bot_text(data, "confirm")
+    except ControlError as exc:
+        return _bot_error(400, str(exc))
+    if confirm != "destroy":
+        return _bot_error(400, "Send confirm destroy to delete the site.")
+    try:
+        site_key = _bot_site_id(data)
+    except ControlError as exc:
+        return _bot_error(400, str(exc))
+    site = store.get_hosted_site(user_id, int(site_key)) if site_key else None
+    if site is None:
+        return _bot_error(404, "Site was not found.")
+    if store.connection_secrets(user_id) is None:
+        return _bot_error(400, "Connect an AWS account before destroying.")
+    if not _deploy_gate.acquire(blocking=False):
+        return _bot_error(409, BUSY)
+    job_id = _start_job(
+        user_id,
+        lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
+    )
+    return _bot_accepted(user_id, job_id)
+
+
+def _bot_accepted(user_id: int, job_id: str) -> tuple[int, str, list[tuple[str, str]]]:
+    job = _job_for(user_id, job_id)
+    status = "running"
+    if job is not None:
+        with _jobs_lock:
+            status = job.status
+    return _json(202, {"job_id": job_id, "status": status})
+
+
+def _bot_body(body: bytes) -> dict[str, object]:
+    if len(body) > _BOT_JSON_LIMIT:
+        raise ControlError("Send a JSON object.")
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        raise ControlError("Send a JSON object.")
+    if not isinstance(parsed, dict):
+        raise ControlError("Send a JSON object.")
+    for key in _BOT_DROPPED:
+        parsed.pop(key, None)
+    return parsed
+
+
+def _bot_text(data: dict[str, object], key: str) -> str:
+    if key not in data or data[key] is None:
+        return ""
+    value = data[key]
+    if isinstance(value, str):
+        return value
+    raise ControlError("Send a JSON object.")
+
+
+def _bot_site_id(data: dict[str, object]) -> str:
+    if "site_id" not in data or data["site_id"] is None:
+        return ""
+    value = data["site_id"]
+    if isinstance(value, (bool, float)):
+        raise ControlError("Send a JSON object.")
+    if isinstance(value, int):
+        if value < 0:
+            return ""
+        return str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return text
+        return ""
+    raise ControlError("Send a JSON object.")
+
+
+def _json(
+    status: int, payload: dict[str, object]
+) -> tuple[int, str, list[tuple[str, str]]]:
+    body = json.dumps(payload, separators=(",", ":"))
+    return status, body, [("Content-Type", "application/json; charset=utf-8")]
+
+
+def _bot_error(status: int, message: str) -> tuple[int, str, list[tuple[str, str]]]:
+    return _json(status, {"error": message})
 
 
 def _missing() -> tuple[int, str, list[tuple[str, str]]]:

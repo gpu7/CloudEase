@@ -425,6 +425,21 @@ class AccountStore:
             ).fetchone()
         return row is not None
 
+    def find_user_id(self, username: str) -> int | None:
+        """Return the user id for a username. A bad name is missing, not an error."""
+        try:
+            name = _normalize_username(username)
+        except AccountError:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (name,),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["id"])
+
     def user_for_stripe_customer(self, customer_id: str) -> int | None:
         if not customer_id:
             return None
