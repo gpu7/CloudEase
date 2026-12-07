@@ -176,9 +176,18 @@ def test_teardown_stays_a_separate_scoped_policy() -> None:
     by_sid = {item["Sid"]: item for item in policy["Statement"]}
     assert _actions(by_sid["S3Teardown"]) == {
         "s3:ListBucket",
+        "s3:ListBucketVersions",
+        "s3:ListBucketMultipartUploads",
         "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
         "s3:DeleteBucket",
     }
+    for action in (
+        "s3:ListBucketVersions",
+        "s3:ListBucketMultipartUploads",
+        "s3:DeleteObjectVersion",
+    ):
+        assert action not in deploy_text
     assert by_sid["S3Teardown"]["Resource"] == [
         "arn:aws:s3:::cloudease-*",
         "arn:aws:s3:::cloudease-*/*",
@@ -258,6 +267,12 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
     ) in deploy_text
     teardown = policies["CloudEaseTeardown"]["PolicyDocument"]["Statement"]
     teardown_by_sid = {item["Sid"]: item for item in teardown}
+    _, teardown_policy = _load("cloudease-teardown.json")
+    expected_s3 = {item["Sid"]: item for item in teardown_policy["Statement"]}[
+        "S3Teardown"
+    ]
+    assert _actions(teardown_by_sid["S3Teardown"]) == _actions(expected_s3)
+    assert teardown_by_sid["S3Teardown"]["Resource"] == expected_s3["Resource"]
     assert _actions(teardown_by_sid["WebAclTeardown"]) == {
         "wafv2:GetWebACL",
         "wafv2:DeleteWebACL",
