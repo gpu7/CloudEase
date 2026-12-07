@@ -14,7 +14,7 @@ from urllib.request import urlopen
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.validate import ParamValidator
 
 import accounts
@@ -658,12 +658,65 @@ def test_assume_role_builds_session_from_temporary_credentials(
     ]
     assert assumed.region_name == "us-west-2"
     assert source.clients == [("sts", "us-west-2")]
-    assert source.configs == [deploy.AWS_CLIENT_CONFIG]
+    assert source.configs == [deploy.CONNECT_CLIENT_CONFIG]
 
     calls.clear()
     created.clear()
     deploy.assume_role(source, _ROLE_ARN, None, "us-east-1")
     assert calls == [without_external]
+
+
+def test_call_with_backoff_retries_a_connection_error() -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    role = "arn:aws:iam::123456789012:role/CloudEaseDeployer"
+
+    def attempt() -> str:
+        calls["n"] += 1
+        if calls["n"] < deploy.CONNECT_ATTEMPTS:
+            raise EndpointConnectionError(
+                endpoint_url="https://sts.us-east-1.amazonaws.com/",
+                error=OSError(f"Name or service not known {secret} {role}"),
+            )
+        return "ok"
+
+    lines: list[str] = []
+    assert (
+        deploy.call_with_backoff(
+            "GetCallerIdentity", attempt, progress=lines.append, sleep=sleeps.append
+        )
+        == "ok"
+    )
+    assert calls["n"] == deploy.CONNECT_ATTEMPTS
+    assert sleeps == [1, 2, 4]
+    assert lines
+    assert all("EndpointConnectionError" in line for line in lines)
+    assert all(
+        "OSError" in line and "during GetCallerIdentity" in line for line in lines
+    )
+    logged = "\n".join(lines)
+    assert secret not in logged
+    assert role not in logged
+    assert "[redacted]" in logged
+
+
+def test_call_with_backoff_does_not_retry_access_denied() -> None:
+    calls = {"n": 0}
+
+    def attempt() -> None:
+        calls["n"] += 1
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "no"}},
+            "AssumeRole",
+        )
+
+    def fail_sleep(_seconds: float) -> None:
+        raise AssertionError("sleep")
+
+    with pytest.raises(ClientError):
+        deploy.call_with_backoff("AssumeRole", attempt, sleep=fail_sleep)
+    assert calls["n"] == 1
 
 
 def test_deploy_uses_assumed_session(

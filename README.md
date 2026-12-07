@@ -217,6 +217,8 @@ The website is a Cloudflare Worker that proxies every request to a container. Th
 
 The hosted process assumes a role named `CloudEaseDeployer` in the operator account, then assumes the customer's connect role. Each Connect AWS launch names that role `CloudEaseDeploy-` plus 8 hex characters. Do not use an account root. Do not put a customer's access keys on the control plane. `python deploy.py` and `python deploy.py --ui` do not read `CLOUDEASE_DEPLOYER_ROLE_ARN` and do not assume this role.
 
+The Worker allows outbound internet and does not intercept HTTPS, so the container can call `https://sts.us-east-1.amazonaws.com`. The caller check and AssumeRole retry a connection failure four times, waiting 1, 2, and 4 seconds. `npx wrangler tail` logs the exception type and, in parentheses, the DNS or socket cause. A remaining `EndpointConnectionError` means the container still cannot open that connection. A new IAM policy does not fix it.
+
 From a checkout, with AWS credentials that can create an IAM role and a bucket:
 
 ```bash

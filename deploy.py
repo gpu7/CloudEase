@@ -28,7 +28,15 @@ from urllib.parse import parse_qs
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ReadTimeoutError,
+)
 
 import billing
 from accounts import (
@@ -88,6 +96,19 @@ AWS_RETRY_ATTEMPTS = 5
 AWS_CLIENT_CONFIG = Config(
     retries={"max_attempts": AWS_RETRY_ATTEMPTS, "mode": "standard"}
 )
+CONNECT_ATTEMPTS = 4
+CONNECT_BACKOFF_SECONDS = (1, 2, 4)
+CONNECT_ERRORS = (
+    EndpointConnectionError,
+    ConnectTimeoutError,
+    ReadTimeoutError,
+    ConnectionClosedError,
+)
+CONNECT_CLIENT_CONFIG = Config(
+    retries={"max_attempts": 1, "mode": "standard"},
+    connect_timeout=5,
+    read_timeout=10,
+)
 HTML_CACHE_CONTROL = "no-cache"
 HASHED_CACHE_CONTROL = "public, max-age=31536000, immutable"
 ASSET_CACHE_CONTROL = "public, max-age=86400"
@@ -133,9 +154,11 @@ def cache_control(path: Path) -> str:
     return ASSET_CACHE_CONTROL
 
 
-def aws_client(session, service: str, region: str):
+def aws_client(session, service: str, region: str, config=None):
     """Open a service client that retries transient AWS errors."""
-    return session.client(service, region_name=region, config=AWS_CLIENT_CONFIG)
+    return session.client(
+        service, region_name=region, config=config or AWS_CLIENT_CONFIG
+    )
 
 
 @contextmanager
@@ -248,6 +271,41 @@ def public_failure(exc: BaseException, *hidden: str) -> str:
     return f"error: {type(exc).__name__}"
 
 
+def failure_text(exc: BaseException) -> str:
+    """Exception type, a short redacted message, and a nested cause."""
+    text = public_failure(exc)
+    cause = exc.__cause__
+    if isinstance(exc, BotoCoreError):
+        nested = exc.kwargs.get("error")
+        if isinstance(nested, BaseException):
+            cause = nested
+    if not isinstance(cause, BaseException) or cause is exc:
+        return text
+    detail = redact_text(str(cause))
+    if detail:
+        return f"{text} ({type(cause).__name__}: {detail})"
+    return f"{text} ({type(cause).__name__})"
+
+
+def call_with_backoff[T](
+    operation: str,
+    fn: Callable[[], T],
+    progress: Callable[[str], None] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> T:
+    """Retry a connection failure. Leave access-denied and other errors alone."""
+    pause = time.sleep if sleep is None else sleep
+    for attempt in range(CONNECT_ATTEMPTS):
+        try:
+            return fn()
+        except CONNECT_ERRORS as exc:
+            report(f"{failure_text(exc)} during {operation}", progress)
+            if attempt == CONNECT_ATTEMPTS - 1:
+                raise
+            pause(CONNECT_BACKOFF_SECONDS[attempt])
+    raise RuntimeError(operation)
+
+
 _HIDDEN_TEXT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "cloudease_hidden_log_text",
     default=(),
@@ -309,7 +367,13 @@ def assume_role(session, role_arn: str, external_id: str | None, region: str):
     }
     if external_id:
         params["ExternalId"] = external_id
-    assumed = aws_client(session, "sts", region).assume_role(**params)
+
+    def request():
+        return aws_client(
+            session, "sts", region, config=CONNECT_CLIENT_CONFIG
+        ).assume_role(**params)
+
+    assumed = call_with_backoff("AssumeRole", request)
     credentials = assumed["Credentials"]
     return boto3.Session(
         aws_access_key_id=credentials["AccessKeyId"],

@@ -45,7 +45,9 @@ def _region() -> str:
 
 
 def _client():
-    return boto3.client("s3", region_name=_region())
+    import deploy
+
+    return deploy.aws_client(boto3.Session(), "s3", _region())
 
 
 def _missing(exc: ClientError) -> bool:
