@@ -1,0 +1,13 @@
+{
+  "name": "cloudease-mail",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-08",
+  "workers_dev": false,
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "destination_address": "richardcaseyhpc@protonmail.com",
+      "allowed_sender_addresses": ["contact@cloudease.us"]
+    }
+  ]
+}
