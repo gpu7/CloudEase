@@ -319,7 +319,7 @@ The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentia
 
 The public pages live in `site/`. They are static HTML and CSS, plus `site/form.js` and a Pages Function at `site/functions/api/contact.js`. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease-4gs.pages.dev>. Privacy is at `/privacy` and terms are at `/terms`. Every page links to them, and to Contacts, in the footer. Unknown paths use `site/404.html`.
 
-The support form posts to `/api/contact`. That function sends mail with a `send_email` binding named `EMAIL`, locked to `richardcaseyhpc@protonmail.com`. The from address has to be a plain-text var named `CONTACT_FROM` on a domain onboarded to Cloudflare Email Service. `pages.dev` cannot be that domain. `site/wrangler.jsonc` declares the binding. Wrangler 4.86 does not attach `send_email` when it uploads a Pages project, so the binding also has to be present on the project before a message can leave.
+The support form posts to `/api/contact`. That function sends mail with a `send_email` binding named `EMAIL`, and the code sends only to `richardcaseyhpc@protonmail.com`. The from address has to be a plain-text var named `CONTACT_FROM` on a domain onboarded to Cloudflare Email Service. `pages.dev` cannot be that domain. Wrangler 4.86 rejects `send_email` in a Pages configuration file, so `site/wrangler.jsonc` does not declare the binding. The binding has to be added on the Pages project before a message can leave.
 
 From the `site/` directory, after `npx wrangler login` once. Wrangler 4.86 reads `wrangler.jsonc` and `functions/` from the current directory, and it rejects `--config` for Pages:
 
