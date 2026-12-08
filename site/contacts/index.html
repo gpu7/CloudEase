@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudEase contacts</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="bar">
+<a class="brand" href="/">CloudEase</a>
+<nav>
+<a href="/">Home</a>
+<a href="/pricing">Pricing</a>
+<a href="/contacts" aria-current="page">Contacts</a>
+<a href="https://cloudease-control-plane.cloudease.workers.dev">Dashboard</a>
+</nav>
+</header>
+<main>
+<h1>Contacts</h1>
+<ul class="contact-list">
+<li>Phone: <a href="tel:970-980-5975">970-980-5975</a></li>
+<li>Email: <a href="mailto:richardcaseyhpc@protonmail.com">richardcaseyhpc@protonmail.com</a></li>
+</ul>
+<h2>Support</h2>
+<p class="muted">Submit opens your email app with this message addressed to richardcaseyhpc@protonmail.com.</p>
+<form action="mailto:richardcaseyhpc@protonmail.com" method="post" enctype="text/plain">
+<label>Name
+<input name="name" autocomplete="name" required>
+</label>
+<label>Email
+<input name="email" type="email" autocomplete="email" required>
+</label>
+<label>Phone <span class="muted">(optional)</span>
+<input name="phone" type="tel" autocomplete="tel">
+</label>
+<label>Message
+<textarea name="message" required></textarea>
+</label>
+<button class="button" type="submit">Submit</button>
+</form>
+</main>
+<script src="/form.js"></script>
+</body>
+</html>

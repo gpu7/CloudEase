@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudEase pricing</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="bar">
+<a class="brand" href="/">CloudEase</a>
+<nav>
+<a href="/">Home</a>
+<a href="/pricing" aria-current="page">Pricing</a>
+<a href="/contacts">Contacts</a>
+<a href="https://cloudease-control-plane.cloudease.workers.dev">Dashboard</a>
+</nav>
+</header>
+<main>
+<h1>Pricing</h1>
+<p class="lead">Start with a 7-day trial. After that, CloudEase is a flat $7 a month. AWS bills your account separately.</p>
+<div class="plans">
+<section class="card">
+<h2>Free</h2>
+<p class="price">$0</p>
+<p class="muted">7-day trial</p>
+<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev">Start free</a>
+<ul>
+<li>A new CloudEase account.</li>
+<li>No CloudEase fee during the trial.</li>
+<li>Deploy to your own AWS account.</li>
+<li>HTTPS, CloudFront caching, and a basic WAF.</li>
+<li>You still pay AWS. A small site often stays near the free tier.</li>
+<li>No AWS console work for the usual deploy.</li>
+</ul>
+</section>
+<section class="card">
+<h2>Paid</h2>
+<p class="price">$7<span class="muted">/month</span></p>
+<p class="muted">CloudEase fee for the account</p>
+<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev">Subscribe</a>
+<p>Sign in on the dashboard, then press Subscribe. That opens Stripe Checkout in test mode. If you are not signed in, the dashboard asks you to log in first.</p>
+<ul>
+<li>The same deploy: your AWS account, HTTPS, caching, and a basic WAF.</li>
+<li>Flat $7 a month after the trial.</li>
+<li>One subscription for the account. AWS is billed separately.</li>
+<li>Stripe test mode.</li>
+<li>No AWS console work for the usual deploy.</li>
+</ul>
+</section>
+</div>
+</main>
+</body>
+</html>

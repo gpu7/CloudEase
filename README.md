@@ -315,6 +315,18 @@ Deploy, redeploy, and destroy return HTTP 202 with `job_id` and the current `sta
 
 The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentials.
 
+## Marketing site
+
+The public pages live in `site/` and are static HTML, CSS, and one small script. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease-4gs.pages.dev>.
+
+From the repo root, after `npx wrangler login` once:
+
+```bash
+npx --yes wrangler@4.86.0 pages deploy site --project-name cloudease
+```
+
+That upload updates the live Pages site. A push to GitHub does not deploy it.
+
 ## Releases
 
 The version is `project.version` in `pyproject.toml`. `cloudease --version` prints that value. To publish a release, commit the version, tag `vX.Y.Z` so the tag matches it, and push the tag. Then create the GitHub release:
