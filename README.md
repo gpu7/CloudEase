@@ -319,15 +319,21 @@ The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentia
 
 The public pages live in `site/`. They are static HTML and CSS, plus `site/form.js` and a Pages Function at `site/functions/api/contact.js`. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease-4gs.pages.dev>. Privacy is at `/privacy` and terms are at `/terms`. Every page links to them, and to Contacts, in the footer. Unknown paths use `site/404.html`.
 
-The support form posts to `/api/contact`. That function sends mail with a `send_email` binding named `EMAIL`, and the code sends only to `richardcaseyhpc@protonmail.com`. The from address has to be a plain-text var named `CONTACT_FROM` on a domain onboarded to Cloudflare Email Service. `pages.dev` cannot be that domain. Wrangler 4.86 rejects `send_email` in a Pages configuration file, so `site/wrangler.jsonc` does not declare the binding. The binding has to be added on the Pages project before a message can leave.
+The support form posts to `/api/contact`. That Pages Function checks the honeypot and the fields, then calls the private Worker `cloudease-mail`. The Worker sends through Cloudflare Email Routing from `contact@cloudease.us` and only to `richardcaseyhpc@protonmail.com`. Pages cannot hold a `send_email` binding, so the `EMAIL` binding lives in `site/mail/wrangler.jsonc`.
 
-From the `site/` directory, after `npx wrangler login` once. Wrangler 4.86 reads `wrangler.jsonc` and `functions/` from the current directory, and it rejects `--config` for Pages:
+From `site/mail`, after `npx wrangler login` once:
+
+```bash
+npx --yes wrangler@4.86.0 deploy
+```
+
+Then from `site/`. Wrangler 4.86 reads `wrangler.jsonc` and `functions/` from the current directory, and it rejects `--config` for Pages:
 
 ```bash
 npx --yes wrangler@4.86.0 pages deploy . --project-name cloudease
 ```
 
-That upload updates the live Pages site. A push to GitHub does not deploy it.
+Deploy the Worker before Pages. A push to GitHub does not deploy either one.
 
 ## Releases
 

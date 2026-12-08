@@ -1,14 +1,12 @@
 {
   // Pages reads this file from the site directory. Do not pass --config:
   // Wrangler 4.86 rejects a custom config path for Pages.
-  // Wrangler 4.86 also rejects a send_email binding in a Pages config, so
-  // this file cannot declare one. The contact function still calls
-  // env.EMAIL.send. Mail can leave only after Email Service has an
-  // onboarded domain and the Pages project has an EMAIL binding whose
-  // destination is richardcaseyhpc@protonmail.com. Set a plain-text var
-  // named CONTACT_FROM to an address on that domain. pages.dev cannot
-  // be the sender.
+  // Pages also rejects a send_email binding. Outbound mail is sent by the
+  // cloudease-mail Worker, which holds the EMAIL binding.
   "name": "cloudease",
   "pages_build_output_dir": ".",
-  "compatibility_date": "2026-12-08"
+  "compatibility_date": "2026-12-08",
+  "services": [
+    { "binding": "MAIL", "service": "cloudease-mail" }
+  ]
 }

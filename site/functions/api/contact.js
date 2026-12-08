@@ -1,4 +1,3 @@
-const TO = "richardcaseyhpc@protonmail.com";
 const MAX_MESSAGE = 4000;
 
 function clean(value) {
@@ -76,25 +75,19 @@ export async function onRequestPost(context) {
   if (phone.length > 40) {
     return respond(400, false, "Could not send that message.");
   }
-  const from = clean(context.env.CONTACT_FROM);
-  if (!from || !context.env.EMAIL || typeof context.env.EMAIL.send !== "function") {
+  if (!context.env.MAIL || typeof context.env.MAIL.fetch !== "function") {
     return respond(500, false, "Could not send that message.");
   }
-  const text = [
-    "Name: " + name,
-    "Email: " + email,
-    "Phone: " + (phone || "(none)"),
-    "",
-    message,
-  ].join("\n");
   try {
-    await context.env.EMAIL.send({
-      to: TO,
-      from,
-      replyTo: email,
-      subject: "CloudEase support",
-      text,
+    const sent = await context.env.MAIL.fetch("https://cloudease-mail/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, email, phone, message }),
     });
+    const payloadSent = await sent.json();
+    if (!sent.ok || !payloadSent || !payloadSent.ok) {
+      return respond(500, false, "Could not send that message.");
+    }
   } catch {
     return respond(500, false, "Could not send that message.");
   }
