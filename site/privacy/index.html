@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudEase privacy</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="bar">
+<a class="brand" href="/">CloudEase</a>
+<nav>
+<a href="/">Home</a>
+<a href="/pricing">Pricing</a>
+<a href="/contacts">Contacts</a>
+<a href="https://cloudease-control-plane.cloudease.workers.dev">Dashboard</a>
+</nav>
+</header>
+<main>
+<h1>Privacy</h1>
+<p class="lead">CloudEase deploys a static website into your own AWS (Amazon Web Services) account. This page says what the service stores and what stays in that account.</p>
+<h2>Your AWS account</h2>
+<p>The bucket, the CloudFront distribution, and the site files stay in the AWS account you connect. CloudEase does not move those resources into an account of ours. AWS bills that account separately. AWS has its own privacy notice.</p>
+<h2>What CloudEase stores</h2>
+<p>To sign you in, connect AWS, and deploy, CloudEase stores:</p>
+<ul>
+<li>Your username and a password hash.</li>
+<li>The AWS role connection used to deploy and remove the site.</li>
+<li>The site name, and the files you upload or the Git URL you provide, so a later redeploy can publish them.</li>
+<li>The Stripe customer and subscription ids when you subscribe.</li>
+</ul>
+<p>The contact form opens your email app. It does not send the message to a CloudEase server.</p>
+<h2>We do not sell personal information</h2>
+<p>CloudEase does not sell personal information. These pages do not use advertising or analytics trackers.</p>
+<h2>Payments</h2>
+<p>A subscription is $7 a month after a 7-day trial. Stripe processes that payment. Stripe's privacy policy covers card details. CloudEase stores the customer and subscription ids Stripe returns.</p>
+<h2>Contact</h2>
+<p>Questions about this page go through the <a href="/contacts">contact</a> page.</p>
+</main>
+<footer class="site-footer">
+<a href="/privacy" aria-current="page">Privacy</a>
+<a href="/terms">Terms</a>
+<a href="/contacts">Contact</a>
+</footer>
+</body>
+</html>
