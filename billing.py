@@ -50,9 +50,9 @@ def live_mode() -> bool:
 def secret_key() -> str:
     key = os.environ.get(SECRET_ENV, "").strip()
     if live_mode():
-        if not key.startswith("sk_live_"):
+        if not key.startswith(("sk_live_", "rk_live_")):
             raise BillingError(
-                "Live mode accepts only a live secret key (sk_live_...)."
+                "Live mode accepts only a live secret key (sk_live_... or rk_live_...)."
             )
         return key
     if not key:
