@@ -25,16 +25,16 @@
 <h2>Support</h2>
 <p class="muted">Submit opens your email app with this message addressed to richardcaseyhpc@protonmail.com.</p>
 <form action="mailto:richardcaseyhpc@protonmail.com" method="post" enctype="text/plain">
-<label>Name
+<label><span>Name <span class="req" aria-hidden="true">*</span></span>
 <input name="name" autocomplete="name" required>
 </label>
-<label>Email
+<label><span>Email <span class="req" aria-hidden="true">*</span></span>
 <input name="email" type="email" autocomplete="email" required>
 </label>
 <label>Phone <span class="muted">(optional)</span>
 <input name="phone" type="tel" autocomplete="tel">
 </label>
-<label>Message
+<label><span>Message <span class="req" aria-hidden="true">*</span></span>
 <textarea name="message" required></textarea>
 </label>
 <button class="button" type="submit">Submit</button>
