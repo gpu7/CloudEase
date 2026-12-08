@@ -1421,6 +1421,19 @@ header.bar nav.site-nav a {
   font-weight: 600;
   text-decoration: none;
 }
+footer.site-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  max-width: 60rem;
+  margin: 2rem auto 0;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+footer.site-footer a {
+  color: var(--ink);
+  text-decoration: none;
+}
 header.bar form { margin: 0; }
 h1 {
   margin: 0 0 0.75rem;
@@ -1602,9 +1615,15 @@ _SITE_NAV = """<nav class="site-nav" aria-label="CloudEase">
 </nav>"""
 
 _SITE_HEADER = f"""<header class="bar">
-<a class="brand" href="/">CloudEase</a>
+<a class="brand" href="https://cloudease.us/">CloudEase</a>
 {_SITE_NAV}
 </header>"""
+
+_SITE_FOOTER = """<footer class="site-footer">
+<a href="https://cloudease.us/privacy">Privacy</a>
+<a href="https://cloudease.us/terms">Terms</a>
+<a href="https://cloudease.us/contacts">Contact</a>
+</footer>"""
 
 _LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'
 
@@ -1634,7 +1653,7 @@ def _dashboard_page(
         "CloudEase",
         f"""
 <header class="bar">
-<a class="brand" href="/">CloudEase</a>
+<a class="brand" href="https://cloudease.us/">CloudEase</a>
 {_SITE_NAV}
 <p class="who">Logged in as {html.escape(username)}.</p>
 <form method="post" action="/logout">
@@ -1658,6 +1677,7 @@ def _dashboard_page(
 {_sites_html(store, user_id, token)}
 </section>
 </main>
+{_SITE_FOOTER}
 """,
     )
 
@@ -2036,6 +2056,7 @@ def _with_style(body: str) -> str:
     styled = body.replace("</head>", _HEAD_EXTRA + "</head>", 1)
     if _LOCAL_BRAND in styled:
         styled = styled.replace(_LOCAL_BRAND, _SITE_HEADER, 1)
+        styled = styled.replace("</body>", _SITE_FOOTER + "\n</body>", 1)
     return styled
 
 

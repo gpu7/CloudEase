@@ -1660,12 +1660,20 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
         'href="https://cloudease.us/pricing"',
         'href="https://cloudease.us/contacts"',
     )
+    footer = (
+        'class="site-footer"',
+        'href="https://cloudease.us/privacy"',
+        'href="https://cloudease.us/terms"',
+    )
+    brand = '<a class="brand" href="https://cloudease.us/">CloudEase</a>'
     status, login, _headers = controlplane.control_request(
         "GET", "/login", b"", {}, store=store
     )
     assert status == 200
     assert 'class="site-nav"' in login
+    assert brand in login
     assert all(link in login for link in links)
+    assert all(link in login for link in footer)
     assert "cloudease.us" not in accounts.login_page()
     assert "cloudease.us" not in accounts.register_page()
 
@@ -1673,25 +1681,32 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
         "GET", "/register", b"", {}, store=store
     )
     assert status == 200
+    assert brand in register
     assert all(link in register for link in links)
+    assert all(link in register for link in footer)
 
     status, landing, _headers = controlplane.control_request(
         "GET", "/", b"", {}, store=store
     )
     assert status == 200
+    assert brand in landing
     assert all(link in landing for link in links)
+    assert 'class="site-footer"' not in landing
 
     token = _login(store)
     status, dashboard, _headers = controlplane.control_request(
         "GET", "/", b"", _cookie(token), store=store
     )
     assert status == 200
+    assert brand in dashboard
     assert all(link in dashboard for link in links)
+    assert all(link in dashboard for link in footer)
     assert (
         dashboard.index('class="brand"')
         < dashboard.index('class="site-nav"')
         < dashboard.index('class="who"')
     )
+    assert dashboard.index("</main>") < dashboard.index('class="site-footer"')
 
 
 def test_dashboard_shows_status_words(tmp_path: Path) -> None:
