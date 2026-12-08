@@ -317,7 +317,7 @@ The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentia
 
 ## Marketing site
 
-The public pages live in `site/` and are static HTML, CSS, and one small script. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease-4gs.pages.dev>.
+The public pages live in `site/` and are static HTML, CSS, and one small script. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease-4gs.pages.dev>. Privacy is at `/privacy` and terms are at `/terms`. Every page links to them, and to Contacts, in the footer.
 
 From the repo root, after `npx wrangler login` once:
 
