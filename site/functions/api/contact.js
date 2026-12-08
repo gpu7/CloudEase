@@ -53,6 +53,7 @@ export async function onRequestPost(context) {
         phone: form.get("phone"),
         message: form.get("message"),
         company: form.get("company"),
+        turnstile: form.get("cf-turnstile-response"),
       };
     }
   } catch {
@@ -74,6 +75,26 @@ export async function onRequestPost(context) {
   }
   if (phone.length > 40) {
     return respond(400, false, "Could not send that message.");
+  }
+  const token = clean(payload.turnstile || payload["cf-turnstile-response"]);
+  if (!context.env.TURNSTILE_SECRET || !token) {
+    return respond(400, false, "Could not send that message.");
+  }
+  try {
+    const check = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        secret: context.env.TURNSTILE_SECRET,
+        response: token,
+      }),
+    });
+    const verdict = await check.json();
+    if (!verdict || !verdict.success) {
+      return respond(400, false, "Could not send that message.");
+    }
+  } catch {
+    return respond(500, false, "Could not send that message.");
   }
   if (!context.env.MAIL || typeof context.env.MAIL.fetch !== "function") {
     return respond(500, false, "Could not send that message.");

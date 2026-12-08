@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import billing
+
 COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
 TRIAL_DAYS = 7
@@ -1053,7 +1055,8 @@ def _trial_end() -> str:
 
 
 def plan_label(plan: Plan) -> str:
-    price = f"({PLAN_PRICE}, Stripe test mode)"
+    mode = "Stripe" if billing.live_mode() else "Stripe test mode"
+    price = f"({PLAN_PRICE}, {mode})"
     if plan.status == "trial":
         return f"Plan: trial until {plan.trial_ends} {price}."
     if plan.expired:

@@ -101,3 +101,4 @@ PY
 echo "Control plane URL: $CONTROL_URL"
 echo "Worker secrets were uploaded and were not printed."
 echo "Optional: npx wrangler secret put CLOUDEASE_STRIPE_SECRET_KEY"
+echo "Live Stripe stays off until CLOUDEASE_STRIPE_LIVE is 1."

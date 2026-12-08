@@ -58,7 +58,7 @@ Use a test secret key. Live keys are refused and no request is sent. Before `pyt
 export CLOUDEASE_STRIPE_SECRET_KEY=sk_test_...
 ```
 
-The value must start with `sk_test_`. A key that starts with `sk_live_` or `rk_live_` is rejected. Optionally set `CLOUDEASE_STRIPE_PRICE_ID` to a test price id that starts with `price_`. Without it, Checkout uses a $7 monthly price named CloudEase. Pay with the test card `4242 4242 4242 4242`, any future expiry, and any CVC. Keep the form at <http://127.0.0.1:8765>. Checkout returns to that address.
+The value must start with `sk_test_`. A key that starts with `sk_live_` or `rk_live_` is rejected. Optionally set `CLOUDEASE_STRIPE_PRICE_ID` to a test price id that starts with `price_`. Without it, Checkout uses a $7 monthly price named CloudEase. Pay with the test card `4242 4242 4242 4242`, any future expiry, and any CVC. Keep the form at <http://127.0.0.1:8765>. Checkout returns to that address. Leave `CLOUDEASE_STRIPE_LIVE` unset. The steps to turn live mode on are in the hosted control-plane section.
 
 Coming back from Checkout updates the plan without a webhook. Cancel, renewal, and a failed payment need the Stripe CLI:
 
@@ -235,7 +235,7 @@ Set these on the container. The Cloudflare script below uploads the ones stored 
 - `CLOUDEASE_CONTROL_PLANE_URL`, the public `https` origin of this app, with no path
 - `CLOUDEASE_STATE_BUCKET`, the private bucket from the script. Connect AWS signs `templates/cloudease-connect.json` in this bucket
 - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for `cloudease-control-plane`. The process uses them to assume `CloudEaseDeployer`. If the process is already that role, it does not assume it again
-- `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
+- `CLOUDEASE_STRIPE_SECRET_KEY`, a Stripe test secret (`sk_test_...`). Live keys are refused before any request while `CLOUDEASE_STRIPE_LIVE` is unset. The price is $7/month in test mode, same as the local form. Optional: `CLOUDEASE_STRIPE_PRICE_ID` and `CLOUDEASE_STRIPE_WEBHOOK_SECRET`
 - `PORT`, set to `8080` by the container image. When `PORT` is set, the app listens on `0.0.0.0`. Without it, `python controlplane.py` listens on `127.0.0.1:8766`
 - `CLOUDEASE_BOT_TOKEN` and `CLOUDEASE_BOT_USER`. Both are required for a Grok bot. A missing or short token, or a missing username, returns an error that names the setting. See below.
 
@@ -262,6 +262,22 @@ docker build -f controlplane/Dockerfile .
 ```
 
 To use your own hostname, add the DNS record at your DNS host, attach that route to the Worker, and set `CLOUDEASE_CONTROL_PLANE_URL` to that `https` origin with `npx wrangler secret put` from `controlplane/`. For Stripe, put `CLOUDEASE_STRIPE_SECRET_KEY` the same way. Point the webhook at `https://<host>/stripe/webhook`. In the Stripe test dashboard, turn on the customer portal once (Settings, Billing, Customer portal).
+
+Live Stripe stays off. Do not set `CLOUDEASE_STRIPE_LIVE` until the live keys are ready. The running control plane keeps refusing `sk_live_` until this code is deployed from `controlplane/`. When the keys are ready:
+
+1. In the live Stripe dashboard, create a $7/month price named CloudEase and copy its `price_...` id.
+2. Add a live webhook endpoint at `https://cloudease-control-plane.cloudease.workers.dev/stripe/webhook` for `checkout.session.completed`, `customer.subscription.updated`, and `customer.subscription.deleted`. Copy the `whsec_...` signing secret.
+3. Turn on the customer portal once (Settings, Billing, Customer portal) in the live dashboard.
+4. From `controlplane/`, upload the secrets and do not print them. The secret key must be `sk_live_...`. The price id must be `price_...`. Set `CLOUDEASE_STRIPE_LIVE` to `1`. A test key is rejected in live mode, and live mode does not invent an inline price.
+
+```bash
+npx wrangler secret put CLOUDEASE_STRIPE_SECRET_KEY
+npx wrangler secret put CLOUDEASE_STRIPE_PRICE_ID
+npx wrangler secret put CLOUDEASE_STRIPE_WEBHOOK_SECRET
+npx wrangler secret put CLOUDEASE_STRIPE_LIVE
+```
+
+5. Redeploy so the container receives the flag: `npx wrangler deploy` from `controlplane/`. A secret change is not enough on its own, because the container keeps the environment from the last start and this flag is new.
 
 The Connect AWS button loads [iam/cloudease-connect.json](iam/cloudease-connect.json) from the private state bucket at `templates/cloudease-connect.json`. Each page load signs a 7-day GET for `https://s3.us-east-1.amazonaws.com/<bucket>/templates/cloudease-connect.json` and puts that URL in the CloudFormation quick-create link. The bucket stays private. If the bucket is unset or the URL cannot be signed, the button stays off and the page says the template is not published. Uploading a new copy of the template updates the file the next signed URL fetches. A template-only upload does not need `npx wrangler deploy`. The container builds the quick-create link, including the role name, so a change to that link needs `npx wrangler deploy` from `controlplane/`.
 
@@ -317,11 +333,11 @@ The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentia
 
 ## Marketing site
 
-The public pages live in `site/`. They are static HTML and CSS, plus `site/form.js` and a Pages Function at `site/functions/api/contact.js`. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease-4gs.pages.dev>. Privacy is at `/privacy` and terms are at `/terms`. Every page links to them, and to Contacts, in the footer. Unknown paths use `site/404.html`.
+The public pages live in `site/`. They are static HTML and CSS, plus `site/form.js` and a Pages Function at `site/functions/api/contact.js`. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease.us>. Privacy is at `/privacy` and terms are at `/terms`. Every page links to them, and to Contact, in the footer. Unknown paths use `site/404.html`.
 
-The support form posts to `/api/contact`. That Pages Function checks the honeypot and the fields, then calls the private Worker `cloudease-mail`. The Worker sends through Cloudflare Email Routing from `contact@cloudease.us` and only to `richardcaseyhpc@protonmail.com`. Pages cannot hold a `send_email` binding, so the `EMAIL` binding lives in `site/mail/wrangler.jsonc`.
+The support form posts to `/api/contact`. That Pages Function checks the honeypot, Cloudflare Turnstile, and the fields, then calls the private Worker `cloudease-mail`. The Worker sends through Cloudflare Email Routing from `contact@cloudease.us` and only to `richardcaseyhpc@protonmail.com`. Pages cannot hold a `send_email` binding, so the `EMAIL` binding lives in `mail/wrangler.jsonc`. The Worker source is outside `site/` so a Pages upload does not publish it. The Turnstile secret is the Pages secret `TURNSTILE_SECRET`. Do not commit it.
 
-From `site/mail`, after `npx wrangler login` once:
+From `mail/`, after `npx wrangler login` once:
 
 ```bash
 npx --yes wrangler@4.86.0 deploy

@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://cloudease-4gs.pages.dev/sitemap.xml
+Sitemap: https://cloudease.us/sitemap.xml

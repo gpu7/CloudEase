@@ -235,6 +235,54 @@ def test_live_key_on_the_form_stays_on_the_account_page(
     assert store.plan_for(user_id).status == "trial"
 
 
+def test_live_mode_uses_a_live_key_and_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(billing.LIVE_ENV, "1")
+    monkeypatch.delenv(billing.PRICE_ENV, raising=False)
+    calls: list[tuple[object, ...]] = []
+
+    def fake_request(*args: object, **_kwargs: object) -> dict:
+        calls.append(args)
+        return {"url": CHECKOUT_URL}
+
+    monkeypatch.setattr(billing, "_request", fake_request)
+    monkeypatch.setenv(billing.SECRET_ENV, "sk_test_example")
+    with pytest.raises(billing.BillingError, match="sk_live_"):
+        billing.create_checkout(1, SUCCESS_URL, CANCEL_URL)
+    monkeypatch.setenv(billing.SECRET_ENV, "rk_live_secret")
+    with pytest.raises(billing.BillingError, match="sk_live_"):
+        billing.secret_key()
+    monkeypatch.setenv(billing.SECRET_ENV, "sk_live_example")
+    with pytest.raises(billing.BillingError, match="CLOUDEASE_STRIPE_PRICE_ID"):
+        billing.create_checkout(1, SUCCESS_URL, CANCEL_URL)
+    assert calls == []
+
+    monkeypatch.setenv(billing.PRICE_ENV, "price_live_monthly")
+    assert billing.create_checkout(4, SUCCESS_URL, CANCEL_URL) == CHECKOUT_URL
+    assert calls[0][2] == "sk_live_example"
+    body = calls[0][3]
+    assert isinstance(body, dict)
+    assert body["line_items[0][price]"] == "price_live_monthly"
+    assert "line_items[0][price_data][unit_amount]" not in body
+    monkeypatch.setenv(billing.LIVE_ENV, "true")
+    assert billing.live_mode() is True
+    monkeypatch.setenv(billing.LIVE_ENV, "0")
+    assert billing.live_mode() is False
+
+
+def test_plan_label_stays_in_test_mode_until_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = accounts.Plan(
+        status="active",
+        trial_ends="2026-12-01T00:00:00Z",
+        expired=False,
+    )
+    monkeypatch.delenv(billing.LIVE_ENV, raising=False)
+    assert "Stripe test mode" in accounts.plan_label(plan)
+    monkeypatch.setenv(billing.LIVE_ENV, "1")
+    assert "Stripe test mode" not in accounts.plan_label(plan)
+
+
 def test_return_activates_only_a_paid_session_for_this_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

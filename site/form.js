@@ -6,6 +6,15 @@
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     if (!form.reportValidity()) return;
+    var token = "";
+    if (window.turnstile && typeof window.turnstile.getResponse === "function") {
+      token = String(window.turnstile.getResponse() || "");
+    }
+    if (!token) {
+      if (sent) sent.hidden = true;
+      if (failed) failed.hidden = false;
+      return;
+    }
     var data = new FormData(form);
     var body = {
       name: String(data.get("name") || "").trim(),
@@ -13,6 +22,7 @@
       phone: String(data.get("phone") || "").trim(),
       message: String(data.get("message") || "").trim(),
       company: String(data.get("company") || "").trim(),
+      turnstile: token,
     };
     if (sent) sent.hidden = true;
     if (failed) failed.hidden = true;
@@ -31,6 +41,9 @@
     }).then(function (result) {
       if (result.ok) {
         form.reset();
+        if (window.turnstile && typeof window.turnstile.reset === "function") {
+          window.turnstile.reset();
+        }
         if (sent) sent.hidden = false;
       } else if (failed) {
         failed.hidden = false;
