@@ -1,0 +1,102 @@
+const TO = "richardcaseyhpc@protonmail.com";
+const MAX_MESSAGE = 4000;
+
+function clean(value) {
+  return String(value || "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function json(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function page(status, message) {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${status === 200 ? "Message sent" : "Message not sent"} | CloudEase</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main>
+<h1>${status === 200 ? "Message sent" : "Message not sent"}</h1>
+<p>${message}</p>
+<p><a href="/contacts">Back to contacts</a></p>
+</main>
+</body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
+export async function onRequestPost(context) {
+  const type = context.request.headers.get("content-type") || "";
+  const asJson = type.includes("application/json");
+  const respond = (status, ok, error) => {
+    if (asJson) return json(status, ok ? { ok: true } : { ok: false, error });
+    return page(status, ok ? "Thanks. Your message was sent." : error);
+  };
+  let payload;
+  try {
+    if (asJson) {
+      payload = await context.request.json();
+    } else {
+      const form = await context.request.formData();
+      payload = {
+        name: form.get("name"),
+        email: form.get("email"),
+        phone: form.get("phone"),
+        message: form.get("message"),
+        company: form.get("company"),
+      };
+    }
+  } catch {
+    return respond(400, false, "Could not send that message.");
+  }
+  if (!payload || typeof payload !== "object") {
+    return respond(400, false, "Could not send that message.");
+  }
+  if (String(payload.company || "").trim()) {
+    return respond(200, true);
+  }
+  const name = clean(payload.name);
+  const email = clean(payload.email);
+  const phone = clean(payload.phone);
+  const message = String(payload.message || "").replace(/\r\n/g, "\n").trim();
+  const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 200;
+  if (!name || name.length > 200 || !emailOk || !message || message.length > MAX_MESSAGE) {
+    return respond(400, false, "Could not send that message.");
+  }
+  if (phone.length > 40) {
+    return respond(400, false, "Could not send that message.");
+  }
+  const from = clean(context.env.CONTACT_FROM);
+  if (!from || !context.env.EMAIL || typeof context.env.EMAIL.send !== "function") {
+    return respond(500, false, "Could not send that message.");
+  }
+  const text = [
+    "Name: " + name,
+    "Email: " + email,
+    "Phone: " + (phone || "(none)"),
+    "",
+    message,
+  ].join("\n");
+  try {
+    await context.env.EMAIL.send({
+      to: TO,
+      from,
+      replyTo: email,
+      subject: "CloudEase support",
+      text,
+    });
+  } catch {
+    return respond(500, false, "Could not send that message.");
+  }
+  return respond(200, true);
+}

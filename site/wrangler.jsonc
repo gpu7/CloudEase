@@ -1,0 +1,16 @@
+{
+  // Pages reads this file from the site directory. Do not pass --config:
+  // Wrangler 4.86 rejects a custom config path for Pages.
+  // The from address must be a plain-text var named CONTACT_FROM, on a
+  // domain onboarded to Email Service. pages.dev cannot be the sender.
+  // Wrangler 4.86 does not attach send_email when it uploads a Pages project.
+  "name": "cloudease",
+  "pages_build_output_dir": ".",
+  "compatibility_date": "2026-12-08",
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "destination_address": "richardcaseyhpc@protonmail.com"
+    }
+  ]
+}
