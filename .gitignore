@@ -103,6 +103,9 @@ gitleaks-report.*
 node_modules/
 *.sqlite
 
+# Wrangler local cache
+.wrangler/
+
 # OS files
 .DS_Store
 Thumbs.db
