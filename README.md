@@ -263,12 +263,12 @@ docker build -f controlplane/Dockerfile .
 
 To use your own hostname, add the DNS record at your DNS host, attach that route to the Worker, and set `CLOUDEASE_CONTROL_PLANE_URL` to that `https` origin with `npx wrangler secret put` from `controlplane/`. For Stripe, put `CLOUDEASE_STRIPE_SECRET_KEY` the same way. Point the webhook at `https://<host>/stripe/webhook`. In the Stripe test dashboard, turn on the customer portal once (Settings, Billing, Customer portal).
 
-Live Stripe stays off. Do not set `CLOUDEASE_STRIPE_LIVE` until the live keys are ready. The running control plane keeps refusing `sk_live_` until this code is deployed from `controlplane/`. When the keys are ready:
+Live Stripe stays off. Do not set `CLOUDEASE_STRIPE_LIVE` until the live keys are ready. While that flag is unset, a key that starts with `sk_live_` or `rk_live_` is refused. When the keys are ready:
 
 1. In the live Stripe dashboard, create a $7/month price named CloudEase and copy its `price_...` id.
 2. Add a live webhook endpoint at `https://cloudease-control-plane.cloudease.workers.dev/stripe/webhook` for `checkout.session.completed`, `customer.subscription.updated`, and `customer.subscription.deleted`. Copy the `whsec_...` signing secret.
 3. Turn on the customer portal once (Settings, Billing, Customer portal) in the live dashboard.
-4. From `controlplane/`, upload the secrets and do not print them. The secret key must be `sk_live_...`. The price id must be `price_...`. Set `CLOUDEASE_STRIPE_LIVE` to `1`. A test key is rejected in live mode, and live mode does not invent an inline price.
+4. From `controlplane/`, upload the secrets and do not print them. The secret key must be `sk_live_...` or `rk_live_...`. The price id must be `price_...`. Set `CLOUDEASE_STRIPE_LIVE` to `1`. A test key is rejected in live mode, and live mode does not invent an inline price.
 
 ```bash
 npx wrangler secret put CLOUDEASE_STRIPE_SECRET_KEY

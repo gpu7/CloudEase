@@ -249,8 +249,8 @@ def test_live_mode_uses_a_live_key_and_price(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(billing.BillingError, match="sk_live_"):
         billing.create_checkout(1, SUCCESS_URL, CANCEL_URL)
     monkeypatch.setenv(billing.SECRET_ENV, "rk_live_secret")
-    with pytest.raises(billing.BillingError, match="sk_live_"):
-        billing.secret_key()
+    with pytest.raises(billing.BillingError, match="CLOUDEASE_STRIPE_PRICE_ID"):
+        billing.create_checkout(1, SUCCESS_URL, CANCEL_URL)
     monkeypatch.setenv(billing.SECRET_ENV, "sk_live_example")
     with pytest.raises(billing.BillingError, match="CLOUDEASE_STRIPE_PRICE_ID"):
         billing.create_checkout(1, SUCCESS_URL, CANCEL_URL)
@@ -263,6 +263,12 @@ def test_live_mode_uses_a_live_key_and_price(monkeypatch: pytest.MonkeyPatch) ->
     assert isinstance(body, dict)
     assert body["line_items[0][price]"] == "price_live_monthly"
     assert "line_items[0][price_data][unit_amount]" not in body
+    monkeypatch.setenv(billing.SECRET_ENV, "rk_live_secret")
+    assert billing.create_checkout(4, SUCCESS_URL, CANCEL_URL) == CHECKOUT_URL
+    assert calls[1][2] == "rk_live_secret"
+    restricted = calls[1][3]
+    assert isinstance(restricted, dict)
+    assert restricted["line_items[0][price]"] == "price_live_monthly"
     monkeypatch.setenv(billing.LIVE_ENV, "true")
     assert billing.live_mode() is True
     monkeypatch.setenv(billing.LIVE_ENV, "0")
