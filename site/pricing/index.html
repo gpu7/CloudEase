@@ -3,7 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CloudEase pricing</title>
+<title>Pricing | CloudEase</title>
+<meta name="description" content="Start a 7-day CloudEase trial. After that, the fee is $7 a month. AWS bills your account separately.">
+<meta property="og:title" content="Pricing | CloudEase">
+<meta property="og:description" content="A 7-day free trial, then $7 a month. AWS bills your account separately.">
+<meta property="og:url" content="https://cloudease-4gs.pages.dev/pricing">
+<meta property="og:type" content="website">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -13,7 +19,7 @@
 <a href="/">Home</a>
 <a href="/pricing" aria-current="page">Pricing</a>
 <a href="/contacts">Contacts</a>
-<a href="https://cloudease-control-plane.cloudease.workers.dev">Dashboard</a>
+<a href="https://cloudease-control-plane.cloudease.workers.dev/login">Log in</a>
 </nav>
 </header>
 <main>
@@ -21,33 +27,53 @@
 <p class="lead">Start with a 7-day trial. After that, CloudEase is a flat $7 a month. AWS (Amazon Web Services) bills your account separately.</p>
 <div class="plans">
 <section class="card">
-<h2>Free</h2>
-<p class="price">$0</p>
-<p class="muted">7-day trial</p>
-<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev">Start free</a>
+<h2>7-Day Free Trial</h2>
+<p class="price">7 days</p>
+<p>No CloudEase fee during the trial. AWS bills your account separately.</p>
+<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev/register">Start free</a>
 <ul>
-<li>A new CloudEase account.</li>
-<li>No CloudEase fee during the trial.</li>
-<li>Deploy to your own AWS account.</li>
+<li>No CloudEase fee for 7 days.</li>
+<li>The site stays in your AWS account.</li>
+<li>A private bucket for the site files.</li>
 <li>HTTPS, CloudFront caching, and a basic WAF (Web Application Firewall).</li>
-<li>You still pay AWS. A small site often stays near the free tier.</li>
+<li>A custom domain and a free certificate.</li>
+<li>One-click redeploy.</li>
+<li>Full teardown with Destroy.</li>
+<li>Single-page app support.</li>
 <li>No AWS console work for the usual deploy.</li>
 </ul>
 </section>
 <section class="card">
 <h2>Paid</h2>
 <p class="price">$7<span class="muted">/month</span></p>
-<p class="muted">CloudEase fee for the account</p>
-<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev">Subscribe</a>
-<p>Sign in on the dashboard, then press Subscribe. That opens Stripe Checkout. If you are not signed in, the dashboard asks you to log in first.</p>
+<p>The same hosting after the trial, for a flat fee. AWS bills your account separately.</p>
+<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev/login">Subscribe</a>
 <ul>
-<li>The same deploy: your AWS account, HTTPS, caching, and a basic WAF.</li>
-<li>Flat $7 a month after the trial.</li>
-<li>One subscription for the account. AWS is billed separately.</li>
+<li>Flat $7 a month for the account.</li>
+<li>The site stays in your AWS account.</li>
+<li>A private bucket for the site files.</li>
+<li>HTTPS, CloudFront caching, and a basic WAF (Web Application Firewall).</li>
+<li>A custom domain and a free certificate.</li>
+<li>One-click redeploy.</li>
+<li>Full teardown with Destroy.</li>
+<li>Single-page app support.</li>
 <li>No AWS console work for the usual deploy.</li>
 </ul>
 </section>
 </div>
+<h2>What AWS costs</h2>
+<p>AWS bills your account separately. A small site is about $0.02 a month without WAF, and about $6.62 a month with WAF. Those figures are estimates, not a bill.</p>
+<h2>Questions</h2>
+<dl class="faq">
+<dt>What happens after the trial?</dt>
+<dd>Deploying needs the $7 a month subscription. The trial does not remove the site.</dd>
+<dt>Who bills for AWS?</dt>
+<dd>AWS bills the account you connect. CloudEase does not bill those charges.</dd>
+<dt>How do I cancel?</dt>
+<dd>Cancel the subscription from the dashboard. Stopping it does not delete the AWS resources. Destroy does that.</dd>
+<dt>Do I need AWS skills?</dt>
+<dd>The usual deploy does not need work in the AWS console. You still need an AWS account to connect.</dd>
+</dl>
 </main>
 <footer class="site-footer">
 <a href="/privacy">Privacy</a>

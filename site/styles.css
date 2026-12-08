@@ -162,12 +162,65 @@ li { margin: 0.35rem 0; }
 
 .card ul { flex: 1; }
 
+.card h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1.05rem;
+}
+
+.card p { margin: 0.35rem 0 0; }
+
+.steps {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.75rem;
+  align-items: baseline;
+  margin: 0;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--card);
+}
+
+.steps li::before {
+  counter-increment: step;
+  content: counter(step);
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.shot {
+  margin-top: 1.5rem;
+  padding: 1.5rem;
+  border: 1px dashed #a8a29e;
+  border-radius: 0.75rem;
+  text-align: center;
+}
+
+.faq { margin: 0; }
+
+.faq dt {
+  margin-top: 1rem;
+  font-weight: 700;
+}
+
+.faq dd { margin: 0.25rem 0 0; }
+
 .contact-list {
   padding: 0;
   list-style: none;
 }
 
 form {
+  position: relative;
   display: grid;
   gap: 0.85rem;
   max-width: 28rem;
@@ -186,10 +239,45 @@ label {
 input,
 textarea {
   padding: 0.55rem 0.65rem;
-  border: 1px solid var(--line);
+  border: 1px solid #a8a29e;
   border-radius: 0.4rem;
   background: #fff;
   font: inherit;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+.button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.trap {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.form-success,
+.form-error {
+  margin: 0;
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.4rem;
+}
+
+.form-success {
+  border: 1px solid #86efac;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.form-error {
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
 }
 
 textarea {
