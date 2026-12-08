@@ -1411,6 +1411,16 @@ header.bar .who {
   margin-right: auto;
   color: var(--muted);
 }
+header.bar nav.site-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+}
+header.bar nav.site-nav a {
+  color: var(--muted);
+  font-weight: 600;
+  text-decoration: none;
+}
 header.bar form { margin: 0; }
 h1 {
   margin: 0 0 0.75rem;
@@ -1585,6 +1595,19 @@ body > form button[type="submit"] {
 </style>
 """
 
+_SITE_NAV = """<nav class="site-nav" aria-label="CloudEase">
+<a href="https://cloudease.us/">Home</a>
+<a href="https://cloudease.us/pricing">Pricing</a>
+<a href="https://cloudease.us/contacts">Contact</a>
+</nav>"""
+
+_SITE_HEADER = f"""<header class="bar">
+<a class="brand" href="/">CloudEase</a>
+{_SITE_NAV}
+</header>"""
+
+_LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'
+
 
 def _dashboard(
     status: int,
@@ -1612,6 +1635,7 @@ def _dashboard_page(
         f"""
 <header class="bar">
 <a class="brand" href="/">CloudEase</a>
+{_SITE_NAV}
 <p class="who">Logged in as {html.escape(username)}.</p>
 <form method="post" action="/logout">
 {csrf_input(token)}
@@ -1975,7 +1999,8 @@ def _job_page(job: Job) -> str:
 def _landing() -> str:
     return _page(
         "CloudEase",
-        """
+        f"""
+{_SITE_HEADER}
 <main class="wrap">
 <h1>CloudEase</h1>
 <p>Deploy a static site to your own AWS account.</p>
@@ -2008,7 +2033,10 @@ def _with_style(body: str) -> str:
     """Add the hosted stylesheet to a page built outside this module."""
     if 'name="viewport"' in body or "</head>" not in body:
         return body
-    return body.replace("</head>", _HEAD_EXTRA + "</head>", 1)
+    styled = body.replace("</head>", _HEAD_EXTRA + "</head>", 1)
+    if _LOCAL_BRAND in styled:
+        styled = styled.replace(_LOCAL_BRAND, _SITE_HEADER, 1)
+    return styled
 
 
 def _html(

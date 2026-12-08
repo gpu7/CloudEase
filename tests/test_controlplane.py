@@ -1653,6 +1653,47 @@ def test_hosted_deploy_assumes_the_deployer_before_the_customer(
     assert seen["destroy"]["role_arn"] == ROLE
 
 
+def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    links = (
+        'href="https://cloudease.us/"',
+        'href="https://cloudease.us/pricing"',
+        'href="https://cloudease.us/contacts"',
+    )
+    status, login, _headers = controlplane.control_request(
+        "GET", "/login", b"", {}, store=store
+    )
+    assert status == 200
+    assert 'class="site-nav"' in login
+    assert all(link in login for link in links)
+    assert "cloudease.us" not in accounts.login_page()
+    assert "cloudease.us" not in accounts.register_page()
+
+    status, register, _headers = controlplane.control_request(
+        "GET", "/register", b"", {}, store=store
+    )
+    assert status == 200
+    assert all(link in register for link in links)
+
+    status, landing, _headers = controlplane.control_request(
+        "GET", "/", b"", {}, store=store
+    )
+    assert status == 200
+    assert all(link in landing for link in links)
+
+    token = _login(store)
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert all(link in dashboard for link in links)
+    assert (
+        dashboard.index('class="brand"')
+        < dashboard.index('class="site-nav"')
+        < dashboard.index('class="who"')
+    )
+
+
 def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = _login(store)
