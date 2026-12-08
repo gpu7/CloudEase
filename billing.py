@@ -1,6 +1,8 @@
-"""Stripe test-mode Checkout for the local CloudEase form.
+"""Stripe Checkout for the CloudEase form.
 
-Live secret keys are refused before any request. Tests replace ``_request``.
+Live mode stays off unless ``CLOUDEASE_STRIPE_LIVE`` is ``1`` or ``true``.
+Until then a live secret key is refused before any request. Tests replace
+``_request``.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ API = "https://api.stripe.com"
 SECRET_ENV = "CLOUDEASE_STRIPE_SECRET_KEY"
 PRICE_ENV = "CLOUDEASE_STRIPE_PRICE_ID"
 WEBHOOK_ENV = "CLOUDEASE_STRIPE_WEBHOOK_SECRET"
+LIVE_ENV = "CLOUDEASE_STRIPE_LIVE"
 PRICE_CENTS = 700
 SIGNATURE_TOLERANCE = 300
 _ACTIVE = frozenset({"active", "trialing"})
@@ -40,8 +43,18 @@ class SubscriptionChange:
     plan: str
 
 
+def live_mode() -> bool:
+    return os.environ.get(LIVE_ENV, "").strip().lower() in {"1", "true"}
+
+
 def secret_key() -> str:
     key = os.environ.get(SECRET_ENV, "").strip()
+    if live_mode():
+        if not key.startswith("sk_live_"):
+            raise BillingError(
+                "Live mode accepts only a live secret key (sk_live_...)."
+            )
+        return key
     if not key:
         raise BillingError(
             "Set CLOUDEASE_STRIPE_SECRET_KEY to a Stripe test secret key (sk_test_...)."
@@ -64,6 +77,7 @@ def webhook_secret() -> str:
 
 
 def create_checkout(user_id: int, success_url: str, cancel_url: str) -> str:
+    key = secret_key()
     fields = {
         "mode": "subscription",
         "client_reference_id": str(user_id),
@@ -72,16 +86,20 @@ def create_checkout(user_id: int, success_url: str, cancel_url: str) -> str:
         "line_items[0][quantity]": "1",
     }
     price = os.environ.get(PRICE_ENV, "").strip()
+    if price and not price.startswith("price_"):
+        raise BillingError("CLOUDEASE_STRIPE_PRICE_ID must start with price_.")
+    if live_mode() and not price:
+        raise BillingError(
+            "Set CLOUDEASE_STRIPE_PRICE_ID to a live price id (price_...)."
+        )
     if price:
-        if not price.startswith("price_"):
-            raise BillingError("CLOUDEASE_STRIPE_PRICE_ID must start with price_.")
         fields["line_items[0][price]"] = price
     else:
         fields["line_items[0][price_data][currency]"] = "usd"
         fields["line_items[0][price_data][unit_amount]"] = str(PRICE_CENTS)
         fields["line_items[0][price_data][recurring][interval]"] = "month"
         fields["line_items[0][price_data][product_data][name]"] = "CloudEase"
-    created = _request("POST", "/v1/checkout/sessions", secret_key(), fields)
+    created = _request("POST", "/v1/checkout/sessions", key, fields)
     url = str(created.get("url") or "")
     if not url.startswith("https://"):
         raise BillingError("Stripe did not return a Checkout URL.")

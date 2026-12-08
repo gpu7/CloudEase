@@ -197,14 +197,6 @@ li { margin: 0.35rem 0; }
   color: var(--accent);
 }
 
-.shot {
-  margin-top: 1.5rem;
-  padding: 1.5rem;
-  border: 1px dashed #a8a29e;
-  border-radius: 0.75rem;
-  text-align: center;
-}
-
 .faq { margin: 0; }
 
 .faq dt {
@@ -239,7 +231,7 @@ label {
 input,
 textarea {
   padding: 0.55rem 0.65rem;
-  border: 1px solid #a8a29e;
+  border: 1px solid #44403c;
   border-radius: 0.4rem;
   background: #fff;
   font: inherit;

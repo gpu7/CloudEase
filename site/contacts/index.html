@@ -7,8 +7,11 @@
 <meta name="description" content="Contact CloudEase support by phone, email, or the form on this page.">
 <meta property="og:title" content="Contact | CloudEase">
 <meta property="og:description" content="Phone, email, and a support form for CloudEase.">
-<meta property="og:url" content="https://cloudease-4gs.pages.dev/contacts">
+<meta property="og:url" content="https://cloudease.us/contacts">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="CloudEase">
+<meta name="twitter:card" content="summary">
+<link rel="canonical" href="https://cloudease.us/contacts">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -18,12 +21,12 @@
 <nav>
 <a href="/">Home</a>
 <a href="/pricing">Pricing</a>
-<a href="/contacts" aria-current="page">Contacts</a>
+<a href="/contacts" aria-current="page">Contact</a>
 <a href="https://cloudease-control-plane.cloudease.workers.dev/login">Log in</a>
 </nav>
 </header>
 <main>
-<h1>Contacts</h1>
+<h1>Contact</h1>
 <ul class="contact-list">
 <li>Phone: <a href="tel:970-980-5975">970-980-5975</a></li>
 <li>Email: <a href="mailto:richardcaseyhpc@protonmail.com">richardcaseyhpc@protonmail.com</a></li>
@@ -31,27 +34,30 @@
 <h2>Support</h2>
 <form action="/api/contact" method="post">
 <label><span>Name <span class="req" aria-hidden="true">*</span></span>
-<input name="name" autocomplete="name" required>
+<input name="name" autocomplete="name" required maxlength="200">
 </label>
 <label><span>Email <span class="req" aria-hidden="true">*</span></span>
-<input name="email" type="email" autocomplete="email" required>
+<input name="email" type="email" autocomplete="email" required maxlength="200">
 </label>
 <label><span>Phone (optional)</span>
-<input name="phone" type="tel" autocomplete="tel">
+<input name="phone" type="tel" autocomplete="tel" maxlength="40">
 </label>
 <label><span>Message <span class="req" aria-hidden="true">*</span></span>
-<textarea name="message" required></textarea>
+<textarea name="message" required maxlength="4000"></textarea>
 </label>
 <div class="trap" aria-hidden="true">
 <label>Company
 <input name="company" tabindex="-1" autocomplete="off">
 </label>
 </div>
+<div class="cf-turnstile" data-sitekey="0x4AAAAAAGmYbg3a-yygKd-o"></div>
 <button class="button" type="submit">Submit</button>
-<p id="sent" class="form-success" hidden>Thanks. Your message was sent.</p>
-<p id="form-error" class="form-error" hidden>Could not send that message. Try again, or email richardcaseyhpc@protonmail.com.</p>
+<p id="sent" class="form-success" role="status" aria-live="polite" hidden>Thanks. Your message was sent.</p>
+<p id="form-error" class="form-error" role="alert" hidden>Could not send that message. Try again, or email richardcaseyhpc@protonmail.com.</p>
 </form>
+<p class="muted">We usually reply within one business day.</p>
 <p class="muted">This form emails CloudEase support. See the <a href="/privacy">privacy</a> page for what we store. We do not sell personal information.</p>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
 </main>
 <footer class="site-footer">
 <a href="/privacy">Privacy</a>
