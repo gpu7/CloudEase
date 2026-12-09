@@ -68,13 +68,28 @@ export class ControlPlane extends Container {
 
   constructor(ctx, env) {
     super(ctx, env);
-    // Read at construction. The container keeps these until it next starts.
+    // fetch refreshes this. A running container keeps the env from its start.
     this.envVars = containerEnvironment(env);
     this.progressJob = "";
     this.progressCount = 0;
   }
 
+  async applyContainerEnv() {
+    const next = containerEnvironment(this.env);
+    this.envVars = next;
+    const names = Object.keys(next).sort().join("\n");
+    const stored = await this.ctx.storage.get("containerEnvNames");
+    if (stored === names) {
+      return;
+    }
+    if (this.container.running) {
+      await this.destroy();
+    }
+    await this.ctx.storage.put("containerEnvNames", names);
+  }
+
   async fetch(request) {
+    await this.ctx.blockConcurrencyWhile(() => this.applyContainerEnv());
     const response = await this.forward(request);
     if (!isBotPath(request.url) || request.headers.get(BOT_RETRY) === "1") {
       return response;
