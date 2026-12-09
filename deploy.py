@@ -57,6 +57,7 @@ from accounts import (
     login_page,
     plan_override_enabled,
     register_page,
+    require_email,
     set_cookie_header,
 )
 
@@ -2108,10 +2109,11 @@ def _register(
     username = _form_field(fields, "username")
     password = _form_field(fields, "password")
     confirm = _form_field(fields, "confirm")
+    email = _form_field(fields, "email")
     try:
-        token = store.register(username, password, confirm)
+        token = store.register(username, password, confirm, email=require_email(email))
     except AccountError as exc:
-        return 400, register_page(str(exc), username), []
+        return 400, register_page(str(exc), username, email), []
     return _see_other("/account", set_cookie_header(token))
 
 

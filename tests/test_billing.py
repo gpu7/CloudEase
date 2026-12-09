@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Self
 from urllib.error import HTTPError
@@ -295,18 +296,35 @@ def test_live_mode_uses_a_live_key_and_price(monkeypatch: pytest.MonkeyPatch) ->
     assert billing.live_mode() is False
 
 
-def test_plan_label_stays_in_test_mode_until_live(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    plan = accounts.Plan(
-        status="active",
-        trial_ends="2026-12-01T00:00:00Z",
-        expired=False,
+def test_plan_label_names_the_trial_and_the_price() -> None:
+    soon = datetime.now(UTC) + timedelta(days=6, hours=2)
+    ends = soon.strftime("%Y-%m-%d %H:%M:%S UTC")
+    trial = accounts.Plan(status="trial", trial_ends=ends, expired=False)
+    assert accounts.plan_label(trial) == "Free trial: 6 days left. Then $7/month."
+    one = datetime.now(UTC) + timedelta(days=1, hours=2)
+    one_ends = one.strftime("%Y-%m-%d %H:%M:%S UTC")
+    assert (
+        accounts.plan_label(
+            accounts.Plan(status="trial", trial_ends=one_ends, expired=False)
+        )
+        == "Free trial: 1 day left. Then $7/month."
     )
-    monkeypatch.delenv(billing.LIVE_ENV, raising=False)
-    assert "Stripe test mode" in accounts.plan_label(plan)
-    monkeypatch.setenv(billing.LIVE_ENV, "1")
-    assert "Stripe test mode" not in accounts.plan_label(plan)
+    short = datetime.now(UTC) + timedelta(hours=3)
+    short_ends = short.strftime("%Y-%m-%d %H:%M:%S UTC")
+    assert (
+        accounts.plan_label(
+            accounts.Plan(status="trial", trial_ends=short_ends, expired=False)
+        )
+        == "Free trial: less than 1 day left. Then $7/month."
+    )
+    ended = accounts.Plan(status="inactive", trial_ends=ends, expired=True)
+    assert accounts.plan_label(ended) == "Free trial ended. Then $7/month."
+    active = accounts.Plan(status="active", trial_ends="", expired=False)
+    assert accounts.plan_label(active) == "Active. $7/month."
+    inactive = accounts.Plan(status="inactive", trial_ends="", expired=False)
+    assert accounts.plan_label(inactive) == "Inactive."
+    assert "Stripe" not in accounts.plan_label(trial)
+    assert "Stripe" not in accounts.plan_label(active)
 
 
 def test_return_activates_only_a_paid_session_for_this_user(

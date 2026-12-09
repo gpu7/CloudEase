@@ -607,7 +607,7 @@ def test_upload_deploy_stores_the_cloudfront_url(
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
     href = html.unescape(page.split('href="', 1)[1].split('"', 1)[0])
     assert href == SITE_URL
-    assert calls[0]["waf"] is True
+    assert calls[0]["waf"] is False
     assert calls[0]["role_arn"] == ROLE
     assert calls[0]["external_id"] == EXTERNAL
     saved = store.list_hosted_sites(user_id)[0]
@@ -627,7 +627,7 @@ def test_hosted_deploy_logs_progress_without_secrets(
 
     def fake_deploy(folder: Path, **kwargs: object) -> str:
         assert folder.is_dir()
-        assert kwargs["waf"] is True
+        assert kwargs["waf"] is False
         assert kwargs["role_arn"] == ROLE
         assert kwargs["external_id"] == EXTERNAL
         assert kwargs["domain"] is None
@@ -884,7 +884,7 @@ def test_hosted_destroy_logs_progress_without_secrets(
     status, _page, response_headers = controlplane.control_request(
         "POST",
         "/destroy",
-        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _form({"site_id": str(site_id), "confirm": "docs"}, token),
         _cookie(token),
         store=store,
     )
@@ -939,7 +939,7 @@ def test_hosted_destroy_error_log_redacts_secrets(
     status, _page, response_headers = controlplane.control_request(
         "POST",
         "/destroy",
-        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _form({"site_id": str(site_id), "confirm": "docs"}, token),
         _cookie(token),
         store=store,
     )
@@ -1105,7 +1105,7 @@ def test_folder_upload_deploys_static_files_at_the_site_root(
     assert status == 303
     page = _job_page(store, token, response_headers)
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
-    assert calls[0]["waf"] is True
+    assert calls[0]["waf"] is False
     assert calls[0]["role_arn"] == ROLE
     assert calls[0]["external_id"] == EXTERNAL
     assert store.list_hosted_sites(user_id)[0].name == "Site"
@@ -1277,7 +1277,7 @@ def test_redeploy_and_destroy_use_the_saved_role(
         .split("<", 1)[0]
         == "done"
     )
-    assert deploys[-1]["waf"] is True
+    assert deploys[-1]["waf"] is False
     assert deploys[-1]["role_arn"] == ROLE
     assert deploys[-1]["external_id"] == EXTERNAL
 
@@ -1290,12 +1290,30 @@ def test_redeploy_and_destroy_use_the_saved_role(
     )
     assert status == 200
     assert "Destroy this site" in page
+    assert "CloudFront distribution" in page
+    assert "S3 bucket" in page
+    assert "The WAF" in page
+    assert "The certificate" in page
+    assert "saved upload copy" in page
+    assert "cannot be undone" in page
+    assert "Type docs to confirm" in page
+    assert destroys == []
+
+    status, refused, _headers = controlplane.control_request(
+        "POST",
+        "/destroy",
+        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 200
+    assert "Type the site name to destroy this site." in refused
     assert destroys == []
 
     status, _page, response_headers = controlplane.control_request(
         "POST",
         "/destroy",
-        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _form({"site_id": str(site_id), "confirm": "docs"}, token),
         _cookie(token),
         store=store,
     )
@@ -1785,12 +1803,12 @@ def test_hosted_deploy_assumes_the_deployer_before_the_customer(
     assert seen["deploy"]["session"] == "operator-session"
     assert seen["deploy"]["role_arn"] == ROLE
     assert seen["deploy"]["external_id"] == EXTERNAL
-    assert seen["deploy"]["waf"] is True
+    assert seen["deploy"]["waf"] is False
     site_id = store.list_hosted_sites(user_id)[0].id
     status, _page, response_headers = controlplane.control_request(
         "POST",
         "/destroy",
-        _form({"site_id": str(site_id), "confirm": "yes"}, token),
+        _form({"site_id": str(site_id), "confirm": "docs"}, token),
         _cookie(token),
         store=store,
     )
@@ -1823,7 +1841,6 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert all(link in login for link in links)
     assert all(link in login for link in footer)
     assert "cloudease.us" not in accounts.login_page()
-    assert "cloudease.us" not in accounts.register_page()
 
     status, register, _headers = controlplane.control_request(
         "GET", "/register", b"", {}, store=store
@@ -1880,7 +1897,12 @@ def test_hosted_login_and_logout_set_the_marketing_nav_flag(tmp_path: Path) -> N
         "POST",
         "/register",
         _form(
-            {"username": "ada", "password": "password1", "confirm": "password1"},
+            {
+                "username": "ada",
+                "email": "ada@example.com",
+                "password": "password1",
+                "confirm": "password1",
+            },
             "",
         ),
         {},
@@ -1986,15 +2008,22 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     finished.url = SITE_URL
     done_page = controlplane._job_page(finished)
     assert done_page.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
-    assert _refresh_content(done_page) == "3; url=/"
+    assert _refresh_content(done_page) == ""
     assert "Sites" in done_page
+    assert "returns to your sites" not in done_page
 
     destroyed = controlplane.Job("job-destroyed", user_id)
     destroyed.status = "done"
     destroyed.message = "Destroyed."
     gone = controlplane._job_page(destroyed)
     assert gone.split('class="status ok">', 1)[1].split("<", 1)[0] == "Destroyed"
-    assert _refresh_content(gone) == "3; url=/"
+    assert _refresh_content(gone) == ""
+    assert "Sites" in gone
+
+    destroying = controlplane.Job("job-destroying", user_id, "destroy")
+    destroying_page = controlplane._job_page(destroying)
+    assert "Destroying…" in destroying_page
+    assert _refresh_content(destroying_page) == "3"
 
 
 def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
@@ -2031,6 +2060,98 @@ def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
     assert f'id="cost-{waiting}"' not in page
     assert "Not a bill." in page
     assert "webacl" not in page
+    new_form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert "Basic firewall (WAF)" in new_form
+    assert 'name="waf" value="yes"' in new_form
+    assert "checked" not in new_form
+    assert deploy.monthly_cost_brief(False) in new_form
+    assert f'data-on="{deploy.monthly_cost_brief(True)}"' in new_form
+    assert "Optional, e.g. www.example.com." in new_form
+    assert "After deploy we show the DNS records to add." in new_form
+    priced_item = page.split(f'id="site-{priced}"', 1)[1].split("</li>", 1)[0]
+    plain_item = page.split(f'id="site-{plain}"', 1)[1].split("</li>", 1)[0]
+    assert 'name="waf" value="yes" checked' in priced_item
+    assert deploy.monthly_cost_brief(True) in priced_item
+    assert 'name="waf" value="yes" checked' not in plain_item
+    assert "Optional, e.g. www.example.com." in plain_item
+
+
+def test_checked_firewall_is_sent_to_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    calls: list[dict] = []
+
+    def fake_deploy(_folder: Path, **kwargs: object) -> str:
+        calls.append(kwargs)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(
+        token,
+        "docs/index.html",
+        b"<h1>Hi</h1>",
+        {"name": "docs", "waf": "yes"},
+    )
+    headers.update(_cookie(token))
+    status, _page, _headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    assert calls[0]["waf"] is True
+    site_id = store.list_hosted_sites(user_id)[0].id
+    status, _page, _headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": str(site_id), "waf": "yes"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert calls[-1]["waf"] is True
+
+
+def test_dashboard_shows_a_test_mode_badge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(billing.LIVE_ENV, raising=False)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="stripe-mode">Test mode' in page
+    assert page.index('id="stripe-mode"') < page.index(">Subscribe</button>")
+    assert "Stripe test mode" not in page.split('id="plan">', 1)[1].split("</p>", 1)[0]
+
+    monkeypatch.setenv(billing.LIVE_ENV, "1")
+    status, live, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert "Test mode" not in live
+    assert ">Subscribe</button>" in live
+
+    monkeypatch.delenv(billing.LIVE_ENV, raising=False)
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_test",
+        subscription_id="sub_test",
+        plan="active",
+    )
+    status, active, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="stripe-mode">Test mode' in active
+    assert 'href="/billing/portal">Manage billing</a>' in active
+    assert active.index('id="stripe-mode"') < active.index("Manage billing")
 
 
 def test_wrangler_builds_the_image_from_the_repo_root() -> None:
