@@ -21,6 +21,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 _SQLITE_KEY = "control.sqlite"
 _SITES_PREFIX = "sites/"
+_ENCRYPTED = {"ServerSideEncryption": "AES256"}
 
 
 def bucket_name() -> str | None:
@@ -99,7 +100,7 @@ def _upload_database(client, bucket: str, path: Path) -> None:
                 dest.close()
         finally:
             source.close()
-        client.upload_file(str(snapshot), bucket, _SQLITE_KEY)
+        client.upload_file(str(snapshot), bucket, _SQLITE_KEY, ExtraArgs=_ENCRYPTED)
     finally:
         snapshot.unlink(missing_ok=True)
 
@@ -115,7 +116,7 @@ def _upload_sites(client, bucket: str, root: Path) -> None:
                 continue
             local[_SITES_PREFIX + relative] = path
     for key, path in local.items():
-        client.upload_file(str(path), bucket, key)
+        client.upload_file(str(path), bucket, key, ExtraArgs=_ENCRYPTED)
     for key in _list_keys(client, bucket, _SITES_PREFIX):
         if key not in local and _safe_site_key(key) is not None:
             client.delete_object(Bucket=bucket, Key=key)

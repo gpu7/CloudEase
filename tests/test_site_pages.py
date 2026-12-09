@@ -15,7 +15,8 @@ def test_terms_and_privacy_name_the_contact_email() -> None:
         page = _page(name)
         assert f'href="mailto:{EMAIL}"' in page
         assert EMAIL in page
-        assert "Stripe test mode" in page
+        assert "Stripe test mode" not in page
+        assert "not a live charge yet" not in page
         if name == "privacy/index.html":
             assert "Your email address." in page
         assert "in the AWS account you connect" in page
@@ -96,6 +97,21 @@ def test_pages_share_the_preview_image() -> None:
         assert 'property="og:image:height" content="630"' in page
         assert 'name="twitter:card" content="summary_large_image"' in page
         assert 'name="twitter:image" content="https://cloudease.us/og.png"' in page
+
+
+def test_marketing_pages_describe_live_billing() -> None:
+    for name in (
+        "pricing/index.html",
+        "faq/index.html",
+        "terms/index.html",
+        "privacy/index.html",
+    ):
+        page = _page(name)
+        assert "Stripe test mode" not in page
+        assert "not a live charge yet" not in page
+        assert "$7" in page
+        assert "Stripe" in page
+        assert "AWS" in page
 
 
 def test_pricing_lists_features_once() -> None:

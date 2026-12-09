@@ -1468,7 +1468,7 @@ def test_checkout_uses_the_public_base(
 ) -> None:
     seen: dict[str, object] = {}
 
-    def fake_checkout(user_id: int, success: str, cancel: str) -> str:
+    def fake_checkout(user_id: int, success: str, cancel: str, **_extra: object) -> str:
         seen["user"] = user_id
         seen["success"] = success
         seen["cancel"] = cancel
@@ -1566,7 +1566,9 @@ def test_paid_return_activates_the_plan(
 def test_active_checkout_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fake_checkout(_user_id: int, _success: str, _cancel: str) -> str:
+    def fake_checkout(
+        _user_id: int, _success: str, _cancel: str, **_extra: object
+    ) -> str:
         raise AssertionError("checkout should not run")
 
     monkeypatch.setattr(billing, "create_checkout", fake_checkout)
@@ -3099,3 +3101,225 @@ def test_csrf_secret_survives_reopening_the_database(tmp_path: Path) -> None:
     )
     assert status == 400
     assert "Unknown username or password." in page
+
+
+def test_worker_keeps_the_container_awake_while_a_job_is_busy() -> None:
+    text = (
+        Path(__file__).resolve().parents[1] / "controlplane" / "worker.js"
+    ).read_text()
+    assert 'sleepAfter = "10m"' in text
+    assert "X-CloudEase-Busy" in text
+    assert "renewActivityTimeout()" in text
+    assert "http://container/stay" in text
+    assert "super.alarm" in text
+    assert "scheduleBusyAlarm" in text
+
+
+def test_stay_reports_busy_without_job_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_jobs()
+    held: list[object] = []
+    monkeypatch.setattr(controlplane, "spawn", lambda fn: held.append(fn))
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    status, body, headers = controlplane.control_request(
+        "GET", "/stay", b"", {}, store=store
+    )
+    assert status == 200
+    assert body == "idle"
+    assert "X-CloudEase-Busy" not in dict(headers)
+    upload, upload_headers = _upload(
+        token, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"}
+    )
+    upload_headers.update(_cookie(token))
+    status, _page, _started = controlplane.control_request(
+        "POST", "/deploy", upload, upload_headers, store=store
+    )
+    assert status == 303
+    assert len(held) == 1
+    status, body, headers = controlplane.control_request(
+        "GET", "/stay", b"", {}, store=store
+    )
+    assert status == 200
+    assert body == "busy"
+    assert dict(headers)["X-CloudEase-Busy"] == "1"
+    assert str(user_id) not in body
+    assert "docs" not in body
+    assert ROLE not in body
+    _clear_jobs()
+
+
+def test_saved_job_survives_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[Path] = []
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        calls.append(folder)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.setattr(controlplane, "operator_session", lambda *_a, **_k: None)
+    _sync(monkeypatch)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    folder = controlplane.sites_root_for(store) / "ada" / "docs"
+    folder.mkdir(parents=True)
+    (folder / "index.html").write_text("hello", encoding="utf-8")
+    site_id = store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+    job_id = "saved-job-1"
+    store.save_hosted_job(job_id, user_id, site_id, "deploy", "running")
+    store.append_hosted_job_log(job_id, "2026-12-09T00:00:00Z starting deploy")
+    _clear_jobs()
+    status, page, _headers = controlplane.control_request(
+        "GET", f"/jobs/{job_id}", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert "Deploying" in page
+    assert "starting deploy" in page
+    assert calls == []
+
+    controlplane.resume_hosted_jobs(store)
+    assert calls == [folder.resolve()]
+    saved = store.hosted_job(user_id, job_id)
+    assert saved is not None
+    assert saved.status == "done"
+    assert saved.url == SITE_URL
+    status, page, _headers = controlplane.control_request(
+        "GET", f"/jobs/{job_id}", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert SITE_URL in page
+    _clear_jobs()
+
+
+def test_backup_failure_does_not_fail_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import controlstate
+
+    def boom() -> bool:
+        raise OSError("secret-site-path")
+
+    monkeypatch.setattr(controlstate, "backup", boom)
+    _sync(monkeypatch)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    folder = controlplane.sites_root_for(store) / "ada" / "docs"
+    folder.mkdir(parents=True)
+    site_id = store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+
+    def work(job_id: str) -> None:
+        controlplane._finish_job(job_id, "done", SITE_URL, "")
+
+    job_id = controlplane._start_job(user_id, work, store=store, site_id=site_id)
+    assert job_id is not None
+    saved = store.hosted_job(user_id, job_id)
+    assert saved is not None
+    assert saved.status == "done"
+    logged = capsys.readouterr().err
+    assert "CloudEase backup failed: OSError" in logged
+    assert "secret-site-path" not in logged
+    assert str(folder) not in logged
+    _clear_jobs()
+
+
+def test_hosted_grace_keeps_manage_billing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_123",
+        subscription_id="sub_123",
+        plan="active",
+    )
+    event = {
+        "id": "evt_grace",
+        "type": "customer.subscription.updated",
+        "data": {
+            "object": {
+                "id": "sub_123",
+                "customer": "cus_123",
+                "status": "past_due",
+            }
+        },
+    }
+    monkeypatch.delenv(billing.SECRET_ENV, raising=False)
+    monkeypatch.delenv(billing.LIVE_ENV, raising=False)
+    monkeypatch.setattr(
+        billing,
+        "retrieve_subscription",
+        lambda _subscription_id: {
+            "id": "sub_123",
+            "customer": "cus_123",
+            "status": "past_due",
+        },
+    )
+    monkeypatch.setattr(billing, "verify_webhook", lambda _payload, _header: event)
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        b"{}",
+        {"Stripe-Signature": "t=1,v1=abc"},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    plan = store.plan_for(user_id)
+    assert plan.status == "active"
+    assert plan.grace_until
+    assert store.can_deploy(user_id) is True
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert "Your last payment did not go through." in page
+    assert "Manage billing" in page
+    assert 'id="stripe-mode">Test mode' in page
+    paid = {
+        "id": "evt_paid",
+        "type": "customer.subscription.updated",
+        "data": {
+            "object": {
+                "id": "sub_123",
+                "customer": "cus_123",
+                "status": "active",
+            }
+        },
+    }
+    monkeypatch.setattr(billing, "verify_webhook", lambda _payload, _header: paid)
+    status, _body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        b"{}",
+        {"Stripe-Signature": "t=1,v1=abc"},
+        store=store,
+    )
+    assert status == 200
+    assert store.plan_for(user_id).grace_until == ""
+    monkeypatch.setattr(billing, "verify_webhook", lambda _payload, _header: event)
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        b"{}",
+        {"Stripe-Signature": "t=1,v1=abc"},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    assert store.plan_for(user_id).status == "active"
+    assert store.plan_for(user_id).grace_until == ""

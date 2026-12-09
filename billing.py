@@ -26,6 +26,7 @@ LIVE_ENV = "CLOUDEASE_STRIPE_LIVE"
 PRICE_CENTS = 700
 SIGNATURE_TOLERANCE = 300
 _ACTIVE = frozenset({"active", "trialing"})
+_GRACE = frozenset({"past_due", "unpaid", "incomplete"})
 _SESSION_ID = re.compile(r"cs_[A-Za-z0-9_]+")
 _SUBSCRIPTION_ID = re.compile(r"sub_[A-Za-z0-9_]+")
 _CUSTOMER_ID = re.compile(r"cus_[A-Za-z0-9_]+")
@@ -76,7 +77,14 @@ def webhook_secret() -> str:
     return secret
 
 
-def create_checkout(user_id: int, success_url: str, cancel_url: str) -> str:
+def create_checkout(
+    user_id: int,
+    success_url: str,
+    cancel_url: str,
+    *,
+    email: str = "",
+    customer_id: str = "",
+) -> str:
     key = secret_key()
     fields = {
         "mode": "subscription",
@@ -85,6 +93,12 @@ def create_checkout(user_id: int, success_url: str, cancel_url: str) -> str:
         "cancel_url": cancel_url,
         "line_items[0][quantity]": "1",
     }
+    # An existing customer gets the receipt on that record. A new one gets
+    # the address so Stripe can email it. Empty values send neither.
+    if customer_id:
+        fields["customer"] = customer_id
+    elif email:
+        fields["customer_email"] = email
     price = os.environ.get(PRICE_ENV, "").strip()
     if price and not price.startswith("price_"):
         raise BillingError("CLOUDEASE_STRIPE_PRICE_ID must start with price_.")
@@ -146,6 +160,8 @@ def plan_from_subscription(subscription: dict) -> str:
     status = str(subscription.get("status") or "")
     if status in _ACTIVE:
         return "active"
+    if status in _GRACE:
+        return "grace"
     return "inactive"
 
 

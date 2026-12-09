@@ -37,6 +37,7 @@ from accounts import (
     PLAN_OVERRIDE_DENIED,
     AccountError,
     AccountStore,
+    HostedJob,
     HostedSite,
     clear_cookie_header,
     cookie_token,
@@ -91,6 +92,11 @@ class Job:
         self.url = ""
         self.message = ""
         self.lines: list[str] = []
+        self.store: AccountStore | None = None
+        self.site_id = 0
+        self.waf = True
+        self.domain = ""
+        self.refresh = False
 
 
 _jobs_lock = threading.Lock()
@@ -373,7 +379,12 @@ def control_request(
         )
     finally:
         reset_csrf(csrf_token)
-    return status, response, _with_security(response_headers)
+    secured = _with_security(response_headers)
+    if _container_busy():
+        names = {name.lower() for name, _value in secured}
+        if "x-cloudease-busy" not in names:
+            secured.append(("X-CloudEase-Busy", "1"))
+    return status, response, secured
 
 
 def _control_request(
@@ -393,6 +404,8 @@ def _control_request(
         return _callback(method, body, store)
     if route == "/stripe/webhook":
         return _webhook(method, body, received, store)
+    if route == "/stay":
+        return _stay(method)
     if route == "/":
         return _home(method, store, received)
     if route == "/register":
@@ -506,7 +519,9 @@ def make_server(
 
 def main() -> None:
     host, port = listen_address()
-    server = make_server(AccountStore(db_path()), host, port)
+    store = AccountStore(db_path())
+    resume_hosted_jobs(store)
+    server = make_server(store, host, port)
     print(f"CloudEase control plane at http://{host}:{port}", flush=True)
     server.serve_forever()
 
@@ -867,11 +882,14 @@ def _checkout(
             "This account already has an active plan.",
         )
     base = public_base()
+    customer_id, _subscription_id = store.stripe_ids(user_id)
     try:
         url = billing.create_checkout(
             user_id,
             f"{base}/billing/return?session_id={{CHECKOUT_SESSION_ID}}",
             f"{base}/billing/cancel",
+            email=store.email_for(user_id),
+            customer_id=customer_id,
         )
     except billing.BillingError as exc:
         return _dashboard(400, store, user_id, username, token, str(exc))
@@ -970,18 +988,7 @@ def _webhook(
         event = billing.verify_webhook(body, _header(headers, "Stripe-Signature"))
     except billing.BillingError as exc:
         return 400, str(exc), [("Content-Type", "text/plain; charset=utf-8")]
-    change = billing.change_from_event(event)
-    if change is None:
-        return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
-    user_id = _user_for_billing_change(store, change)
-    if user_id is None:
-        return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
-    store.set_stripe_billing(
-        user_id,
-        customer_id=change.customer_id,
-        subscription_id=change.subscription_id,
-        plan=change.plan,
-    )
+    _apply_stripe_event(store, event)
     return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
 
 
@@ -1091,6 +1098,10 @@ def _deploy(
         lambda current, site=site_id, chosen=domain, use_waf=use_waf: _run_deploy(
             store, user_id, site, current, False, domain=chosen, waf=use_waf
         ),
+        store=store,
+        site_id=site_id,
+        waf=use_waf,
+        domain=domain or "",
     )
     if job_id is None:
         return _dashboard(409, store, user_id, username, token, BUSY)
@@ -1140,6 +1151,11 @@ def _redeploy(
         return _dashboard(409, store, user_id, username, token, BUSY)
     refresh = site.source_kind == "git"
     uploaded = files if site.source_kind == "upload" else []
+    if uploaded:
+        try:
+            replace_saved_upload(_site_folder(store, site), uploaded)
+        except ControlError as exc:
+            return _dashboard(400, store, user_id, username, token, str(exc))
     use_waf = _form_waf(fields)
     job_id = _start_job(
         user_id,
@@ -1155,6 +1171,11 @@ def _redeploy(
                 waf=use_waf,
             )
         ),
+        store=store,
+        site_id=site.id,
+        waf=use_waf,
+        domain=domain or "",
+        refresh=refresh,
     )
     if job_id is None:
         return _dashboard(409, store, user_id, username, token, BUSY)
@@ -1199,6 +1220,8 @@ def _destroy(
         user_id,
         lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
         "destroy",
+        store=store,
+        site_id=site.id,
     )
     if job_id is None:
         return _dashboard(409, store, user_id, username, token, BUSY)
@@ -1216,7 +1239,7 @@ def _job(
     user_id, _username, _token = _session(store, headers)
     if user_id is None:
         return _html(200, _hosted_login("Log in to see your account."))
-    job = _job_for(user_id, job_id)
+    job = _job_for(user_id, job_id, store)
     if job is None:
         return _missing()
     return _html(200, _job_page(job), _progress_header(job))
@@ -1251,10 +1274,23 @@ def _prepare_site(
 
 
 def _record_progress(job_id: str, line: str) -> None:
+    store: AccountStore | None = None
     with _jobs_lock:
         job = _jobs.get(job_id)
-        if job is not None:
-            job.lines.append(line)
+        if job is None:
+            return
+        job.lines.append(line)
+        store = job.store
+    if store is None:
+        return
+    try:
+        store.append_hosted_job_log(job_id, line)
+    except sqlite3.Error as exc:
+        print(
+            f"CloudEase job save failed: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _show_role(job_id: str, role_arn: str) -> None:
@@ -1398,8 +1434,149 @@ def _account_busy(user_id: int) -> bool:
         return user_id in _running and user_id in _waiting
 
 
+def _container_busy() -> bool:
+    with _jobs_lock:
+        return bool(_running or _waiting)
+
+
+def _stay(method: str) -> tuple[int, str, list[tuple[str, str]]]:
+    """Busy or idle. No job id, role, or path."""
+    if method != "GET":
+        return _missing()
+    text = "busy" if _container_busy() else "idle"
+    return 200, text, [("Content-Type", "text/plain; charset=utf-8")]
+
+
+def _backup_quietly() -> None:
+    """Copy state after a job is saved. A failure does not fail the job."""
+    try:
+        import controlstate
+
+        controlstate.backup()
+    except (OSError, sqlite3.Error, BotoCoreError, ClientError) as exc:
+        print(
+            f"CloudEase backup failed: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _site_folder(store: AccountStore, site: HostedSite) -> Path:
+    base = os.path.realpath(sites_root_for(store))
+    target = os.path.realpath(site.folder)
+    if not target.startswith(base + os.sep):
+        raise ControlError("Saved site folder is not available.")
+    return Path(target)
+
+
+def _job_from_saved(saved: HostedJob) -> Job:
+    job = Job(saved.id, saved.user_id, saved.kind)
+    job.status = saved.status
+    job.url = saved.url
+    job.message = saved.message
+    job.lines = [line for line in saved.log.split("\n") if line]
+    job.site_id = saved.site_id
+    job.waf = saved.waf
+    job.domain = saved.domain
+    job.refresh = saved.refresh
+    return job
+
+
+def _work_for_saved(store: AccountStore, saved: HostedJob) -> Callable[[str], None]:
+    """Rebuild a deploy or destroy from the saved row. Uploads are already on disk."""
+    domain = saved.domain or None
+    site_id = saved.site_id
+    user_id = saved.user_id
+    if saved.kind == "destroy":
+        return lambda job_id: _run_destroy(store, user_id, site_id, job_id)
+    refresh = saved.refresh
+    waf = saved.waf
+    return lambda job_id: _run_deploy(
+        store,
+        user_id,
+        site_id,
+        job_id,
+        refresh,
+        domain=domain,
+        waf=waf,
+    )
+
+
+def _adopt_saved(store: AccountStore, saved: HostedJob, status: str) -> Job:
+    job = _job_from_saved(saved)
+    job.store = store
+    job.status = status
+    _jobs[job.id] = job
+    return job
+
+
+def resume_hosted_jobs(store: AccountStore) -> None:
+    """Continue queued and running jobs after a restart. Tests do not call this."""
+    grouped: dict[int, list[HostedJob]] = {}
+    for saved in store.unfinished_hosted_jobs():
+        grouped.setdefault(saved.user_id, []).append(saved)
+    for user_id, rows in grouped.items():
+        _resume_user(store, user_id, rows[:2])
+
+
+def _resume_user(store: AccountStore, user_id: int, rows: list[HostedJob]) -> None:
+    if not rows:
+        return
+    starter: Callable[[], None] | None = None
+    with _jobs_lock:
+        if user_id in _running or user_id in _waiting:
+            return
+        _adopt_saved(store, rows[0], "running")
+        _running[user_id] = rows[0].id
+        starter = _job_runner(user_id, rows[0].id, _work_for_saved(store, rows[0]))
+        if len(rows) > 1:
+            _adopt_saved(store, rows[1], "queued")
+            _waiting[user_id] = (rows[1].id, _work_for_saved(store, rows[1]))
+    try:
+        store.update_hosted_job(rows[0].id, status="running")
+    except sqlite3.Error as exc:
+        print(
+            f"CloudEase job save failed: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+    if starter is not None:
+        spawn(starter)
+
+
+def _pull_queued_job(store: AccountStore, user_id: int) -> Callable[[], None] | None:
+    with _jobs_lock:
+        skip = set(_jobs)
+    saved = store.next_queued_hosted_job(user_id, skip)
+    if saved is None:
+        return None
+    work = _work_for_saved(store, saved)
+    with _jobs_lock:
+        if user_id in _running or saved.id in _jobs:
+            return None
+        _adopt_saved(store, saved, "running")
+        _running[user_id] = saved.id
+    try:
+        store.update_hosted_job(saved.id, status="running")
+    except sqlite3.Error as exc:
+        print(
+            f"CloudEase job save failed: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return _job_runner(user_id, saved.id, work)
+
+
 def _start_job(
-    user_id: int, work: Callable[[str], None], kind: str = "deploy"
+    user_id: int,
+    work: Callable[[str], None],
+    kind: str = "deploy",
+    *,
+    store: AccountStore | None = None,
+    site_id: int = 0,
+    waf: bool = True,
+    domain: str = "",
+    refresh: bool = False,
 ) -> str | None:
     """Run one change for this account, or keep one waiter. None if both are full."""
     job_id = secrets.token_urlsafe(16)
@@ -1408,13 +1585,39 @@ def _start_job(
         if user_id in _running and user_id in _waiting:
             return None
         job = Job(job_id, user_id, kind)
+        job.store = store
+        job.site_id = site_id
+        job.waf = waf
+        job.domain = domain
+        job.refresh = refresh
         _jobs[job_id] = job
         if user_id in _running:
             job.status = "queued"
             _waiting[user_id] = (job_id, work)
-            return job_id
-        _running[user_id] = job_id
-        starter = _job_runner(user_id, job_id, work)
+        else:
+            _running[user_id] = job_id
+            starter = _job_runner(user_id, job_id, work)
+        status = job.status
+    if store is not None and site_id:
+        try:
+            store.save_hosted_job(
+                job_id,
+                user_id,
+                site_id,
+                kind,
+                status,
+                waf=waf,
+                domain=domain,
+                refresh=refresh,
+            )
+        except sqlite3.Error as exc:
+            print(
+                f"CloudEase job save failed: {type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            _backup_quietly()
     if starter is not None:
         spawn(starter)
     return job_id
@@ -1434,39 +1637,77 @@ def _job_runner(
 
 def _advance_account(user_id: int, job_id: str) -> None:
     starter: Callable[[], None] | None = None
+    store: AccountStore | None = None
+    promote = ""
     with _jobs_lock:
         if _running.get(user_id) != job_id:
             return
+        finished = _jobs.get(job_id)
+        if finished is not None:
+            store = finished.store
         _running.pop(user_id, None)
         waiting = _waiting.pop(user_id, None)
-        if waiting is None:
-            return
-        next_id, next_work = waiting
-        next_job = _jobs.get(next_id)
-        if next_job is not None and next_job.status == "queued":
-            next_job.status = "running"
-        _running[user_id] = next_id
-        starter = _job_runner(user_id, next_id, next_work)
+        if waiting is not None:
+            next_id, next_work = waiting
+            next_job = _jobs.get(next_id)
+            if next_job is not None and next_job.status == "queued":
+                next_job.status = "running"
+            _running[user_id] = next_id
+            starter = _job_runner(user_id, next_id, next_work)
+            promote = next_id
+    if promote and store is not None:
+        try:
+            store.update_hosted_job(promote, status="running")
+        except sqlite3.Error as exc:
+            print(
+                f"CloudEase job save failed: {type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+    if starter is None and store is not None:
+        starter = _pull_queued_job(store, user_id)
     if starter is not None:
         spawn(starter)
 
 
 def _finish_job(job_id: str, status: str, url: str, message: str) -> None:
+    store: AccountStore | None = None
     with _jobs_lock:
         job = _jobs[job_id]
         job.status = status
         job.url = url
         job.message = message
+        store = job.store
+    if store is None:
+        return
+    try:
+        store.update_hosted_job(job_id, status=status, url=url, message=message)
+    except sqlite3.Error as exc:
+        print(
+            f"CloudEase job save failed: {type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+    _backup_quietly()
 
 
-def _job_for(user_id: int, job_id: str) -> Job | None:
+def _job_for(
+    user_id: int, job_id: str, store: AccountStore | None = None
+) -> Job | None:
     if _JOB_ID.fullmatch(job_id) is None:
         return None
     with _jobs_lock:
         job = _jobs.get(job_id)
-    if job is None or job.user_id != user_id:
+    if job is not None:
+        if job.user_id != user_id:
+            return None
+        return job
+    if store is None:
         return None
-    return job
+    saved = store.hosted_job(user_id, job_id)
+    if saved is None:
+        return None
+    return _job_from_saved(saved)
 
 
 def _require_job(user_id: int, job_id: str) -> Job:
@@ -1644,6 +1885,26 @@ def _user_for_billing_change(store: AccountStore, change: billing.SubscriptionCh
     if change.customer_id:
         return store.user_for_stripe_customer(change.customer_id)
     return None
+
+
+def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
+    """Store the event id before the plan change. False when it is a duplicate."""
+    event_id = event.get("id")
+    if not store.claim_stripe_event("" if event_id is None else str(event_id)):
+        return False
+    change = billing.change_from_event(event)
+    if change is None:
+        return True
+    user_id = _user_for_billing_change(store, change)
+    if user_id is None:
+        return True
+    store.set_stripe_billing(
+        user_id,
+        customer_id=change.customer_id,
+        subscription_id=change.subscription_id,
+        plan=change.plan,
+    )
+    return True
 
 
 def _session(
@@ -2599,7 +2860,7 @@ def _bot(
     if method == "GET" and route.startswith("/bot/sites/"):
         return _bot_one_site(store, user_id, route[len("/bot/sites/") :])
     if method == "GET" and route.startswith("/bot/jobs/"):
-        return _bot_job_status(user_id, route[len("/bot/jobs/") :])
+        return _bot_job_status(store, user_id, route[len("/bot/jobs/") :])
     if method == "POST" and route == "/bot/deploy":
         return _bot_deploy(body, store, user_id)
     if method == "POST" and route == "/bot/redeploy":
@@ -2646,9 +2907,9 @@ def _bot_site_payload(store: AccountStore, site: HostedSite) -> dict[str, object
 
 
 def _bot_job_status(
-    user_id: int, job_id: str
+    store: AccountStore, user_id: int, job_id: str
 ) -> tuple[int, str, list[tuple[str, str]]]:
-    job = _job_for(user_id, job_id)
+    job = _job_for(user_id, job_id, store)
     if job is None:
         return _bot_error(404, "Job was not found.")
     with _jobs_lock:
@@ -2689,6 +2950,9 @@ def _bot_deploy(
         lambda current, site=site_id, chosen=domain: _run_deploy(
             store, user_id, site, current, False, domain=chosen
         ),
+        store=store,
+        site_id=site_id,
+        domain=domain or "",
     )
     if job_id is None:
         return _bot_error(409, BUSY)
@@ -2721,6 +2985,10 @@ def _bot_redeploy(
         lambda current, site_id=site.id, pull=refresh, chosen=domain: _run_deploy(
             store, user_id, site_id, current, pull, domain=chosen
         ),
+        store=store,
+        site_id=site.id,
+        domain=domain or "",
+        refresh=refresh,
     )
     if job_id is None:
         return _bot_error(409, BUSY)
@@ -2752,6 +3020,8 @@ def _bot_destroy(
         user_id,
         lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
         "destroy",
+        store=store,
+        site_id=site.id,
     )
     if job_id is None:
         return _bot_error(409, BUSY)
