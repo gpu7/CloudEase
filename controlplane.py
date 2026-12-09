@@ -22,7 +22,7 @@ import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import boto3
 from botocore.config import Config
@@ -46,7 +46,9 @@ from accounts import (
     plan_override_enabled,
     register_page,
     require_email,
+    reset_csrf,
     set_cookie_header,
+    use_csrf,
 )
 
 HOST = "127.0.0.1"
@@ -59,9 +61,13 @@ CONNECT_ROLE_PREFIX = "CloudEaseDeploy-"
 OPERATOR_NOTE = "The operator has not published the deployer role."
 TEMPLATE_NOTE = "The operator has not published the connect template."
 BUSY = (
-    "A deploy is already running in this process. "
+    "A deploy is already waiting for this account. "
     "Refreshing the page does not cancel it."
 )
+WAIT_MESSAGE = "Please wait a few minutes before trying again."
+RESET_SENT = "If that email is on an account, we sent a reset link."
+RESET_BAD = "That reset link is invalid or expired."
+_MAIL_HEADER = "X-CloudEase-Mail"
 _GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
 _BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{8,}")
@@ -87,8 +93,9 @@ class Job:
 
 
 _jobs_lock = threading.Lock()
-_deploy_gate = threading.Lock()
 _jobs: dict[str, Job] = {}
+_running: dict[int, str] = {}
+_waiting: dict[int, tuple[str, Callable[[str], None]]] = {}
 
 
 def spawn(fn: Callable[[], None]) -> None:
@@ -328,6 +335,27 @@ def refresh_source(folder: Path, url: str) -> None:
     _enforce_size(folder)
 
 
+_HSTS = "max-age=31536000; includeSubDomains"
+_CSP = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' 'unsafe-inline'; form-action 'self'; "
+    "base-uri 'self'; frame-ancestors 'none'"
+)
+
+
+def _with_security(
+    headers: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Add HSTS and CSP to one hosted response. Local UI does not call this."""
+    present = {name.lower() for name, _value in headers}
+    extra: list[tuple[str, str]] = []
+    if "strict-transport-security" not in present:
+        extra.append(("Strict-Transport-Security", _HSTS))
+    if "content-security-policy" not in present:
+        extra.append(("Content-Security-Policy", _CSP))
+    return [*headers, *extra]
+
+
 def control_request(
     method: str,
     path: str,
@@ -337,6 +365,24 @@ def control_request(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     """Handle one hosted request. Tests call this instead of opening a socket."""
+    csrf_token = use_csrf(store.csrf_secret)
+    try:
+        status, response, response_headers = _control_request(
+            method, path, body, headers, store=store
+        )
+    finally:
+        reset_csrf(csrf_token)
+    return status, response, _with_security(response_headers)
+
+
+def _control_request(
+    method: str,
+    path: str,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+    *,
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
     received = headers or {}
     target = path.split("?", 1)[0]
     if len(target) > 1:
@@ -352,6 +398,10 @@ def control_request(
         return _register(method, body, received, store)
     if route == "/login":
         return _login(method, body, received, store)
+    if route == "/forgot":
+        return _forgot(method, body, received, store)
+    if route == "/reset":
+        return _reset(method, path, body, received, store)
     if route == "/logout":
         return _logout(method, body, received, store)
     if route == "/disconnect":
@@ -498,7 +548,54 @@ def _register(
         )
     except AccountError as exc:
         return _html(400, register_page(str(exc), username, email))
-    return _redirect(_nav_handoff(True), set_cookie_header(token))
+    return _redirect(_nav_handoff(True), set_cookie_header(token, secure=True))
+
+
+def _hosted_login(message: str = "", username: str = "") -> str:
+    page = login_page(message, username)
+    extra = '<p><a href="/forgot">Forgot password</a></p>'
+    needle = '<p><a href="/register">Register</a></p>'
+    if needle in page:
+        return page.replace(needle, needle + "\n" + extra, 1)
+    return page + extra
+
+
+def _limit_key(value: str) -> str:
+    return value.strip().lower()[:64]
+
+
+def _client_ip(headers: dict[str, str]) -> str:
+    return _header(headers, "CF-Connecting-IP").strip()[:64]
+
+
+def _login_buckets(username: str, headers: dict[str, str]) -> list[tuple[str, str]]:
+    buckets = [("login-user", _limit_key(username))]
+    ip = _client_ip(headers)
+    if ip:
+        buckets.append(("login-ip", ip))
+    return buckets
+
+
+def _forgot_buckets(email: str, headers: dict[str, str]) -> list[tuple[str, str]]:
+    buckets = [("forgot-email", _limit_key(email))]
+    ip = _client_ip(headers)
+    if ip:
+        buckets.append(("forgot-ip", ip))
+    return buckets
+
+
+def _over_limit(store: AccountStore, buckets: list[tuple[str, str]]) -> bool:
+    return any(store.attempts_limited(bucket, key) for bucket, key in buckets)
+
+
+def _note_limits(store: AccountStore, buckets: list[tuple[str, str]]) -> None:
+    for bucket, key in buckets:
+        store.note_attempt(bucket, key)
+
+
+def _clear_limits(store: AccountStore, buckets: list[tuple[str, str]]) -> None:
+    for bucket, key in buckets:
+        store.clear_attempts(bucket, key)
 
 
 def _login(
@@ -508,17 +605,23 @@ def _login(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method == "GET":
-        return _html(200, login_page())
+        return _html(200, _hosted_login())
     if method != "POST":
         return _missing()
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    username = fields.get("username", "")
     if not csrf_valid("", fields.get("csrf", "")):
-        return _html(403, login_page(CSRF_EXPIRED))
+        return _html(403, _hosted_login(CSRF_EXPIRED))
+    buckets = _login_buckets(username, headers)
+    if _over_limit(store, buckets):
+        return _html(429, _hosted_login(WAIT_MESSAGE, username))
     try:
-        token = store.login(fields.get("username", ""), fields.get("password", ""))
+        token = store.login(username, fields.get("password", ""))
     except AccountError as exc:
-        return _html(400, login_page(str(exc), fields.get("username", "")))
-    return _redirect(_nav_handoff(True), set_cookie_header(token))
+        _note_limits(store, buckets)
+        return _html(400, _hosted_login(str(exc), username))
+    _clear_limits(store, buckets)
+    return _redirect(_nav_handoff(True), set_cookie_header(token, secure=True))
 
 
 def _logout(
@@ -533,12 +636,163 @@ def _logout(
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     store.logout(token)
-    return _redirect(_nav_handoff(False), clear_cookie_header())
+    return _redirect(_nav_handoff(False), clear_cookie_header(secure=True))
+
+
+def _auth_page(title: str, body: str) -> str:
+    return _page(
+        title,
+        f"""
+{_SITE_HEADER}
+<main class="wrap">
+{body}
+</main>
+{_SITE_FOOTER}
+""",
+    )
+
+
+def _forgot_form(message: str = "", email: str = "") -> str:
+    note = f"<p>{html.escape(message)}</p>" if message else ""
+    value = html.escape(email, quote=True)
+    return _auth_page(
+        "Forgot password",
+        f"""{note}
+<h1>Forgot password</h1>
+<form method="post" action="/forgot">
+{csrf_input()}
+<p><label>Email <input type="email" name="email" value="{value}" autocomplete="email"></label></p>
+<p><button type="submit">Send reset link</button></p>
+</form>
+<p><a href="/login">Log in</a></p>
+""",
+    )
+
+
+def _reset_mail(address: str, token: str) -> list[tuple[str, str]]:
+    link = public_base() + "/reset?token=" + quote(token, safe="")
+    text = (
+        "Reset your CloudEase password.\n\n"
+        f"{link}\n\n"
+        "This link works for one hour and can be used once.\n"
+        "If you did not ask for this, you can ignore this email.\n"
+    )
+    payload = json.dumps(
+        {"kind": "reset", "to": address, "text": text},
+        separators=(",", ":"),
+    )
+    encoded = base64.b64encode(payload.encode()).decode()
+    return [(_MAIL_HEADER, encoded)]
+
+
+def _forgot(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method == "GET":
+        return _html(200, _forgot_form())
+    if method != "POST":
+        return _missing()
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    email = fields.get("email", "")
+    if not csrf_valid("", fields.get("csrf", "")):
+        return _html(403, _forgot_form(CSRF_EXPIRED, email))
+    try:
+        address = require_email(email)
+    except AccountError as exc:
+        return _html(400, _forgot_form(str(exc), email))
+    buckets = _forgot_buckets(address, headers)
+    if _over_limit(store, buckets):
+        return _html(429, _forgot_form(WAIT_MESSAGE, address))
+    _note_limits(store, buckets)
+    reset_token = store.start_password_reset(address)
+    mail: list[tuple[str, str]] = []
+    if reset_token:
+        mail = _reset_mail(address, reset_token)
+    return _html(200, _forgot_form(RESET_SENT, address), mail)
+
+
+def _query_value(path: str, name: str) -> str:
+    found = parse_qs(urlsplit(path).query, keep_blank_values=True).get(name, [])
+    if not found:
+        return ""
+    return found[-1]
+
+
+def _reset_form(token: str, message: str = "") -> str:
+    note = f"<p>{html.escape(message)}</p>" if message else ""
+    hidden = html.escape(token, quote=True)
+    return _auth_page(
+        "Reset password",
+        f"""{note}
+<h1>Choose a new password</h1>
+<form method="post" action="/reset">
+{csrf_input()}
+<input type="hidden" name="token" value="{hidden}">
+<p><label>Password <input type="password" name="password" autocomplete="new-password"></label></p>
+<p><label>Repeat password <input type="password" name="confirm" autocomplete="new-password"></label></p>
+<p><button type="submit">Save password</button></p>
+</form>
+""",
+    )
+
+
+def _reset_done() -> str:
+    return _auth_page(
+        "Password updated",
+        """
+<h1>Password updated</h1>
+<p>You can log in with the new password.</p>
+<p><a href="/login">Log in</a></p>
+""",
+    )
+
+
+def _reset_bad(message: str = "") -> str:
+    note = html.escape(message or RESET_BAD)
+    return _auth_page(
+        "Reset password",
+        f"""
+<p>{note}</p>
+<p><a href="/forgot">Forgot password</a></p>
+""",
+    )
+
+
+def _reset(
+    method: str,
+    path: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method == "GET":
+        token = _query_value(path, "token")
+        if not token:
+            return _html(400, _reset_bad())
+        return _html(200, _reset_form(token))
+    if method != "POST":
+        return _missing()
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    token = fields.get("token", "")
+    if not csrf_valid("", fields.get("csrf", "")):
+        return _html(403, _reset_bad(CSRF_EXPIRED))
+    try:
+        store.reset_password(
+            token, fields.get("password", ""), fields.get("confirm", "")
+        )
+    except AccountError as exc:
+        if str(exc) == RESET_BAD:
+            return _html(400, _reset_bad())
+        return _html(400, _reset_form(token, str(exc)))
+    return _html(200, _reset_done())
 
 
 def _disconnect(
@@ -553,8 +807,8 @@ def _disconnect(
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     store.disconnect_aws(user_id)
@@ -573,8 +827,8 @@ def _plan(
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     if not plan_override_enabled():
@@ -598,8 +852,8 @@ def _checkout(
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     if store.plan_for(user_id).status == "active":
@@ -633,7 +887,7 @@ def _billing_return(
         return _missing()
     user_id, username, token = _session(store, headers)
     if user_id is None:
-        return _html(200, login_page("Log in to see your account."))
+        return _html(200, _hosted_login("Log in to see your account."))
     query = path.split("?", 1)[1] if "?" in path else ""
     session_id = parse_qs(query, keep_blank_values=True).get("session_id", [""])[-1]
     try:
@@ -672,7 +926,7 @@ def _billing_cancel(
         return _missing()
     user_id, _username, _token = _session(store, headers)
     if user_id is None:
-        return _html(200, login_page("Log in to see your account."))
+        return _html(200, _hosted_login("Log in to see your account."))
     return _redirect("/")
 
 
@@ -685,7 +939,7 @@ def _portal(
         return _missing()
     user_id, username, token = _session(store, headers)
     if user_id is None:
-        return _html(200, login_page("Log in to see your account."))
+        return _html(200, _hosted_login("Log in to see your account."))
     customer_id, _subscription_id = store.stripe_ids(user_id)
     if not customer_id:
         return _dashboard(
@@ -783,12 +1037,12 @@ def _deploy(
         fields, files = _form_values(body, _header(headers, "Content-Type"))
     except ControlError as exc:
         if user_id is None:
-            return _html(400, login_page(str(exc)))
+            return _html(400, _hosted_login(str(exc)))
         return _dashboard(400, store, user_id, username, token, str(exc))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     if not store.can_deploy(user_id):
@@ -822,26 +1076,23 @@ def _deploy(
             token,
             "Connect an AWS account before deploying.",
         )
-    if not _deploy_gate.acquire(blocking=False):
+    if _account_busy(user_id):
         return _dashboard(409, store, user_id, username, token, BUSY)
-    release = True
     try:
         site_id = _prepare_site(
             store, user_id, fields.get("name", ""), parsed_git, files
         )
-        use_waf = _form_waf(fields)
-        job_id = _start_job(
-            user_id,
-            lambda current, site=site_id, chosen=domain, use_waf=use_waf: _run_deploy(
-                store, user_id, site, current, False, domain=chosen, waf=use_waf
-            ),
-        )
-        release = False
     except ControlError as exc:
         return _dashboard(400, store, user_id, username, token, str(exc))
-    finally:
-        if release:
-            _deploy_gate.release()
+    use_waf = _form_waf(fields)
+    job_id = _start_job(
+        user_id,
+        lambda current, site=site_id, chosen=domain, use_waf=use_waf: _run_deploy(
+            store, user_id, site, current, False, domain=chosen, waf=use_waf
+        ),
+    )
+    if job_id is None:
+        return _dashboard(409, store, user_id, username, token, BUSY)
     return _redirect(f"/jobs/{job_id}")
 
 
@@ -858,12 +1109,12 @@ def _redeploy(
         fields, files = _form_values(body, _header(headers, "Content-Type"))
     except ControlError as exc:
         if user_id is None:
-            return _html(400, login_page(str(exc)))
+            return _html(400, _hosted_login(str(exc)))
         return _dashboard(400, store, user_id, username, token, str(exc))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     if not store.can_deploy(user_id):
@@ -884,7 +1135,7 @@ def _redeploy(
             token,
             "Connect an AWS account before deploying.",
         )
-    if not _deploy_gate.acquire(blocking=False):
+    if _account_busy(user_id):
         return _dashboard(409, store, user_id, username, token, BUSY)
     refresh = site.source_kind == "git"
     uploaded = files if site.source_kind == "upload" else []
@@ -904,6 +1155,8 @@ def _redeploy(
             )
         ),
     )
+    if job_id is None:
+        return _dashboard(409, store, user_id, username, token, BUSY)
     return _redirect(f"/jobs/{job_id}")
 
 
@@ -919,8 +1172,8 @@ def _destroy(
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if user_id is None:
         if not csrf_valid("", fields.get("csrf", "")):
-            return _html(403, login_page(CSRF_EXPIRED))
-        return _html(200, login_page("Log in to see your account."))
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     site = _owned_site(store, user_id, fields)
@@ -939,13 +1192,15 @@ def _destroy(
             token,
             "Connect an AWS account before destroying.",
         )
-    if not _deploy_gate.acquire(blocking=False):
+    if _account_busy(user_id):
         return _dashboard(409, store, user_id, username, token, BUSY)
     job_id = _start_job(
         user_id,
         lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
         "destroy",
     )
+    if job_id is None:
+        return _dashboard(409, store, user_id, username, token, BUSY)
     return _redirect(f"/jobs/{job_id}")
 
 
@@ -959,7 +1214,7 @@ def _job(
         return _missing()
     user_id, _username, _token = _session(store, headers)
     if user_id is None:
-        return _html(200, login_page("Log in to see your account."))
+        return _html(200, _hosted_login("Log in to see your account."))
     job = _job_for(user_id, job_id)
     if job is None:
         return _missing()
@@ -1054,6 +1309,7 @@ def _run_deploy(
             secrets[0],
             secrets[1],
             waf=waf,
+            drop_web_acl=not waf,
             progress=record,
             domain=domain,
         )
@@ -1131,19 +1387,62 @@ def _run_destroy(
     _finish_job(job_id, "done", "", "Destroyed.")
 
 
-def _start_job(user_id: int, work: Callable[[str], None], kind: str = "deploy") -> str:
-    job_id = secrets.token_urlsafe(16)
+def _account_busy(user_id: int) -> bool:
     with _jobs_lock:
-        _jobs[job_id] = Job(job_id, user_id, kind)
+        return user_id in _running and user_id in _waiting
 
+
+def _start_job(
+    user_id: int, work: Callable[[str], None], kind: str = "deploy"
+) -> str | None:
+    """Run one change for this account, or keep one waiter. None if both are full."""
+    job_id = secrets.token_urlsafe(16)
+    starter: Callable[[], None] | None = None
+    with _jobs_lock:
+        if user_id in _running and user_id in _waiting:
+            return None
+        job = Job(job_id, user_id, kind)
+        _jobs[job_id] = job
+        if user_id in _running:
+            job.status = "queued"
+            _waiting[user_id] = (job_id, work)
+            return job_id
+        _running[user_id] = job_id
+        starter = _job_runner(user_id, job_id, work)
+    if starter is not None:
+        spawn(starter)
+    return job_id
+
+
+def _job_runner(
+    user_id: int, job_id: str, work: Callable[[str], None]
+) -> Callable[[], None]:
     def run() -> None:
         try:
             work(job_id)
         finally:
-            _deploy_gate.release()
+            _advance_account(user_id, job_id)
 
-    spawn(run)
-    return job_id
+    return run
+
+
+def _advance_account(user_id: int, job_id: str) -> None:
+    starter: Callable[[], None] | None = None
+    with _jobs_lock:
+        if _running.get(user_id) != job_id:
+            return
+        _running.pop(user_id, None)
+        waiting = _waiting.pop(user_id, None)
+        if waiting is None:
+            return
+        next_id, next_work = waiting
+        next_job = _jobs.get(next_id)
+        if next_job is not None and next_job.status == "queued":
+            next_job.status = "running"
+        _running[user_id] = next_id
+        starter = _job_runner(user_id, next_id, next_work)
+    if starter is not None:
+        spawn(starter)
 
 
 def _finish_job(job_id: str, status: str, url: str, message: str) -> None:
@@ -1823,9 +2122,20 @@ Connect AWS again to launch a new stack.</p>
         launch = connect_launch_url(store.start_connection(user_id))
     if launch:
         href = html.escape(launch, quote=True)
+        template = _template_from_launch(launch)
+        template_href = html.escape(template, quote=True)
+        link = (
+            f'<a href="{template_href}">CloudFormation template</a>'
+            if template
+            else "CloudFormation template"
+        )
         return (
             '<p class="status">Not connected</p>'
             f'<p><a class="primary" id="connect" href="{href}">Connect AWS</a></p>'
+            '<p id="connect-creates">What this creates: a deploy role, '
+            "plus a one-time Lambda and its role. "
+            "Delete the stack to revoke access. "
+            f"See the {link}.</p>"
             "<p>After the stack finishes, reload this page. "
             "You do not copy a role ARN or an external id.</p>"
         )
@@ -2100,8 +2410,20 @@ def _progress_header(job: Job) -> list[tuple[str, str]]:
     return [("X-CloudEase-Progress", token)]
 
 
+def _template_from_launch(launch: str) -> str:
+    """Template URL embedded in a quick-create link. Do not log it."""
+    fragment = urlsplit(launch).fragment
+    _path, _sep, query = fragment.partition("?")
+    found = parse_qs(query).get("templateURL", [])
+    if not found:
+        return ""
+    return found[-1]
+
+
 def _job_status_view(job: Job) -> tuple[str, str]:
     """Visible label and badge class for a job."""
+    if job.status == "queued":
+        return "Waiting…", "run"
     if job.status == "running":
         if job.kind == "destroy":
             return "Destroying…", "run"
@@ -2120,10 +2442,11 @@ def _job_page(job: Job) -> str:
     refresh = ""
     waiting = ""
     spinner = ""
-    if job.status == "running":
+    if job.status in {"running", "queued"}:
         refresh = '<meta http-equiv="refresh" content="3">'
         waiting = "<p>This page refreshes every few seconds.</p>"
-        spinner = '<span class="spinner" aria-hidden="true"></span>'
+        if job.status == "running":
+            spinner = '<span class="spinner" aria-hidden="true"></span>'
     url = ""
     if job.url:
         safe = html.escape(job.url, quote=True)
@@ -2349,23 +2672,20 @@ def _bot_deploy(
         return _bot_error(400, INACTIVE_MESSAGE)
     if store.connection_secrets(user_id) is None:
         return _bot_error(400, "Connect an AWS account before deploying.")
-    if not _deploy_gate.acquire(blocking=False):
+    if _account_busy(user_id):
         return _bot_error(409, BUSY)
-    release = True
     try:
         site_id = _prepare_site(store, user_id, name, parsed, [])
-        job_id = _start_job(
-            user_id,
-            lambda current, site=site_id, chosen=domain: _run_deploy(
-                store, user_id, site, current, False, domain=chosen
-            ),
-        )
-        release = False
     except ControlError as exc:
         return _bot_error(400, str(exc))
-    finally:
-        if release:
-            _deploy_gate.release()
+    job_id = _start_job(
+        user_id,
+        lambda current, site=site_id, chosen=domain: _run_deploy(
+            store, user_id, site, current, False, domain=chosen
+        ),
+    )
+    if job_id is None:
+        return _bot_error(409, BUSY)
     return _bot_accepted(user_id, job_id)
 
 
@@ -2387,7 +2707,7 @@ def _bot_redeploy(
         return _bot_error(400, INACTIVE_MESSAGE)
     if store.connection_secrets(user_id) is None:
         return _bot_error(400, "Connect an AWS account before deploying.")
-    if not _deploy_gate.acquire(blocking=False):
+    if _account_busy(user_id):
         return _bot_error(409, BUSY)
     refresh = site.source_kind == "git"
     job_id = _start_job(
@@ -2396,6 +2716,8 @@ def _bot_redeploy(
             store, user_id, site_id, current, pull, domain=chosen
         ),
     )
+    if job_id is None:
+        return _bot_error(409, BUSY)
     return _bot_accepted(user_id, job_id)
 
 
@@ -2418,13 +2740,15 @@ def _bot_destroy(
         return _bot_error(404, "Site was not found.")
     if store.connection_secrets(user_id) is None:
         return _bot_error(400, "Connect an AWS account before destroying.")
-    if not _deploy_gate.acquire(blocking=False):
+    if _account_busy(user_id):
         return _bot_error(409, BUSY)
     job_id = _start_job(
         user_id,
         lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
         "destroy",
     )
+    if job_id is None:
+        return _bot_error(409, BUSY)
     return _bot_accepted(user_id, job_id)
 
 

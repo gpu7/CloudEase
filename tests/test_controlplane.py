@@ -267,6 +267,7 @@ def test_missing_bucket_disables_connect(
     assert note == controlplane.TEMPLATE_NOTE
     assert '<button id="connect" disabled>' in page
     assert "raw.githubusercontent.com" not in page
+    assert "CloudFormation template" not in page
 
 
 def test_signing_failure_disables_connect(
@@ -289,6 +290,7 @@ def test_signing_failure_disables_connect(
     assert note == controlplane.TEMPLATE_NOTE
     assert '<button id="connect" disabled>' in page
     assert "raw.githubusercontent.com" not in page
+    assert "CloudFormation template" not in page
 
 
 @pytest.mark.parametrize(
@@ -311,6 +313,7 @@ def test_bad_or_blank_deployer_arn_does_not_build_a_url(
     note = page.split('id="connect-note">', 1)[1].split("</p>", 1)[0]
     assert note == controlplane.OPERATOR_NOTE
     assert '<button id="connect" disabled>' in page
+    assert "CloudFormation template" not in page
 
 
 def _connect_href(page: str) -> str:
@@ -510,6 +513,10 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     assert 'id="account"' not in page
     assert 'id="connect" href="' in page
     assert "Connect AWS" in page
+    assert "What this creates" in page
+    assert ">CloudFormation template</a>" in page
+    assert html.escape(TEMPLATE_URL, quote=True) in page
+    assert 'id="connect-note"' not in page
     assert f'id="site-{site_id}"' in page
     assert SITE_URL in page
     assert 'id="deploy"' in page
@@ -1925,6 +1932,7 @@ def test_hosted_login_and_logout_set_the_marketing_nav_flag(tmp_path: Path) -> N
     assert _location(headers) == dashboard_next
     cookie = dict(headers)["Set-Cookie"]
     assert "Max-Age=0" not in cookie
+    assert "Secure" in cookie
     token = cookie.split(";", 1)[0].split("=", 1)[1]
     assert store.user_for_token(token) is not None
 
@@ -1941,6 +1949,7 @@ def test_hosted_login_and_logout_set_the_marketing_nav_flag(tmp_path: Path) -> N
     assert status == 303
     assert _location(headers) == login_next
     assert "Max-Age=0" in dict(headers)["Set-Cookie"]
+    assert "Secure" in dict(headers)["Set-Cookie"]
     assert store.user_for_token(token) is None
 
 
@@ -2112,7 +2121,19 @@ def test_checked_firewall_is_sent_to_deploy(
         store=store,
     )
     assert status == 303
+    assert calls[0]["drop_web_acl"] is False
     assert calls[-1]["waf"] is True
+    assert calls[-1]["drop_web_acl"] is False
+    status, _page, _headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": str(site_id)}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert calls[-1]["waf"] is False
+    assert calls[-1]["drop_web_acl"] is True
 
 
 def test_dashboard_shows_a_test_mode_badge(
@@ -2409,6 +2430,7 @@ def test_bot_git_deploy_and_redeploy_start_a_job(
     assert cloned == [git_url]
     assert refreshed == []
     assert deployed[0]["waf"] is True
+    assert deployed[0]["drop_web_acl"] is False
     assert deployed[0]["domain"] is None
     captured = capsys.readouterr()
     assert body_token not in captured.out
@@ -2462,7 +2484,9 @@ def test_bot_git_deploy_and_redeploy_start_a_job(
     assert len(deployed) == 2
 
     store.set_plan(user_id, "trial")
-    assert controlplane._deploy_gate.acquire(blocking=False)
+    with controlplane._jobs_lock:
+        controlplane._running[user_id] = "held-job-id-ok"
+        controlplane._waiting[user_id] = ("held-wait-id-ok", lambda _current: None)
     try:
         status, body, _headers = _bot_call(
             store,
@@ -2473,7 +2497,9 @@ def test_bot_git_deploy_and_redeploy_start_a_job(
         assert status == 409
         assert json.loads(body)["error"] == controlplane.BUSY
     finally:
-        controlplane._deploy_gate.release()
+        with controlplane._jobs_lock:
+            controlplane._running.pop(user_id, None)
+            controlplane._waiting.pop(user_id, None)
     assert len(cloned) == 1
 
 
@@ -2590,6 +2616,7 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     names = re.findall(r'"([^"]+)"', listed)
     assert "CLOUDEASE_BOT_TOKEN" in names
     assert "CLOUDEASE_BOT_USER" in names
+    assert "CLOUDEASE_DATA_KEY" in names
     for name in (
         "CLOUDEASE_STRIPE_SECRET_KEY",
         "CLOUDEASE_STRIPE_PRICE_ID",
@@ -2608,6 +2635,8 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     assert fetch.index("this.forward(request)") < fetch.index(
         'storage.put("containerEnvStamp"'
     )
+    assert fetch.index('storage.put("containerEnvStamp"') < fetch.index("deliverMail")
+    assert "return delivered" in fetch
     apply = text.split("async applyContainerEnv()", 1)[1].split(
         "async fetch(request)", 1
     )[0]
@@ -2618,12 +2647,27 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     assert "storage.put" not in apply
     assert apply.index("stored === stamp") < apply.index("this.destroy()")
     assert apply.index("this.destroy()") < apply.index("this.waitUntilStopped()")
+    config = (root / "controlplane" / "wrangler.jsonc").read_text()
+    assert '"binding": "MAIL"' in config
+    assert '"service": "cloudease-mail"' in config
+    mail_worker = (root / "mail" / "wrangler.jsonc").read_text()
+    email_binding = mail_worker.split('"name": "EMAIL"', 1)[1].split(
+        '"name": "RESET"', 1
+    )[0]
+    reset_binding = mail_worker.split('"name": "RESET"', 1)[1]
+    assert "destination_address" in email_binding
+    assert "richardcaseyhpc@protonmail.com" in email_binding
+    assert "destination_address" not in reset_binding
+    header = (root / "controlplane" / "mail-header.mjs").read_text()
+    assert "headers.delete(MAIL_HEADER)" in header
     for line in text.splitlines():
         if "console.log" not in line:
             continue
         assert "CLOUDEASE_STRIPE_SECRET_KEY" not in line
         assert "CLOUDEASE_STRIPE_PRICE_ID" not in line
         assert "CLOUDEASE_STRIPE_WEBHOOK_SECRET" not in line
+        assert "CLOUDEASE_DATA_KEY" not in line
+        assert "X-CloudEase-Mail" not in line
 
 
 def test_worker_replaces_a_container_that_rejects_the_bot_user() -> None:
@@ -2640,3 +2684,416 @@ def test_worker_replaces_a_container_that_rejects_the_bot_user() -> None:
             continue
         assert "CLOUDEASE_BOT_TOKEN" not in line
         assert "CLOUDEASE_BOT_USER" not in line
+
+
+def _security(headers: list[tuple[str, str]]) -> None:
+    found = dict(headers)
+    assert found["Strict-Transport-Security"] == controlplane._HSTS
+    assert found["Content-Security-Policy"] == controlplane._CSP
+
+
+def _clear_jobs() -> None:
+    with controlplane._jobs_lock:
+        controlplane._running.clear()
+        controlplane._waiting.clear()
+        controlplane._jobs.clear()
+
+
+def test_hosted_responses_send_security_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    status, page, headers = controlplane.control_request(
+        "GET", "/login", b"", {}, store=store
+    )
+    assert status == 200
+    assert 'href="/forgot"' in page
+    assert "Forgot password" not in accounts.login_page()
+    _security(headers)
+
+    status, body, headers = controlplane.control_request(
+        "POST", "/connect/callback", b"not-json", {}, store=store
+    )
+    assert status == 400
+    assert body == "invalid-json"
+    assert dict(headers)["Content-Type"].startswith("text/plain")
+    _security(headers)
+
+    _bot_env(monkeypatch)
+    status, body, headers = _bot_call(store, "GET", "/bot/sites")
+    assert status == 200
+    assert body == '{"sites":[]}'
+    assert dict(headers)["Content-Type"].startswith("application/json")
+    _security(headers)
+
+    status, _page, headers = deploy.ui_request("GET", "/login", "", None, store)
+    assert status == 200
+    local = {name for name, _value in headers}
+    assert "Strict-Transport-Security" not in local
+    assert "Content-Security-Policy" not in local
+
+
+def test_login_and_forgot_are_rate_limited(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.register("ada", "password1", "password1", email="ada@example.com")
+    store.register("bea", "password1", "password1", email="bea@example.com")
+
+    def post(username: str, password: str, ip: str = "") -> tuple[int, str]:
+        headers = {"CF-Connecting-IP": ip} if ip else {}
+        status, page, _headers = controlplane.control_request(
+            "POST",
+            "/login",
+            _form({"username": username, "password": password}, ""),
+            headers,
+            store=store,
+        )
+        return status, page
+
+    for _attempt in range(accounts.ATTEMPT_LIMIT):
+        status, page = post("ada", "wrong-password")
+        assert status == 400
+        assert "Unknown username or password." in page
+    status, page = post("ada", "wrong-password")
+    assert status == 429
+    assert controlplane.WAIT_MESSAGE in page
+    status, page = post("bea", "wrong-password")
+    assert status == 400
+    assert "Unknown username or password." in page
+
+    for _attempt in range(6):
+        status, page, headers = controlplane.control_request(
+            "POST",
+            "/forgot",
+            _form({"email": "not an email"}, ""),
+            {},
+            store=store,
+        )
+        assert status == 400
+        assert "Enter an email address." in page
+        assert controlplane._MAIL_HEADER not in dict(headers)
+    for _attempt in range(accounts.ATTEMPT_LIMIT):
+        status, page, headers = controlplane.control_request(
+            "POST",
+            "/forgot",
+            _form({"email": "nobody@example.com"}, ""),
+            {},
+            store=store,
+        )
+        assert status == 200
+        assert controlplane.RESET_SENT in page
+        assert controlplane._MAIL_HEADER not in dict(headers)
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/forgot",
+        _form({"email": "nobody@example.com"}, ""),
+        {},
+        store=store,
+    )
+    assert status == 429
+    assert controlplane.WAIT_MESSAGE in page
+    assert controlplane._MAIL_HEADER not in dict(headers)
+
+    shared = _store(tmp_path / "shared")
+    shared.register("ada", "password1", "password1")
+    shared.register("bea", "password1", "password1")
+
+    def shared_post(username: str, ip: str) -> tuple[int, str]:
+        status, page, _headers = controlplane.control_request(
+            "POST",
+            "/login",
+            _form({"username": username, "password": "wrong-password"}, ""),
+            {"CF-Connecting-IP": ip},
+            store=shared,
+        )
+        return status, page
+
+    for _attempt in range(accounts.ATTEMPT_LIMIT):
+        status, page = shared_post("ada", "203.0.113.5")
+        assert status == 400
+    status, page = shared_post("bea", "203.0.113.5")
+    assert status == 429
+    assert controlplane.WAIT_MESSAGE in page
+    status, page = shared_post("bea", "203.0.113.9")
+    assert status == 400
+    assert "Unknown username or password." in page
+
+    fresh = _store(tmp_path / "fresh")
+    fresh.register("ada", "password1", "password1")
+    for _attempt in range(accounts.ATTEMPT_LIMIT - 1):
+        status, _page, _headers = controlplane.control_request(
+            "POST",
+            "/login",
+            _form({"username": "ada", "password": "wrong-password"}, ""),
+            {},
+            store=fresh,
+        )
+        assert status == 400
+    status, _page, headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "password1"}, ""),
+        {},
+        store=fresh,
+    )
+    assert status == 303
+    assert "Secure" in dict(headers)["Set-Cookie"]
+    for _attempt in range(accounts.ATTEMPT_LIMIT):
+        status, page, _headers = controlplane.control_request(
+            "POST",
+            "/login",
+            _form({"username": "ada", "password": "wrong-password"}, ""),
+            {},
+            store=fresh,
+        )
+        assert status == 400
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "wrong-password"}, ""),
+        {},
+        store=fresh,
+    )
+    assert status == 429
+
+
+def test_password_reset_mail_hides_the_token(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    session = store.register("ada", "password1", "password1", email="Ada@Example.com")
+    user_id = _user_id(store, session)
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/forgot",
+        _form({"email": "ada@example.com"}, ""),
+        {},
+        store=store,
+    )
+    assert status == 200
+    assert controlplane.RESET_SENT in page
+    encoded = dict(headers)[controlplane._MAIL_HEADER]
+    payload = json.loads(base64.b64decode(encoded))
+    assert payload["kind"] == "reset"
+    assert payload["to"] == "ada@example.com"
+    token = payload["text"].split("token=", 1)[1].split()[0]
+    assert token not in page
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "SELECT token_hash, used FROM password_resets"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == accounts._token_hash(token)
+    assert int(row[1]) == 0
+
+    status, form, _headers = controlplane.control_request(
+        "GET", f"/reset?token={token}", b"", {}, store=store
+    )
+    assert status == 200
+    assert 'name="token"' in form
+    status, mismatch, _headers = controlplane.control_request(
+        "POST",
+        "/reset",
+        _form(
+            {"token": token, "password": "new-password", "confirm": "other-password"},
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert "do not match" in mismatch
+    status, updated, _headers = controlplane.control_request(
+        "POST",
+        "/reset",
+        _form(
+            {"token": token, "password": "new-password", "confirm": "new-password"},
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 200
+    assert "Password updated" in updated
+    assert token not in updated
+    assert store.user_for_token(session) is None
+    status, again, _headers = controlplane.control_request(
+        "POST",
+        "/reset",
+        _form(
+            {
+                "token": token,
+                "password": "another-password",
+                "confirm": "another-password",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.RESET_BAD in again
+    assert token not in again
+    status, _page, headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "new-password"}, ""),
+        {},
+        store=store,
+    )
+    assert status == 303
+    signed_in = dict(headers)["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
+    assert _user_id(store, signed_in) == user_id
+    with pytest.raises(accounts.AccountError):
+        store.login("ada", "password1")
+
+
+def test_one_account_can_queue_one_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held: list[object] = []
+    monkeypatch.setattr(controlplane, "spawn", lambda fn: held.append(fn))
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    ada = _login(store)
+    ada_id = _user_id(store, ada)
+    _connect(store, ada_id)
+    bea = store.register("bea", "password1", "password1")
+    bea_id = _user_id(store, bea)
+    _connect_as(
+        store,
+        bea_id,
+        "arn:aws:iam::210987654321:role/CloudEaseDeploy-beabeabe",
+        "bea-external-value",
+    )
+    _bot_env(monkeypatch)
+    try:
+        body, headers = _upload(
+            ada, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"}
+        )
+        headers.update(_cookie(ada))
+        status, _page, started = controlplane.control_request(
+            "POST", "/deploy", body, headers, store=store
+        )
+        assert status == 303
+        assert len(held) == 1
+        running = _job_page(store, ada, started)
+        assert "Deploying" in running
+        assert _refresh_content(running) == "3"
+        site_id = store.list_hosted_sites(ada_id)[0].id
+
+        status, queued_body, _headers = _bot_call(
+            store,
+            "POST",
+            "/bot/redeploy",
+            json.dumps({"site_id": site_id}).encode(),
+        )
+        assert status == 202
+        queued = json.loads(queued_body)
+        assert queued["status"] == "queued"
+        assert len(held) == 1
+        status, waiting, _headers = controlplane.control_request(
+            "GET", f"/jobs/{queued['job_id']}", b"", _cookie(ada), store=store
+        )
+        assert status == 200
+        assert "Waiting…" in waiting
+        assert 'id="job">queued' in waiting
+        assert _refresh_content(waiting) == "3"
+
+        status, busy, _headers = controlplane.control_request(
+            "POST",
+            "/redeploy",
+            _form({"site_id": str(site_id)}, ada),
+            _cookie(ada),
+            store=store,
+        )
+        assert status == 409
+        assert controlplane.BUSY in busy
+        assert len(store.list_hosted_sites(ada_id)) == 1
+        status, body, _headers = _bot_call(
+            store,
+            "POST",
+            "/bot/deploy",
+            json.dumps({"git": "https://github.com/acme/site.git"}).encode(),
+        )
+        assert status == 409
+        assert json.loads(body)["error"] == controlplane.BUSY
+
+        bea_body, bea_headers = _upload(
+            bea, "docs/index.html", b"<h1>Bea</h1>", {"name": "bea"}
+        )
+        bea_headers.update(_cookie(bea))
+        status, _page, _headers = controlplane.control_request(
+            "POST", "/deploy", bea_body, bea_headers, store=store
+        )
+        assert status == 303
+        assert len(held) == 2
+
+        held[0]()
+        assert len(held) == 3
+        status, moved, _headers = controlplane.control_request(
+            "GET", f"/jobs/{queued['job_id']}", b"", _cookie(ada), store=store
+        )
+        assert status == 200
+        assert 'id="job">running' in moved
+        held[-1]()
+        status, done, _headers = controlplane.control_request(
+            "GET", f"/jobs/{queued['job_id']}", b"", _cookie(ada), store=store
+        )
+        assert status == 200
+        assert 'id="job">done' in done
+    finally:
+        _clear_jobs()
+
+
+def test_csrf_secret_survives_reopening_the_database(tmp_path: Path) -> None:
+    path = tmp_path / "control.sqlite"
+    store = accounts.AccountStore(path)
+    first = store.csrf_secret
+    store.register("ada", "password1", "password1")
+    minted = accounts.issue_csrf("")
+    other = accounts.AccountStore(tmp_path / "other.sqlite")
+    assert other.csrf_secret != first
+    handle = accounts.use_csrf(first)
+    try:
+        assert accounts.csrf_valid("", minted)
+    finally:
+        accounts.reset_csrf(handle)
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/login",
+        urlencode(
+            {
+                "username": "ada",
+                "password": "wrong-password",
+                accounts.CSRF_FIELD: minted,
+            }
+        ).encode(),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert "Unknown username or password." in page
+    reopened = accounts.AccountStore(path)
+    assert reopened.csrf_secret == first
+    handle = accounts.use_csrf(reopened.csrf_secret)
+    try:
+        again = accounts.issue_csrf("")
+    finally:
+        accounts.reset_csrf(handle)
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/login",
+        urlencode(
+            {
+                "username": "ada",
+                "password": "wrong-password",
+                accounts.CSRF_FIELD: again,
+            }
+        ).encode(),
+        {},
+        store=reopened,
+    )
+    assert status == 400
+    assert "Unknown username or password." in page

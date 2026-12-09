@@ -12,6 +12,7 @@ export const SECRET_NAMES = [
   "CLOUDEASE_CONTAINER_EPOCH",
   "CLOUDEASE_BOT_TOKEN",
   "CLOUDEASE_BOT_USER",
+  "CLOUDEASE_DATA_KEY",
 ];
 
 export function containerEnvironment(env) {

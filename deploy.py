@@ -58,7 +58,9 @@ from accounts import (
     plan_override_enabled,
     register_page,
     require_email,
+    reset_csrf,
     set_cookie_header,
+    use_csrf,
 )
 
 STATE_NAME = ".cloudease.json"
@@ -1162,6 +1164,8 @@ def deploy(
     role_arn: str | None = None,
     external_id: str | None = None,
     progress: Callable[[str], None] | None = None,
+    *,
+    drop_web_acl: bool = False,
 ) -> str:
     token = _HIDDEN_TEXT.set(tuple(value for value in (role_arn, external_id) if value))
     try:
@@ -1179,6 +1183,7 @@ def deploy(
                 role_arn=role_arn,
                 external_id=external_id,
                 progress=progress,
+                drop_web_acl=drop_web_acl,
             )
     finally:
         _HIDDEN_TEXT.reset(token)
@@ -1194,6 +1199,7 @@ def _deploy_locked(
     role_arn: str | None,
     external_id: str | None,
     progress: Callable[[str], None] | None,
+    drop_web_acl: bool = False,
 ) -> str:
     files = iter_files(root)
     if not files:
@@ -1301,6 +1307,8 @@ def _deploy_locked(
     wait_until_deployed(cloudfront, distribution_id, sleep=sleep, progress=progress)
     if reused:
         invalidate_and_wait(cloudfront, distribution_id, sleep=sleep, progress=progress)
+    if drop_web_acl and not waf and _forget_web_acl(session, state, progress):
+        save_state(root, state)
     return f"https://{cf_domain}"
 
 
@@ -1366,6 +1374,24 @@ def _delete_distribution(
         if _already_gone(exc):
             return
         raise
+
+
+def _forget_web_acl(
+    session: boto3.Session,
+    state: dict[str, str],
+    progress: Callable[[str], None] | None,
+) -> bool:
+    """Delete a detached web ACL and clear it from state. False if none is saved."""
+    name = state.get("web_acl_name", "")
+    acl_id = state.get("web_acl_id", "")
+    if not name or not acl_id:
+        return False
+    waf_client = aws_client(session, "wafv2", "us-east-1")
+    _delete_web_acl(waf_client, name, acl_id, progress)
+    state.pop("web_acl_name", None)
+    state.pop("web_acl_id", None)
+    state.pop("web_acl_arn", None)
+    return True
 
 
 def _delete_web_acl(
@@ -2662,6 +2688,21 @@ def ui_request(
     signature: str = "",
 ) -> tuple[int, str, list[tuple[str, str]]]:
     """Handle one local-form request, including account pages."""
+    csrf_token = use_csrf(store.csrf_secret)
+    try:
+        return _ui_request(method, path, body, cookie_header, store, signature)
+    finally:
+        reset_csrf(csrf_token)
+
+
+def _ui_request(
+    method: str,
+    path: str,
+    body: str,
+    cookie_header: str | None,
+    store: AccountStore,
+    signature: str = "",
+) -> tuple[int, str, list[tuple[str, str]]]:
     route = _route(path)
     token = cookie_token(cookie_header)
     user = store.user_for_token(token)

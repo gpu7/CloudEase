@@ -6,6 +6,7 @@ read those rows.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
@@ -16,6 +17,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,6 +41,11 @@ _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 _LOGIN_FAILED = "Unknown username or password."
 _REGISTER_FAILED = "Could not register that username."
 _EMAIL_FAILED = "Enter an email address."
+_RESET_FAILED = "That reset link is invalid or expired."
+ATTEMPT_LIMIT = 5
+ATTEMPT_WINDOW = 10 * 60
+_ENC_PREFIX = "enc1:"
+_csrf_context: ContextVar[bytes | None] = ContextVar("cloudease_csrf", default=None)
 
 
 class AccountError(Exception):
@@ -153,13 +160,17 @@ def cookie_token(header: str | None) -> str:
     return ""
 
 
-def set_cookie_header(token: str) -> str:
+def set_cookie_header(token: str, *, secure: bool = False) -> str:
     age = session_max_age()
-    return f"{COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={age}"
+    locked = "; Secure" if secure else ""
+    return (
+        f"{COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={age}{locked}"
+    )
 
 
-def clear_cookie_header() -> str:
-    return f"{COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
+def clear_cookie_header(*, secure: bool = False) -> str:
+    locked = "; Secure" if secure else ""
+    return f"{COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{locked}"
 
 
 def _hash_password(password: str, salt: bytes) -> str:
@@ -174,6 +185,93 @@ def _token_hash(token: str) -> str:
 _CSRF_SECRET = secrets.token_bytes(32)
 
 
+def use_csrf(secret: bytes) -> Token[bytes | None]:
+    """Use this store's form key for the tokens issued during a request."""
+    return _csrf_context.set(secret)
+
+
+def reset_csrf(token: Token[bytes | None]) -> None:
+    _csrf_context.reset(token)
+
+
+def _csrf_key() -> bytes:
+    current = _csrf_context.get()
+    if current is not None:
+        return current
+    return _CSRF_SECRET
+
+
+def _data_key() -> bytes | None:
+    """32-byte AES key from CLOUDEASE_DATA_KEY, or None when unset."""
+    raw = os.environ.get("CLOUDEASE_DATA_KEY", "").strip()
+    if not raw:
+        return None
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except ValueError:
+        return None
+    if len(key) != 32:
+        return None
+    return key
+
+
+def seal_secret(value: str) -> str:
+    """Encrypt a connection secret when the data key is set."""
+    if value == "" or value.startswith(_ENC_PREFIX):
+        return value
+    key = _data_key()
+    if key is None:
+        return value
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = secrets.token_bytes(12)
+    cipher = AESGCM(key).encrypt(nonce, value.encode(), None)
+    return _ENC_PREFIX + base64.b64encode(nonce + cipher).decode()
+
+
+def open_secret(value: str) -> str | None:
+    """Return plaintext. None means the ciphertext cannot be read."""
+    if not value.startswith(_ENC_PREFIX):
+        return value
+    key = _data_key()
+    if key is None:
+        return None
+    try:
+        raw = base64.b64decode(value[len(_ENC_PREFIX) :], validate=True)
+    except ValueError:
+        return None
+    if len(raw) < 13:
+        return None
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    try:
+        plain = AESGCM(key).decrypt(raw[:12], raw[12:], None)
+    except InvalidTag:
+        return None
+    return plain.decode()
+
+
+def _ensure_csrf_secret(conn: sqlite3.Connection) -> bytes:
+    row = conn.execute("SELECT value FROM app_secret WHERE name = 'csrf'").fetchone()
+    if row is not None:
+        try:
+            secret = bytes.fromhex(str(row["value"]))
+        except ValueError:
+            secret = b""
+        if len(secret) == 32:
+            return secret
+    secret = secrets.token_bytes(32)
+    conn.execute(
+        """
+        INSERT INTO app_secret (name, value) VALUES ('csrf', ?)
+        ON CONFLICT(name) DO UPDATE SET value = excluded.value
+        """,
+        (secret.hex(),),
+    )
+    return secret
+
+
 def _csrf_scope(session_token: str) -> str:
     if not session_token:
         return "anon"
@@ -186,7 +284,7 @@ def issue_csrf(session_token: str = "", now: float | None = None) -> str:
     current = time.time() if now is None else now
     expires = int(current) + session_max_age()
     payload = f"{scope}.{expires}"
-    signature = hmac.new(_CSRF_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    signature = hmac.new(_csrf_key(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{signature}"
 
 
@@ -201,7 +299,7 @@ def csrf_valid(session_token: str, supplied: str, now: float | None = None) -> b
     ):
         return False
     payload = f"{scope}.{expires_raw}"
-    expected = hmac.new(_CSRF_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    expected = hmac.new(_csrf_key(), payload.encode(), hashlib.sha256).hexdigest()
     if len(signature) != len(expected) or not hmac.compare_digest(signature, expected):
         return False
     try:
@@ -297,9 +395,30 @@ class AccountStore:
                     domain TEXT NOT NULL DEFAULT '',
                     certificate_arn TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS app_secret (
+                    name TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS password_resets (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS auth_attempts (
+                    id INTEGER PRIMARY KEY,
+                    bucket TEXT NOT NULL,
+                    attempt_key TEXT NOT NULL,
+                    attempted_at REAL NOT NULL
+                );
                 """
             )
             self._migrate(conn)
+            self.csrf_secret = _ensure_csrf_secret(conn)
+            self._seal_saved_connections(conn)
+        global _CSRF_SECRET
+        _CSRF_SECRET = self.csrf_secret
         _restrict(self.path, 0o600)
 
     @contextmanager
@@ -654,7 +773,7 @@ class AccountStore:
                 SET role_arn = ?, external_id = ?, used = 1
                 WHERE id = ? AND used = 0
                 """,
-                (role, external, int(row["id"])),
+                (seal_secret(role), seal_secret(external), int(row["id"])),
             )
             if updated.rowcount != 1:
                 return "replay"
@@ -675,7 +794,143 @@ class AccountStore:
             ).fetchone()
         if row is None:
             return None
-        return str(row["role_arn"]), str(row["external_id"])
+        role = open_secret(str(row["role_arn"]))
+        external = open_secret(str(row["external_id"]))
+        if not role or external is None:
+            return None
+        return role, external
+
+    def _seal_saved_connections(self, conn: sqlite3.Connection) -> None:
+        """Rewrite plaintext customer role rows when the data key is set."""
+        if _data_key() is None:
+            return
+        rows = conn.execute(
+            "SELECT id, role_arn, external_id FROM connections"
+        ).fetchall()
+        for row in rows:
+            role = str(row["role_arn"])
+            external = str(row["external_id"])
+            sealed_role = seal_secret(role)
+            sealed_external = seal_secret(external)
+            if sealed_role == role and sealed_external == external:
+                continue
+            conn.execute(
+                """
+                UPDATE connections
+                SET role_arn = ?, external_id = ?
+                WHERE id = ?
+                """,
+                (sealed_role, sealed_external, int(row["id"])),
+            )
+
+    def attempts_limited(self, bucket: str, key: str, now: float | None = None) -> bool:
+        current = time.time() if now is None else now
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM auth_attempts
+                WHERE bucket = ? AND attempt_key = ? AND attempted_at >= ?
+                """,
+                (bucket, key, current - ATTEMPT_WINDOW),
+            ).fetchone()
+        return int(row["n"]) >= ATTEMPT_LIMIT
+
+    def note_attempt(self, bucket: str, key: str, now: float | None = None) -> None:
+        current = time.time() if now is None else now
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO auth_attempts (bucket, attempt_key, attempted_at)
+                VALUES (?, ?, ?)
+                """,
+                (bucket, key, current),
+            )
+            conn.execute(
+                "DELETE FROM auth_attempts WHERE attempted_at < ?",
+                (current - ATTEMPT_WINDOW,),
+            )
+
+    def clear_attempts(self, bucket: str, key: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM auth_attempts WHERE bucket = ? AND attempt_key = ?",
+                (bucket, key),
+            )
+
+    def start_password_reset(self, email: str) -> str | None:
+        """Return a one-hour token when an account uses this email."""
+        try:
+            address = _normalize_email(email)
+        except AccountError:
+            return None
+        if not address:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM users
+                WHERE lower(email) = lower(?) AND email != ''
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (address,),
+            ).fetchone()
+            if row is None:
+                return None
+            token = secrets.token_urlsafe(32)
+            expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
+            conn.execute(
+                """
+                INSERT INTO password_resets (user_id, token_hash, expires_at, used)
+                VALUES (?, ?, ?, 0)
+                """,
+                (int(row["id"]), _token_hash(token), expires),
+            )
+        return token
+
+    def reset_password(self, token: str, password: str, confirm: str) -> None:
+        """Set a new password and drop that user's sessions."""
+        if password != confirm:
+            raise AccountError("Those passwords do not match.")
+        if len(password) < MIN_PASSWORD:
+            raise AccountError("Password must be at least 8 characters.")
+        digest = _token_hash(token) if token else ""
+        with self._connect() as conn:
+            row = None
+            if digest:
+                row = conn.execute(
+                    """
+                    SELECT id, user_id, token_hash, expires_at, used
+                    FROM password_resets
+                    WHERE token_hash = ?
+                    """,
+                    (digest,),
+                ).fetchone()
+            if (
+                row is None
+                or not digest
+                or not hmac.compare_digest(digest, str(row["token_hash"]))
+                or int(row["used"])
+                or str(row["expires_at"]) <= _format_time(datetime.now(UTC))
+            ):
+                raise AccountError(_RESET_FAILED)
+            user_id = int(row["user_id"])
+            salt = secrets.token_bytes(16)
+            conn.execute(
+                """
+                UPDATE users SET salt = ?, password_hash = ? WHERE id = ?
+                """,
+                (salt.hex(), _hash_password(password, salt), user_id),
+            )
+            conn.execute(
+                "UPDATE password_resets SET used = 1 WHERE id = ?",
+                (int(row["id"]),),
+            )
+            conn.execute(
+                "DELETE FROM password_resets WHERE user_id = ? AND id != ?",
+                (user_id, int(row["id"])),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
     def disconnect_aws(self, user_id: int) -> None:
         """Forget saved connect roles for this user. Sites stay."""
