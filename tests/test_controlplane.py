@@ -2256,6 +2256,33 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     names = re.findall(r'"([^"]+)"', listed)
     assert "CLOUDEASE_BOT_TOKEN" in names
     assert "CLOUDEASE_BOT_USER" in names
+    for name in (
+        "CLOUDEASE_STRIPE_SECRET_KEY",
+        "CLOUDEASE_STRIPE_PRICE_ID",
+        "CLOUDEASE_STRIPE_WEBHOOK_SECRET",
+    ):
+        assert name in names
+    assert 'value !== ""' in text
+    fetch = text.split("async fetch(request)", 1)[1].split("async forward", 1)[0]
+    assert "applyContainerEnv()" in fetch
+    apply = text.split("async applyContainerEnv()", 1)[1].split(
+        "async fetch(request)", 1
+    )[0]
+    assert "containerEnvironment(this.env)" in apply
+    assert "this.envVars = next" in apply
+    assert 'storage.get("containerEnvNames")' in apply
+    assert "stored === names" in apply
+    assert "this.container.running" in apply
+    assert apply.index("stored === names") < apply.index("this.destroy()")
+    assert apply.index("this.destroy()") < apply.index(
+        'storage.put("containerEnvNames", names)'
+    )
+    for line in text.splitlines():
+        if "console.log" not in line:
+            continue
+        assert "CLOUDEASE_STRIPE_SECRET_KEY" not in line
+        assert "CLOUDEASE_STRIPE_PRICE_ID" not in line
+        assert "CLOUDEASE_STRIPE_WEBHOOK_SECRET" not in line
 
 
 def test_worker_replaces_a_container_that_rejects_the_bot_user() -> None:
