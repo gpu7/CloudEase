@@ -44,7 +44,6 @@ QUESTIONS = (
     "How do I connect my AWS account?",
     "Can I use a custom domain?",
     "Does it work with single-page apps?",
-    "Is there a bot or API?",
     "Why would I use CloudEase instead of the AWS console?",
     "Who is this for?",
     "Do I need to be an AWS expert?",
@@ -67,3 +66,52 @@ def test_faq_page_lists_the_customer_questions() -> None:
     home_nav = home.split("<nav>", 1)[1].split("</nav>", 1)[0]
     assert 'href="/faq"' in home_nav
     assert "https://cloudease.us/faq" in (ROOT / "site" / "sitemap.xml").read_text()
+    assert "Is there a bot or API?" not in page
+    assert "Basic firewall (WAF)" in page
+    assert "It stays off until you do." in page
+    assert "$6.62" in page
+    assert "$0.02" in page
+
+
+PAGES = (
+    "index.html",
+    "pricing/index.html",
+    "faq/index.html",
+    "contacts/index.html",
+    "privacy/index.html",
+    "terms/index.html",
+    "404.html",
+)
+
+
+def test_pages_share_the_preview_image() -> None:
+    png = (ROOT / "site" / "og.png").read_bytes()
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert int.from_bytes(png[16:20], "big") == 1200
+    assert int.from_bytes(png[20:24], "big") == 630
+    for name in PAGES:
+        page = _page(name)
+        assert 'property="og:image" content="https://cloudease.us/og.png"' in page
+        assert 'property="og:image:width" content="1200"' in page
+        assert 'property="og:image:height" content="630"' in page
+        assert 'name="twitter:card" content="summary_large_image"' in page
+        assert 'name="twitter:image" content="https://cloudease.us/og.png"' in page
+
+
+def test_pricing_lists_features_once() -> None:
+    page = _page("pricing/index.html")
+    assert page.count("<h2>Everything included</h2>") == 1
+    assert page.count("No card needed for the trial.") == 1
+    assert page.count("One-click redeploy.") == 1
+    assert page.count("An optional basic WAF (Web Application Firewall).") == 1
+
+
+def test_home_states_the_trust_lines() -> None:
+    main = _page("index.html").split("<main>", 1)[1].split("</main>", 1)[0]
+    assert "We never see your AWS keys." in main
+    assert 'href="/faq"' in main
+
+
+def test_contact_page_mentions_the_wait() -> None:
+    page = _page("contacts/index.html")
+    assert "Please wait a few minutes before sending another." in page

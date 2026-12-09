@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#fafaf9"/>
+  <rect width="16" height="630" fill="#1d4ed8"/>
+  <svg x="80" y="188" width="72" height="72" viewBox="0 0 32 32">
+    <rect width="32" height="32" rx="7" fill="#1d4ed8"/>
+    <path d="M20.5 10.2a6.2 6.2 0 1 0 0 11.6" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+  </svg>
+  <text x="80" y="348" font-family="Helvetica, Arial, sans-serif" font-size="84" font-weight="700" fill="#1c1917">CloudEase</text>
+  <text x="80" y="412" font-family="Helvetica, Arial, sans-serif" font-size="32" fill="#57534e">Put your website on AWS in one click.</text>
+</svg>

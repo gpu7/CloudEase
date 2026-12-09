@@ -1,4 +1,7 @@
+import { tooMany } from "../rate-limit.mjs";
+
 const MAX_MESSAGE = 4000;
+const WAIT = "Please wait a few minutes before sending another message.";
 
 function clean(value) {
   return String(value || "").replace(/[\r\n]+/g, " ").trim();
@@ -41,6 +44,10 @@ export async function onRequestPost(context) {
     if (asJson) return json(status, ok ? { ok: true } : { ok: false, error });
     return page(status, ok ? "Thanks. Your message was sent." : error);
   };
+  const ip = context.request.headers.get("cf-connecting-ip") || "";
+  if (tooMany(ip)) {
+    return respond(429, false, WAIT);
+  }
   let payload;
   try {
     if (asJson) {
