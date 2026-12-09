@@ -2249,10 +2249,10 @@ def test_bot_destroy_requires_confirm(
 
 
 def test_worker_passes_bot_settings_into_the_container() -> None:
-    text = (
-        Path(__file__).resolve().parents[1] / "controlplane" / "worker.js"
-    ).read_text()
-    listed = text.split("const SECRET_NAMES = [", 1)[1].split("];", 1)[0]
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "controlplane" / "worker.js").read_text()
+    env_text = (root / "controlplane" / "container-env.mjs").read_text()
+    listed = env_text.split("export const SECRET_NAMES = [", 1)[1].split("];", 1)[0]
     names = re.findall(r'"([^"]+)"', listed)
     assert "CLOUDEASE_BOT_TOKEN" in names
     assert "CLOUDEASE_BOT_USER" in names
@@ -2260,23 +2260,30 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
         "CLOUDEASE_STRIPE_SECRET_KEY",
         "CLOUDEASE_STRIPE_PRICE_ID",
         "CLOUDEASE_STRIPE_WEBHOOK_SECRET",
+        "CLOUDEASE_CONTAINER_EPOCH",
     ):
         assert name in names
-    assert 'value !== ""' in text
+    assert 'value !== ""' in env_text
+    assert "envStamp" in env_text
+    entry = text.split("export default", 1)[1]
+    assert entry.index("useContainerEnv(containerEnvironment(env))") < entry.index(
+        "stub.fetch(request)"
+    )
     fetch = text.split("async fetch(request)", 1)[1].split("async forward", 1)[0]
     assert "applyContainerEnv()" in fetch
+    assert fetch.index("this.forward(request)") < fetch.index(
+        'storage.put("containerEnvStamp"'
+    )
     apply = text.split("async applyContainerEnv()", 1)[1].split(
         "async fetch(request)", 1
     )[0]
-    assert "containerEnvironment(this.env)" in apply
+    assert "this.requestEnv || containerEnvironment(this.env)" in apply
     assert "this.envVars = next" in apply
-    assert 'storage.get("containerEnvNames")' in apply
-    assert "stored === names" in apply
-    assert "this.container.running" in apply
-    assert apply.index("stored === names") < apply.index("this.destroy()")
-    assert apply.index("this.destroy()") < apply.index(
-        'storage.put("containerEnvNames", names)'
-    )
+    assert "envStamp(next)" in apply
+    assert 'storage.get("containerEnvStamp")' in apply
+    assert "storage.put" not in apply
+    assert apply.index("stored === stamp") < apply.index("this.destroy()")
+    assert apply.index("this.destroy()") < apply.index("this.waitUntilStopped()")
     for line in text.splitlines():
         if "console.log" not in line:
             continue

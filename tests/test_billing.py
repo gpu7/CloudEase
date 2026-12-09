@@ -209,6 +209,26 @@ def test_checkout_can_use_a_price_id(monkeypatch: pytest.MonkeyPatch) -> None:
     assert body["client_reference_id"] == "4"
 
 
+def test_checkout_uses_a_replaced_price_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(billing.SECRET_ENV, SECRET)
+    calls: list[dict[str, str]] = []
+
+    def fake_request(
+        _method: str, _path: str, _key: str, body: dict[str, str] | None = None
+    ) -> dict:
+        assert body is not None
+        calls.append(body)
+        return {"url": CHECKOUT_URL}
+
+    monkeypatch.setattr(billing, "_request", fake_request)
+    monkeypatch.setenv(billing.PRICE_ENV, "price_old")
+    assert billing.create_checkout(1, SUCCESS_URL, CANCEL_URL) == CHECKOUT_URL
+    monkeypatch.setenv(billing.PRICE_ENV, "price_new")
+    assert billing.create_checkout(1, SUCCESS_URL, CANCEL_URL) == CHECKOUT_URL
+    assert calls[0]["line_items[0][price]"] == "price_old"
+    assert calls[1]["line_items[0][price]"] == "price_new"
+
+
 def test_live_key_on_the_form_stays_on_the_account_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
