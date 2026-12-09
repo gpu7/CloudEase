@@ -313,18 +313,51 @@ def test_bad_or_blank_deployer_arn_does_not_build_a_url(
     assert '<button id="connect" disabled>' in page
 
 
-def test_missing_control_plane_url_disables_connect(
+def _connect_href(page: str) -> str:
+    return html.unescape(page.split('id="connect" href="', 1)[1].split('"', 1)[0])
+
+
+def _quick_create_query(href: str) -> dict[str, list[str]]:
+    fragment = urlsplit(href).fragment
+    return parse_qs(fragment.split("?", 1)[1])
+
+
+def test_missing_control_plane_url_uses_the_hosted_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
     monkeypatch.delenv("CLOUDEASE_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.delenv("CLOUDEASE_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
+    _forbid_aws(monkeypatch)
     store = _store(tmp_path)
     token = _login(store)
     _status, page, _headers = controlplane.control_request(
         "GET", "/", b"", _cookie(token), store=store
     )
     note = page.split('id="connect-note">', 1)[1].split("</p>", 1)[0]
-    assert note == controlplane.OPERATOR_NOTE
+    assert note == controlplane.TEMPLATE_NOTE
+
+    monkeypatch.setattr(controlplane, "connect_template_url", lambda: TEMPLATE_URL)
+    monkeypatch.setattr(controlplane.secrets, "token_hex", lambda nbytes: "ab" * nbytes)
+    hosted = "https://cloudease-control-plane.cloudease.workers.dev"
+    _status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    query = _quick_create_query(_connect_href(page))
+    assert query["stackName"] == ["CloudEaseDeploy-abababab"]
+    assert query["param_RoleName"] == ["CloudEaseDeploy-abababab"]
+    assert query["param_CallbackUrl"] == [f"{hosted}/connect/callback"]
+    assert controlplane.OPERATOR_NOTE not in page
+
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.setenv("CLOUDEASE_PUBLIC_URL", "https://public.example")
+    _status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    query = _quick_create_query(_connect_href(page))
+    assert query["param_CallbackUrl"] == ["https://public.example/connect/callback"]
+    assert query["stackName"] == ["CloudEaseDeploy-abababab"]
 
 
 def test_callback_rejects_bad_reused_and_expired_tokens(

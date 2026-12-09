@@ -121,10 +121,6 @@ def _https_origin(raw: str) -> str | None:
     return "https://" + parts.netloc
 
 
-def https_origin() -> str | None:
-    return _https_origin(os.environ.get("CLOUDEASE_CONTROL_PLANE_URL", ""))
-
-
 def public_base() -> str:
     for name in ("CLOUDEASE_PUBLIC_URL", "CLOUDEASE_CONTROL_PLANE_URL"):
         origin = _https_origin(os.environ.get(name, ""))
@@ -243,7 +239,7 @@ def connect_role_name() -> str:
 def connect_launch_url(token: str) -> str | None:
     """Quick-create URL, or None when the role or template is unpublished."""
     role = deployer_role()
-    origin = https_origin()
+    origin = public_base()
     template = connect_template_url()
     if not role or not origin or not token or not template:
         return None
@@ -1765,7 +1761,7 @@ def _connect_html(store: AccountStore, user_id: int, token: str) -> str:
 Sites and AWS resources stay.
 Connect AWS again to launch a new stack.</p>
 """
-    published = deployer_role() is not None and https_origin() is not None
+    published = deployer_role() is not None
     launch = None
     if published and connect_template_url() is not None:
         launch = connect_launch_url(store.start_connection(user_id))
