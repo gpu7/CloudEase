@@ -108,6 +108,14 @@ def sites_root_for(store: AccountStore) -> Path:
 
 
 HOSTED_ORIGIN = "https://cloudease-control-plane.cloudease.workers.dev"
+MARKETING_ORIGIN = "https://cloudease.us"
+
+
+def _nav_handoff(on: bool) -> str:
+    """Marketing URL that records the header flag, then returns here."""
+    target = HOSTED_ORIGIN + ("/" if on else "/login")
+    path = "/nav/on" if on else "/nav/off"
+    return f"{MARKETING_ORIGIN}{path}?{urlencode({'next': target})}"
 
 
 def _https_origin(raw: str) -> str | None:
@@ -485,7 +493,7 @@ def _register(
         )
     except AccountError as exc:
         return _html(400, register_page(str(exc), fields.get("username", "")))
-    return _redirect("/", set_cookie_header(token))
+    return _redirect(_nav_handoff(True), set_cookie_header(token))
 
 
 def _login(
@@ -505,7 +513,7 @@ def _login(
         token = store.login(fields.get("username", ""), fields.get("password", ""))
     except AccountError as exc:
         return _html(400, login_page(str(exc), fields.get("username", "")))
-    return _redirect("/", set_cookie_header(token))
+    return _redirect(_nav_handoff(True), set_cookie_header(token))
 
 
 def _logout(
@@ -525,7 +533,7 @@ def _logout(
     if not csrf_valid(token, fields.get("csrf", "")):
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     store.logout(token)
-    return _redirect("/login", clear_cookie_header())
+    return _redirect(_nav_handoff(False), clear_cookie_header())
 
 
 def _disconnect(

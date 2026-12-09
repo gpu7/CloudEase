@@ -1823,6 +1823,71 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert dashboard.index("</main>") < dashboard.index('class="site-footer"')
 
 
+def test_hosted_login_and_logout_set_the_marketing_nav_flag(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    hosted = "https://cloudease-control-plane.cloudease.workers.dev"
+    dashboard_next = "https://cloudease.us/nav/on?" + urlencode({"next": hosted + "/"})
+    login_next = "https://cloudease.us/nav/off?" + urlencode(
+        {"next": hosted + "/login"}
+    )
+
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "password1"}, ""),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert "Unknown username or password." in page
+    assert "Location" not in dict(headers)
+
+    status, _page, headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {"username": "ada", "password": "password1", "confirm": "password1"},
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 303
+    assert _location(headers) == dashboard_next
+    cookie = dict(headers)["Set-Cookie"]
+    token = cookie.split(";", 1)[0].split("=", 1)[1]
+    assert store.user_for_token(token) is not None
+
+    status, _page, headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "password1"}, ""),
+        {},
+        store=store,
+    )
+    assert status == 303
+    assert _location(headers) == dashboard_next
+    cookie = dict(headers)["Set-Cookie"]
+    assert "Max-Age=0" not in cookie
+    token = cookie.split(";", 1)[0].split("=", 1)[1]
+    assert store.user_for_token(token) is not None
+
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert ">Dashboard</a>" not in dashboard
+    assert "Log out" in dashboard
+
+    status, _page, headers = controlplane.control_request(
+        "POST", "/logout", _form({}, token), _cookie(token), store=store
+    )
+    assert status == 303
+    assert _location(headers) == login_next
+    assert "Max-Age=0" in dict(headers)["Set-Cookie"]
+    assert store.user_for_token(token) is None
+
+
 def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = _login(store)
