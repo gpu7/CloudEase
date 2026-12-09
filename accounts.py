@@ -20,8 +20,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import billing
-
 COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
 TRIAL_DAYS = 7
@@ -40,10 +38,32 @@ _PLANS = frozenset({"trial", "active", "inactive"})
 _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 _LOGIN_FAILED = "Unknown username or password."
 _REGISTER_FAILED = "Could not register that username."
+_EMAIL_FAILED = "Enter an email address."
 
 
 class AccountError(Exception):
     """A registration, login, or saved-role request that should be shown."""
+
+
+def _normalize_email(email: str) -> str:
+    """Blank is allowed. Any other value needs one @ and no spaces."""
+    text = email.strip()
+    if not text:
+        return ""
+    if any(character.isspace() for character in text) or text.count("@") != 1:
+        raise AccountError(_EMAIL_FAILED)
+    local, domain = text.split("@", 1)
+    if not local or not domain:
+        raise AccountError(_EMAIL_FAILED)
+    return text
+
+
+def require_email(email: str) -> str:
+    """Address required by the register form."""
+    text = _normalize_email(email)
+    if not text:
+        raise AccountError(_EMAIL_FAILED)
+    return text
 
 
 @dataclass(frozen=True)
@@ -230,7 +250,8 @@ class AccountStore:
                     plan TEXT NOT NULL DEFAULT 'trial',
                     trial_ends TEXT NOT NULL DEFAULT '',
                     stripe_customer_id TEXT NOT NULL DEFAULT '',
-                    stripe_subscription_id TEXT NOT NULL DEFAULT ''
+                    stripe_subscription_id TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -291,8 +312,11 @@ class AccountStore:
         finally:
             conn.close()
 
-    def register(self, username: str, password: str, confirm: str) -> str:
+    def register(
+        self, username: str, password: str, confirm: str, email: str = ""
+    ) -> str:
         name = _normalize_username(username)
+        address = _normalize_email(email)
         if password != confirm:
             raise AccountError("Those passwords do not match.")
         if len(password) < MIN_PASSWORD:
@@ -304,11 +328,11 @@ class AccountStore:
                 conn.execute(
                     """
                     INSERT INTO users (
-                        username, salt, password_hash, plan, trial_ends
+                        username, salt, password_hash, plan, trial_ends, email
                     )
-                    VALUES (?, ?, ?, 'trial', ?)
+                    VALUES (?, ?, ?, 'trial', ?, ?)
                     """,
-                    (name, salt.hex(), digest, _trial_end()),
+                    (name, salt.hex(), digest, _trial_end(), address),
                 )
         except sqlite3.IntegrityError as exc:
             raise AccountError(_REGISTER_FAILED) from exc
@@ -818,6 +842,7 @@ class AccountStore:
             ("trial_ends", "TEXT NOT NULL DEFAULT ''"),
             ("stripe_customer_id", "TEXT NOT NULL DEFAULT ''"),
             ("stripe_subscription_id", "TEXT NOT NULL DEFAULT ''"),
+            ("email", "TEXT NOT NULL DEFAULT ''"),
         )
         for name, declaration in user_additions:
             if name not in user_columns:
@@ -966,10 +991,10 @@ def login_page(message: str = "", username: str = "") -> str:
     return _page(
         "Log in",
         f"""{note}
-<form method="post" action="/login" autocomplete="off">
+<form method="post" action="/login">
 {csrf_input()}
-<p><label>Username <input name="username" value="{value}" autocomplete="off"></label></p>
-<p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
+<p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
+<p><label>Password <input type="password" name="password" autocomplete="current-password"></label></p>
 <p><button type="submit">Log in</button></p>
 </form>
 <p><a href="/register">Register</a></p>
@@ -977,17 +1002,22 @@ def login_page(message: str = "", username: str = "") -> str:
     )
 
 
-def register_page(message: str = "", username: str = "") -> str:
+def register_page(message: str = "", username: str = "", email: str = "") -> str:
     note = f"<p>{html.escape(message)}</p>" if message else ""
     value = html.escape(username, quote=True)
+    address = html.escape(email, quote=True)
     return _page(
         "Register",
         f"""{note}
-<form method="post" action="/register" autocomplete="off">
+<h1>Create your account</h1>
+<p>A new account includes a {TRIAL_DAYS}-day free trial.</p>
+<form method="post" action="/register">
 {csrf_input()}
-<p><label>Username <input name="username" value="{value}" autocomplete="off"></label></p>
-<p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
-<p><label>Repeat password <input type="password" name="confirm" autocomplete="off"></label></p>
+<p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
+<p><label>Email <input type="email" name="email" value="{address}" autocomplete="email"></label></p>
+<p><label>Password <input type="password" name="password" autocomplete="new-password"></label></p>
+<p><label>Repeat password <input type="password" name="confirm" autocomplete="new-password"></label></p>
+<p>By registering you agree to the <a href="https://cloudease.us/terms">Terms</a> and <a href="https://cloudease.us/privacy">Privacy</a>.</p>
 <p><button type="submit">Register</button></p>
 </form>
 <p><a href="/login">Log in</a></p>
@@ -1054,14 +1084,37 @@ def _trial_end() -> str:
     return _format_time(datetime.now(UTC) + timedelta(days=TRIAL_DAYS))
 
 
+def _trial_days_left(trial_ends: str) -> int | None:
+    """Whole days until the stored trial end, or None when it cannot be read."""
+    try:
+        end = datetime.strptime(trial_ends, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    remaining = end - datetime.now(UTC)
+    if remaining.total_seconds() <= 0:
+        return -1
+    if remaining.days < 1:
+        return 0
+    return remaining.days
+
+
 def plan_label(plan: Plan) -> str:
-    mode = "Stripe" if billing.live_mode() else "Stripe test mode"
-    price = f"({PLAN_PRICE}, {mode})"
-    if plan.status == "trial":
-        return f"Plan: trial until {plan.trial_ends} {price}."
+    if plan.status == "active":
+        return f"Active. {PLAN_PRICE}."
     if plan.expired:
-        return f"Plan: inactive (trial ended {plan.trial_ends}) {price}."
-    return f"Plan: {plan.status} {price}."
+        return f"Free trial ended. Then {PLAN_PRICE}."
+    if plan.status == "trial":
+        days = _trial_days_left(plan.trial_ends)
+        if days is None:
+            return f"Free trial. Then {PLAN_PRICE}."
+        if days < 0:
+            return f"Free trial ended. Then {PLAN_PRICE}."
+        if days == 0:
+            return f"Free trial: less than 1 day left. Then {PLAN_PRICE}."
+        if days == 1:
+            return f"Free trial: 1 day left. Then {PLAN_PRICE}."
+        return f"Free trial: {days} days left. Then {PLAN_PRICE}."
+    return "Inactive."
 
 
 def _deploy_record(row: sqlite3.Row) -> DeployRecord:

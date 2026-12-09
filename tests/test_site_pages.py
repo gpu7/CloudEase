@@ -16,6 +16,8 @@ def test_terms_and_privacy_name_the_contact_email() -> None:
         assert f'href="mailto:{EMAIL}"' in page
         assert EMAIL in page
         assert "Stripe test mode" in page
+        if name == "privacy/index.html":
+            assert "Your email address." in page
         assert "in the AWS account you connect" in page
         assert 'href="/privacy"' in page
         assert 'href="/terms"' in page

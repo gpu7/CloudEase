@@ -78,6 +78,70 @@ def test_register_and_login_hide_the_password(tmp_path: Path) -> None:
     assert store.user_for_token(again) is None
 
 
+def test_register_stores_an_email_and_still_allows_a_blank_one(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    store.register("ada", PASSWORD, PASSWORD, email=" Ada@Example.com ")
+    with sqlite3.connect(store.path) as conn:
+        saved = conn.execute(
+            "SELECT email FROM users WHERE username = 'ada'"
+        ).fetchone()
+    assert saved is not None
+    assert saved[0] == "Ada@Example.com"
+    store.register("bea", PASSWORD, PASSWORD)
+    with sqlite3.connect(store.path) as conn:
+        blank = conn.execute(
+            "SELECT email FROM users WHERE username = 'bea'"
+        ).fetchone()
+    assert blank is not None
+    assert blank[0] == ""
+    with pytest.raises(accounts.AccountError, match="email address"):
+        store.register("cy", PASSWORD, PASSWORD, email="not an email")
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/register",
+        _body({"username": "dee", "password": PASSWORD, "confirm": PASSWORD}),
+        None,
+        store,
+    )
+    assert status == 400
+    assert _message(page) == "Enter an email address."
+    assert "<h1>Create your account</h1>" in page
+    assert "7-day free trial" in page
+    assert 'autocomplete="email"' in page
+    assert 'autocomplete="new-password"' in page
+    assert 'href="https://cloudease.us/terms"' in page
+    assert 'href="https://cloudease.us/privacy"' in page
+    assert "By registering you agree to the" in page
+    login = accounts.login_page()
+    assert 'autocomplete="username"' in login
+    assert 'autocomplete="current-password"' in login
+    assert 'autocomplete="off"' not in login
+
+    older = tmp_path / "older.sqlite"
+    conn = sqlite3.connect(older)
+    conn.execute(
+        """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+    migrated = accounts.AccountStore(older)
+    migrated.register("ada", PASSWORD, PASSWORD, email="ada@example.com")
+    with sqlite3.connect(older) as conn:
+        row = conn.execute("SELECT email FROM users").fetchone()
+    assert row is not None
+    assert row[0] == "ada@example.com"
+
+
 def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     store = _store(tmp_path)
     with pytest.raises(accounts.AccountError, match="at least 8"):
@@ -88,7 +152,14 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
-        _body({"username": "bea", "password": "short", "confirm": "short"}),
+        _body(
+            {
+                "username": "bea",
+                "email": "bea@example.com",
+                "password": "short",
+                "confirm": "short",
+            }
+        ),
         None,
         store,
     )
@@ -98,7 +169,14 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
-        _body({"username": "bea", "password": PASSWORD, "confirm": "otherpass"}),
+        _body(
+            {
+                "username": "bea",
+                "email": "bea@example.com",
+                "password": PASSWORD,
+                "confirm": "otherpass",
+            }
+        ),
         None,
         store,
     )
@@ -108,7 +186,14 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, _page, headers = deploy.ui_request(
         "POST",
         "/register",
-        _body({"username": "Ada", "password": PASSWORD, "confirm": PASSWORD}),
+        _body(
+            {
+                "username": "Ada",
+                "email": "ada@example.com",
+                "password": PASSWORD,
+                "confirm": PASSWORD,
+            }
+        ),
         None,
         store,
     )
@@ -120,7 +205,14 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
     status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
-        _body({"username": "ada", "password": PASSWORD, "confirm": PASSWORD}),
+        _body(
+            {
+                "username": "ada",
+                "email": "ada@example.com",
+                "password": PASSWORD,
+                "confirm": PASSWORD,
+            }
+        ),
         None,
         store,
     )
@@ -677,12 +769,21 @@ def test_http_register_and_logout(tmp_path: Path) -> None:
         assert status == 200
         assert 'action="/register"' in page
         assert "placeholder" not in page
+        assert "<h1>Create your account</h1>" in page
+        assert 'autocomplete="username"' in page
+        assert 'autocomplete="current-password"' not in page
+        assert 'autocomplete="off"' not in page
         assert set_cookie is None
         status, _page, set_cookie = request(
             "POST",
             "/register",
             _body(
-                {"username": "ada", "password": PASSWORD, "confirm": PASSWORD}
+                {
+                    "username": "ada",
+                    "email": "ada@example.com",
+                    "password": PASSWORD,
+                    "confirm": PASSWORD,
+                }
             ).encode(),
         )
         assert status == 303

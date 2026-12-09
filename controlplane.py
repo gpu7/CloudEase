@@ -45,6 +45,7 @@ from accounts import (
     plan_label,
     plan_override_enabled,
     register_page,
+    require_email,
     set_cookie_header,
 )
 
@@ -75,9 +76,10 @@ class ControlError(Exception):
 
 
 class Job:
-    def __init__(self, job_id: str, user_id: int) -> None:
+    def __init__(self, job_id: str, user_id: int, kind: str = "deploy") -> None:
         self.id = job_id
         self.user_id = user_id
+        self.kind = kind
         self.status = "running"
         self.url = ""
         self.message = ""
@@ -485,14 +487,17 @@ def _register(
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if not csrf_valid("", fields.get("csrf", "")):
         return _html(403, register_page(CSRF_EXPIRED))
+    username = fields.get("username", "")
+    email = fields.get("email", "")
     try:
         token = store.register(
-            fields.get("username", ""),
+            username,
             fields.get("password", ""),
             fields.get("confirm", ""),
+            email=require_email(email),
         )
     except AccountError as exc:
-        return _html(400, register_page(str(exc), fields.get("username", "")))
+        return _html(400, register_page(str(exc), username, email))
     return _redirect(_nav_handoff(True), set_cookie_header(token))
 
 
@@ -824,10 +829,11 @@ def _deploy(
         site_id = _prepare_site(
             store, user_id, fields.get("name", ""), parsed_git, files
         )
+        use_waf = _form_waf(fields)
         job_id = _start_job(
             user_id,
-            lambda current, site=site_id, chosen=domain: _run_deploy(
-                store, user_id, site, current, False, domain=chosen
+            lambda current, site=site_id, chosen=domain, use_waf=use_waf: _run_deploy(
+                store, user_id, site, current, False, domain=chosen, waf=use_waf
             ),
         )
         release = False
@@ -882,10 +888,20 @@ def _redeploy(
         return _dashboard(409, store, user_id, username, token, BUSY)
     refresh = site.source_kind == "git"
     uploaded = files if site.source_kind == "upload" else []
+    use_waf = _form_waf(fields)
     job_id = _start_job(
         user_id,
-        lambda current, site_id=site.id, pull=refresh, uploaded=uploaded, chosen=domain: (
-            _run_deploy(store, user_id, site_id, current, pull, uploaded, domain=chosen)
+        lambda current, site_id=site.id, pull=refresh, uploaded=uploaded, chosen=domain, use_waf=use_waf: (
+            _run_deploy(
+                store,
+                user_id,
+                site_id,
+                current,
+                pull,
+                uploaded,
+                domain=chosen,
+                waf=use_waf,
+            )
         ),
     )
     return _redirect(f"/jobs/{job_id}")
@@ -910,8 +926,10 @@ def _destroy(
     site = _owned_site(store, user_id, fields)
     if site is None:
         return _dashboard(400, store, user_id, username, token, "Site was not found.")
-    if fields.get("confirm", "") != "yes":
-        return _html(200, _confirm_page(token, site.id, site.name))
+    typed = fields.get("confirm", "").strip()
+    if typed != site.name:
+        note = "Type the site name to destroy this site." if typed else ""
+        return _html(200, _confirm_page(token, site.id, site.name, note))
     if store.connection_secrets(user_id) is None:
         return _dashboard(
             400,
@@ -926,6 +944,7 @@ def _destroy(
     job_id = _start_job(
         user_id,
         lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
+        "destroy",
     )
     return _redirect(f"/jobs/{job_id}")
 
@@ -996,6 +1015,7 @@ def _run_deploy(
     refresh: bool,
     uploaded: list[tuple[str, bytes]] | None = None,
     domain: str | None = None,
+    waf: bool = True,
 ) -> None:
     def record(line: str) -> None:
         _record_progress(job_id, line)
@@ -1033,7 +1053,7 @@ def _run_deploy(
             folder,
             secrets[0],
             secrets[1],
-            waf=True,
+            waf=waf,
             progress=record,
             domain=domain,
         )
@@ -1111,10 +1131,10 @@ def _run_destroy(
     _finish_job(job_id, "done", "", "Destroyed.")
 
 
-def _start_job(user_id: int, work: Callable[[str], None]) -> str:
+def _start_job(user_id: int, work: Callable[[str], None], kind: str = "deploy") -> str:
     job_id = secrets.token_urlsafe(16)
     with _jobs_lock:
-        _jobs[job_id] = Job(job_id, user_id)
+        _jobs[job_id] = Job(job_id, user_id, kind)
 
     def run() -> None:
         try:
@@ -1488,7 +1508,7 @@ label {
   margin: 0.75rem 0 0.25rem;
   font-weight: 600;
 }
-input:not([type="hidden"]):not([type="file"]) {
+input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]) {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -1502,6 +1522,15 @@ input:not([type="hidden"]):not([type="file"]) {
 input[type="file"] {
   display: block;
   margin: 0.25rem 0 0.5rem;
+}
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+label.check input {
+  width: auto;
+  margin: 0;
 }
 button, a.primary, a.secondary {
   display: inline-block;
@@ -1708,6 +1737,13 @@ def _dashboard_page(
     )
 
 
+def _test_mode_badge() -> str:
+    """Visible while Stripe is not in live mode. The plan line stays separate."""
+    if billing.live_mode():
+        return ""
+    return '<span class="status" id="stripe-mode">Test mode</span> '
+
+
 def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
     plan = store.plan_for(user_id)
     parts = [f'<p id="plan">{html.escape(plan_label(plan))}</p>']
@@ -1721,21 +1757,23 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
 </form>"""
             )
         return "".join(parts)
+    badge = _test_mode_badge()
     if plan.status == "active":
         if plan.stripe_customer_id:
             parts.append(
-                '<p><a class="primary" href="/billing/portal">Manage billing</a></p>'
+                f'<p>{badge}<a class="primary" href="/billing/portal">'
+                "Manage billing</a></p>"
             )
         else:
             parts.append(
-                '<p><button class="primary" disabled>Manage billing</button></p>'
+                f'<p>{badge}<button class="primary" disabled>Manage billing</button></p>'
                 "<p>The billing portal is not configured yet.</p>"
             )
     else:
         parts.append(
             f"""<form method="post" action="/billing/checkout">
 {csrf_input(token)}
-<p><button class="primary" type="submit">Subscribe</button></p>
+<p>{badge}<button class="primary" type="submit">Subscribe</button></p>
 </form>"""
         )
         if plan.stripe_customer_id:
@@ -1813,6 +1851,7 @@ for (var f = 0; f < uploadForms.length; f++) {
     for (var i = 0; i < form.elements.length; i++) {
       var field = form.elements[i];
       if (!field.name || field.type === "file" || field.type === "submit") continue;
+      if (field.type === "checkbox" && !field.checked) continue;
       data.append(field.name, field.value);
     }
     for (var j = 0; j < input.files.length; j++) {
@@ -1837,8 +1876,59 @@ for (var f = 0; f < uploadForms.length; f++) {
     });
   });
 }
+document.addEventListener("DOMContentLoaded", function () {
+  var boxes = document.querySelectorAll('input[type="checkbox"][name="waf"]');
+  function showEstimate(box) {
+    var form = box.form;
+    if (!form) return;
+    var line = form.querySelector(".estimate");
+    if (!line) return;
+    line.textContent = box.checked ? line.getAttribute("data-on") : line.getAttribute("data-off");
+  }
+  for (var i = 0; i < boxes.length; i++) {
+    boxes[i].addEventListener("change", function (event) {
+      showEstimate(event.currentTarget);
+    });
+  }
+});
 </script>
 """
+
+
+def _form_waf(fields: dict[str, str]) -> bool:
+    """True only when the deploy form checkbox posts waf=yes."""
+    return fields.get("waf", "") == "yes"
+
+
+def _estimate_html(checked: bool) -> str:
+    off = deploy.monthly_cost_brief(False)
+    on = deploy.monthly_cost_brief(True)
+    shown = on if checked else off
+    return (
+        f'<p class="hint estimate" data-off="{html.escape(off, quote=True)}" '
+        f'data-on="{html.escape(on, quote=True)}">{html.escape(shown)}</p>'
+    )
+
+
+def _waf_field(checked: bool) -> str:
+    mark = " checked" if checked else ""
+    return (
+        '<p><label class="check">'
+        f'<input type="checkbox" name="waf" value="yes"{mark}>'
+        " Basic firewall (WAF)</label></p>"
+        f"{_estimate_html(checked)}"
+    )
+
+
+def _domain_field(value: str | None = None) -> str:
+    extra = ""
+    if value is not None:
+        extra = f' value="{html.escape(value, quote=True)}"'
+    return (
+        f'<p><label>Domain <input name="domain"{extra} autocomplete="off"></label></p>'
+        '<p class="hint">Optional, e.g. www.example.com. '
+        "After deploy we show the DNS records to add.</p>"
+    )
 
 
 def _deploy_form(token: str) -> str:
@@ -1850,7 +1940,8 @@ def _deploy_form(token: str) -> str:
 CSS, JavaScript, and images.
 If you also paste a Git URL, the folder is deployed.</p>
 <p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
-<p><label>Domain <input name="domain" autocomplete="off"></label></p>
+{_domain_field()}
+{_waf_field(False)}
 <p><button class="primary" type="submit">Deploy</button></p>
 </form>
 {_UPLOAD_SCRIPT}
@@ -1918,12 +2009,10 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             link = "Not deployed yet"
         folder_field = ""
         form_enctype = ""
-        domain_value = html.escape(site.domain, quote=True)
-        domain_field = (
-            "<p><label>Domain "
-            f'<input name="domain" value="{domain_value}" autocomplete="off">'
-            "</label></p>"
-        )
+        state = _site_state(store, site)
+        waf_on = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
+        domain_field = _domain_field(site.domain)
+        waf_field = _waf_field(waf_on)
         if site.source_kind == "upload":
             form_enctype = ' enctype="multipart/form-data"'
             folder_field = (
@@ -1949,6 +2038,7 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
 <input type="hidden" name="site_id" value="{site.id}">
 {folder_field}
 {domain_field}
+{waf_field}
 <p><button class="primary" type="submit">Redeploy</button></p>
 </form>
 <form method="post" action="/destroy">
@@ -1967,17 +2057,30 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
     return note + '<ul id="sites">' + "".join(items) + "</ul>"
 
 
-def _confirm_page(token: str, site_id: int, name: str) -> str:
+def _confirm_page(token: str, site_id: int, name: str, message: str = "") -> str:
+    safe = html.escape(name)
+    note = f'<p class="alert">{html.escape(message)}</p>' if message else ""
     return _page(
         "Destroy",
         f"""
 <main class="wrap">
-<h1>Destroy {html.escape(name)}?</h1>
-<p>This deletes the CloudFront distribution and bucket.</p>
+<h1>Destroy {safe}?</h1>
+<p>This removes:</p>
+<ul>
+<li>The CloudFront distribution</li>
+<li>The S3 bucket</li>
+<li>The WAF</li>
+<li>The certificate</li>
+<li>The saved upload copy</li>
+</ul>
+<p>This cannot be undone.</p>
+{note}
 <form method="post" action="/destroy">
 {csrf_input(token)}
 <input type="hidden" name="site_id" value="{site_id}">
-<input type="hidden" name="confirm" value="yes">
+<p><label>Type {safe} to confirm
+<input name="confirm" autocomplete="off" autocapitalize="off" spellcheck="false">
+</label></p>
 <p><button class="danger" type="submit">Destroy this site</button></p>
 </form>
 <p><a href="/">Back</a></p>
@@ -2000,6 +2103,8 @@ def _progress_header(job: Job) -> list[tuple[str, str]]:
 def _job_status_view(job: Job) -> tuple[str, str]:
     """Visible label and badge class for a job."""
     if job.status == "running":
+        if job.kind == "destroy":
+            return "Destroying…", "run"
         return "Deploying", "run"
     if job.status == "error":
         return "Error", "bad"
@@ -2019,9 +2124,6 @@ def _job_page(job: Job) -> str:
         refresh = '<meta http-equiv="refresh" content="3">'
         waiting = "<p>This page refreshes every few seconds.</p>"
         spinner = '<span class="spinner" aria-hidden="true"></span>'
-    elif job.status == "done":
-        refresh = '<meta http-equiv="refresh" content="3; url=/">'
-        waiting = "<p>This page returns to your sites in a few seconds.</p>"
     url = ""
     if job.url:
         safe = html.escape(job.url, quote=True)
@@ -2321,6 +2423,7 @@ def _bot_destroy(
     job_id = _start_job(
         user_id,
         lambda current, site_id=site.id: _run_destroy(store, user_id, site_id, current),
+        "destroy",
     )
     return _bot_accepted(user_id, job_id)
 
