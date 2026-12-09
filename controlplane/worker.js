@@ -1,29 +1,6 @@
 import { Container, getContainer } from "@cloudflare/containers";
 
-const SECRET_NAMES = [
-  "AWS_ACCESS_KEY_ID",
-  "AWS_SECRET_ACCESS_KEY",
-  "CLOUDEASE_DEPLOYER_ROLE_ARN",
-  "CLOUDEASE_CONTROL_PLANE_URL",
-  "CLOUDEASE_STATE_BUCKET",
-  "CLOUDEASE_STRIPE_SECRET_KEY",
-  "CLOUDEASE_STRIPE_PRICE_ID",
-  "CLOUDEASE_STRIPE_WEBHOOK_SECRET",
-  "CLOUDEASE_STRIPE_LIVE",
-  "CLOUDEASE_BOT_TOKEN",
-  "CLOUDEASE_BOT_USER",
-];
-
-function containerEnvironment(env) {
-  const values = { AWS_DEFAULT_REGION: "us-east-1" };
-  for (const name of SECRET_NAMES) {
-    const value = env[name];
-    if (typeof value === "string" && value !== "") {
-      values[name] = value;
-    }
-  }
-  return values;
-}
+import { containerEnvironment, envStamp } from "./container-env.mjs";
 
 const STALE_BOT_USER = '{"error":"The bot user is not available."}';
 const BOT_RETRY = "X-CloudEase-Bot-Retry";
@@ -68,29 +45,58 @@ export class ControlPlane extends Container {
 
   constructor(ctx, env) {
     super(ctx, env);
-    // fetch refreshes this. A running container keeps the env from its start.
     this.envVars = containerEnvironment(env);
+    this.requestEnv = null;
+    this.pendingEnvStamp = "";
     this.progressJob = "";
     this.progressCount = 0;
   }
 
+  async useContainerEnv(values) {
+    this.requestEnv = values;
+  }
+
+  async waitUntilStopped() {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (!this.container.running) {
+        return true;
+      }
+      await scheduler.wait(500);
+    }
+    return !this.container.running;
+  }
+
   async applyContainerEnv() {
-    const next = containerEnvironment(this.env);
+    const next = this.requestEnv || containerEnvironment(this.env);
     this.envVars = next;
-    const names = Object.keys(next).sort().join("\n");
-    const stored = await this.ctx.storage.get("containerEnvNames");
-    if (stored === names) {
-      return;
+    const stamp = await envStamp(next);
+    const stored = await this.ctx.storage.get("containerEnvStamp");
+    if (stored === stamp) {
+      this.pendingEnvStamp = "";
+      return true;
     }
     if (this.container.running) {
       await this.destroy();
+      if (!(await this.waitUntilStopped())) {
+        return false;
+      }
     }
-    await this.ctx.storage.put("containerEnvNames", names);
+    this.pendingEnvStamp = stamp;
+    return true;
   }
 
   async fetch(request) {
-    await this.ctx.blockConcurrencyWhile(() => this.applyContainerEnv());
+    const ready = await this.ctx.blockConcurrencyWhile(() =>
+      this.applyContainerEnv(),
+    );
+    if (!ready) {
+      return new Response("Container is restarting. Try again.", { status: 503 });
+    }
     const response = await this.forward(request);
+    if (this.pendingEnvStamp && this.container.running) {
+      await this.ctx.storage.put("containerEnvStamp", this.pendingEnvStamp);
+      this.pendingEnvStamp = "";
+    }
     if (!isBotPath(request.url) || request.headers.get(BOT_RETRY) === "1") {
       return response;
     }
@@ -139,6 +145,8 @@ export class ControlPlane extends Container {
 
 export default {
   async fetch(request, env) {
-    return getContainer(env.CONTROL).fetch(request);
+    const stub = getContainer(env.CONTROL);
+    await stub.useContainerEnv(containerEnvironment(env));
+    return stub.fetch(request);
   },
 };
