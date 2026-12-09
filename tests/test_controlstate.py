@@ -12,9 +12,17 @@ import controlstate
 class _Store:
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
+        self.uploads: list[tuple[str, dict[str, str] | None]] = []
 
-    def upload_file(self, filename: str, bucket: str, key: str) -> None:
+    def upload_file(
+        self,
+        filename: str,
+        bucket: str,
+        key: str,
+        ExtraArgs: dict[str, str] | None = None,
+    ) -> None:
         self.objects[(bucket, key)] = Path(filename).read_bytes()
+        self.uploads.append((key, ExtraArgs))
 
     def download_file(self, bucket: str, key: str, filename: str) -> None:
         Path(filename).write_bytes(self.objects[(bucket, key)])
@@ -83,3 +91,11 @@ def test_backup_and_restore_round_trip(
     assert site.read_text(encoding="utf-8") == "hello"
     assert not gone.exists()
     assert (database.parent / ".state-ready").is_file()
+    assert store.uploads
+    assert {key for key, _extra in store.uploads} >= {
+        "control.sqlite",
+        "sites/docs/index.html",
+    }
+    assert all(
+        extra == {"ServerSideEncryption": "AES256"} for _key, extra in store.uploads
+    )

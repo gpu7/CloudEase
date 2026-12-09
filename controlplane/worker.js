@@ -136,6 +136,7 @@ export class ControlPlane extends Container {
       return new Response("Container is restarting. Try again.", { status: 503 });
     }
     const response = await this.forward(request);
+    await this.keepAwake(response);
     if (this.pendingEnvStamp && this.container.running) {
       await this.ctx.storage.put("containerEnvStamp", this.pendingEnvStamp);
       this.pendingEnvStamp = "";
@@ -159,6 +160,51 @@ export class ControlPlane extends Container {
   async forward(request) {
     const response = await super.fetch(request);
     return this.logProgress(response);
+  }
+
+  async keepAwake(response) {
+    if (!response || response.headers.get("X-CloudEase-Busy") !== "1") {
+      return;
+    }
+    try {
+      this.renewActivityTimeout();
+      await this.scheduleBusyAlarm();
+    } catch {
+      // The page still returns. The next request can renew the timer.
+    }
+  }
+
+  async scheduleBusyAlarm() {
+    const soon = Date.now() + 3 * 60 * 1000;
+    const current = await this.ctx.storage.getAlarm();
+    if (current == null || current > soon) {
+      await this.ctx.storage.setAlarm(soon);
+    }
+  }
+
+  async alarm(alarmProps) {
+    let busy = false;
+    try {
+      if (this.container && this.container.running) {
+        const response = await this.containerFetch("http://container/stay");
+        busy = (await response.text()).trim() === "busy";
+        if (busy) {
+          this.renewActivityTimeout();
+        }
+      }
+    } catch {
+      busy = false;
+    }
+    if (typeof super.alarm === "function") {
+      await super.alarm(alarmProps);
+    }
+    if (busy) {
+      try {
+        await this.scheduleBusyAlarm();
+      } catch {
+        // super.alarm() already kept the sleep handler.
+      }
+    }
   }
 
   logProgress(response) {

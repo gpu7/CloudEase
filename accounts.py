@@ -25,6 +25,7 @@ from pathlib import Path
 COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
 TRIAL_DAYS = 7
+GRACE_DAYS = 7
 PLAN_PRICE = "$7/month"
 SESSION_HOURS = 24
 SESSION_HOURS_MAX = 168
@@ -45,6 +46,7 @@ _RESET_FAILED = "That reset link is invalid or expired."
 ATTEMPT_LIMIT = 5
 ATTEMPT_WINDOW = 10 * 60
 _ENC_PREFIX = "enc1:"
+_JOB_LOG_LIMIT = 200
 _csrf_context: ContextVar[bytes | None] = ContextVar("cloudease_csrf", default=None)
 
 
@@ -79,6 +81,22 @@ class Plan:
     trial_ends: str
     expired: bool
     stripe_customer_id: str = ""
+    grace_until: str = ""
+
+
+@dataclass(frozen=True)
+class HostedJob:
+    id: str
+    user_id: int
+    site_id: int
+    kind: str
+    status: str
+    waf: bool
+    domain: str
+    refresh: bool
+    url: str
+    message: str
+    log: str
 
 
 @dataclass(frozen=True)
@@ -349,7 +367,8 @@ class AccountStore:
                     trial_ends TEXT NOT NULL DEFAULT '',
                     stripe_customer_id TEXT NOT NULL DEFAULT '',
                     stripe_subscription_id TEXT NOT NULL DEFAULT '',
-                    email TEXT NOT NULL DEFAULT ''
+                    email TEXT NOT NULL DEFAULT '',
+                    billing_grace_until TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -411,6 +430,23 @@ class AccountStore:
                     bucket TEXT NOT NULL,
                     attempt_key TEXT NOT NULL,
                     attempted_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS stripe_events (
+                    event_id TEXT PRIMARY KEY,
+                    received_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS hosted_jobs (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    site_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    waf INTEGER NOT NULL DEFAULT 1,
+                    domain TEXT NOT NULL DEFAULT '',
+                    refresh INTEGER NOT NULL DEFAULT 0,
+                    url TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL DEFAULT '',
+                    log TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -516,7 +552,7 @@ class AccountStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT plan, trial_ends, stripe_customer_id
+                SELECT plan, trial_ends, stripe_customer_id, billing_grace_until
                 FROM users WHERE id = ?
                 """,
                 (user_id,),
@@ -526,7 +562,17 @@ class AccountStore:
         stored = str(row["plan"])
         ends = str(row["trial_ends"])
         customer = str(row["stripe_customer_id"] or "")
-        if stored == "trial" and ends and ends <= _format_time(datetime.now(UTC)):
+        grace = str(row["billing_grace_until"] or "")
+        now = _format_time(datetime.now(UTC))
+        trial_open = stored == "trial" and bool(ends) and ends > now
+        if grace and grace > now:
+            if trial_open:
+                return Plan("trial", ends, False, customer, grace)
+            return Plan("active", "", False, customer, grace)
+        if grace and grace <= now and not trial_open:
+            expired = stored == "trial" and bool(ends) and ends <= now
+            return Plan("inactive", ends, expired, customer, grace)
+        if stored == "trial" and ends and ends <= now:
             return Plan("inactive", ends, True, customer)
         if stored not in _PLANS:
             return Plan("inactive", ends, False, customer)
@@ -542,8 +588,12 @@ class AccountStore:
         ends = _trial_end() if choice == "trial" else ""
         with self._connect() as conn:
             conn.execute(
-                "UPDATE users SET plan = ?, trial_ends = ? WHERE id = ?",
-                (choice, ends, user_id),
+                """
+                UPDATE users
+                SET plan = ?, trial_ends = ?, billing_grace_until = ?
+                WHERE id = ?
+                """,
+                (choice, ends, "", user_id),
             )
 
     def stripe_ids(self, user_id: int) -> tuple[str, str]:
@@ -637,25 +687,87 @@ class AccountStore:
         subscription_id: str,
         plan: str,
     ) -> None:
-        if plan not in {"active", "inactive"}:
+        if plan not in {"active", "inactive", "grace"}:
             raise AccountError("Plan must be trial, active, or inactive.")
-        current_customer, current_subscription = self.stripe_ids(user_id)
+        now = datetime.now(UTC)
+        now_text = _format_time(now)
         with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT plan, trial_ends, billing_grace_until,
+                       stripe_customer_id, stripe_subscription_id
+                FROM users WHERE id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                return
+            stored = str(row["plan"])
+            ends = str(row["trial_ends"] or "")
+            grace = str(row["billing_grace_until"] or "")
+            current_customer = str(row["stripe_customer_id"] or "")
+            current_subscription = str(row["stripe_subscription_id"] or "")
+            if plan == "active":
+                new_plan, new_ends, new_grace = "active", "", ""
+            elif plan == "inactive":
+                new_plan, new_ends, new_grace = "inactive", "", ""
+            else:
+                # The clock starts once. A later failure does not move it.
+                new_grace = grace or _format_time(now + timedelta(days=GRACE_DAYS))
+                if stored == "trial" and ends > now_text:
+                    new_plan, new_ends = "trial", ends
+                else:
+                    new_plan, new_ends = "active", ""
             conn.execute(
                 """
                 UPDATE users
-                SET plan = ?, trial_ends = ?, stripe_customer_id = ?,
-                    stripe_subscription_id = ?
+                SET plan = ?, trial_ends = ?, billing_grace_until = ?,
+                    stripe_customer_id = ?, stripe_subscription_id = ?
                 WHERE id = ?
                 """,
                 (
-                    plan,
-                    "",
+                    new_plan,
+                    new_ends,
+                    new_grace,
                     customer_id or current_customer,
                     subscription_id or current_subscription,
                     user_id,
                 ),
             )
+
+    def email_for(self, user_id: int) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT email FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return ""
+        return str(row["email"] or "")
+
+    def claim_stripe_event(self, event_id: str) -> bool:
+        """Reserve one Stripe event id. An empty id is applied and not stored.
+
+        False means this id was already stored, so the caller must not change
+        the user again.
+        """
+        text = event_id.strip()
+        if not text:
+            return True
+        if len(text) > 255:
+            text = text[:255]
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO stripe_events (event_id, received_at)
+                    VALUES (?, ?)
+                    """,
+                    (text, _format_time(datetime.now(UTC))),
+                )
+        except sqlite3.IntegrityError:
+            return False
+        return True
 
     def add_role(self, user_id: int, name: str, role_arn: str, external_id: str) -> int:
         label = name.strip()
@@ -1008,6 +1120,129 @@ class AccountStore:
             return None
         return _hosted_site(row)
 
+    def save_hosted_job(
+        self,
+        job_id: str,
+        user_id: int,
+        site_id: int,
+        kind: str,
+        status: str,
+        *,
+        waf: bool = True,
+        domain: str = "",
+        refresh: bool = False,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO hosted_jobs (
+                    id, user_id, site_id, kind, status, waf, domain, refresh,
+                    url, message, log
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '')
+                """,
+                (
+                    job_id,
+                    user_id,
+                    site_id,
+                    kind,
+                    status,
+                    1 if waf else 0,
+                    domain,
+                    1 if refresh else 0,
+                ),
+            )
+
+    def update_hosted_job(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        url: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            if url is None and message is None:
+                conn.execute(
+                    "UPDATE hosted_jobs SET status = ? WHERE id = ?",
+                    (status, job_id),
+                )
+                return
+            conn.execute(
+                """
+                UPDATE hosted_jobs
+                SET status = ?, url = ?, message = ?
+                WHERE id = ?
+                """,
+                (status, url or "", message or "", job_id),
+            )
+
+    def append_hosted_job_log(self, job_id: str, line: str) -> None:
+        text = line.replace("\n", " ").strip()
+        if not text:
+            return
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT log FROM hosted_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            lines = [item for item in str(row["log"] or "").split("\n") if item]
+            lines.append(text)
+            if len(lines) > _JOB_LOG_LIMIT:
+                lines = lines[-_JOB_LOG_LIMIT:]
+            conn.execute(
+                "UPDATE hosted_jobs SET log = ? WHERE id = ?",
+                ("\n".join(lines), job_id),
+            )
+
+    def hosted_job(self, user_id: int, job_id: str) -> HostedJob | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, user_id, site_id, kind, status, waf, domain, refresh,
+                       url, message, log
+                FROM hosted_jobs
+                WHERE user_id = ? AND id = ?
+                """,
+                (user_id, job_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return _hosted_job(row)
+
+    def unfinished_hosted_jobs(self) -> list[HostedJob]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, site_id, kind, status, waf, domain, refresh,
+                       url, message, log
+                FROM hosted_jobs
+                WHERE status IN ('queued', 'running')
+                ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, rowid
+                """
+            ).fetchall()
+        return [_hosted_job(row) for row in rows]
+
+    def next_queued_hosted_job(self, user_id: int, skip: set[str]) -> HostedJob | None:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, site_id, kind, status, waf, domain, refresh,
+                       url, message, log
+                FROM hosted_jobs
+                WHERE user_id = ? AND status = 'queued'
+                ORDER BY rowid
+                """,
+                (user_id,),
+            ).fetchall()
+        for row in rows:
+            job = _hosted_job(row)
+            if job.id not in skip:
+                return job
+        return None
+
     def set_hosted_site_url(self, user_id: int, site_id: int, url: str) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -1098,6 +1333,7 @@ class AccountStore:
             ("stripe_customer_id", "TEXT NOT NULL DEFAULT ''"),
             ("stripe_subscription_id", "TEXT NOT NULL DEFAULT ''"),
             ("email", "TEXT NOT NULL DEFAULT ''"),
+            ("billing_grace_until", "TEXT NOT NULL DEFAULT ''"),
         )
         for name, declaration in user_additions:
             if name not in user_columns:
@@ -1308,6 +1544,22 @@ def account_id_from_role(role_arn: str) -> str:
     return match.group(1)
 
 
+def _hosted_job(row: sqlite3.Row) -> HostedJob:
+    return HostedJob(
+        str(row["id"]),
+        int(row["user_id"]),
+        int(row["site_id"]),
+        str(row["kind"]),
+        str(row["status"]),
+        bool(row["waf"]),
+        str(row["domain"] or ""),
+        bool(row["refresh"]),
+        str(row["url"] or ""),
+        str(row["message"] or ""),
+        str(row["log"] or ""),
+    )
+
+
 def _hosted_site(row: sqlite3.Row) -> HostedSite:
     return HostedSite(
         int(row["id"]),
@@ -1354,6 +1606,21 @@ def _trial_days_left(trial_ends: str) -> int | None:
 
 
 def plan_label(plan: Plan) -> str:
+    if plan.grace_until:
+        days = _trial_days_left(plan.grace_until)
+        if days is not None and days >= 0:
+            if days == 0:
+                span = "less than 1 day"
+            elif days == 1:
+                span = "1 day"
+            else:
+                span = f"{days} days"
+            return (
+                "Your last payment did not go through. "
+                f"You can still deploy for {span}."
+            )
+        if days is not None and plan.status == "inactive":
+            return "Your payment is still unpaid. Deploys are paused."
     if plan.status == "active":
         return f"Active. {PLAN_PRICE}."
     if plan.expired:

@@ -183,6 +183,8 @@ def test_checkout_redirects_to_stripe(
     assert body["line_items[0][price_data][recurring][interval]"] == "month"
     assert body["line_items[0][price_data][product_data][name]"] == "CloudEase"
     assert "line_items[0][price]" not in body
+    assert "customer_email" not in body
+    assert "customer" not in body
 
 
 def test_checkout_can_use_a_price_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -323,8 +325,46 @@ def test_plan_label_names_the_trial_and_the_price() -> None:
     assert accounts.plan_label(active) == "Active. $7/month."
     inactive = accounts.Plan(status="inactive", trial_ends="", expired=False)
     assert accounts.plan_label(inactive) == "Inactive."
+    grace = accounts.Plan(
+        status="active",
+        trial_ends="",
+        expired=False,
+        grace_until=ends,
+    )
+    assert accounts.plan_label(grace) == (
+        "Your last payment did not go through. You can still deploy for 6 days."
+    )
+    one_grace = accounts.Plan(
+        status="active",
+        trial_ends="",
+        expired=False,
+        grace_until=one_ends,
+    )
+    assert accounts.plan_label(one_grace) == (
+        "Your last payment did not go through. You can still deploy for 1 day."
+    )
+    short_grace = accounts.Plan(
+        status="active",
+        trial_ends="",
+        expired=False,
+        grace_until=short_ends,
+    )
+    assert accounts.plan_label(short_grace) == (
+        "Your last payment did not go through. "
+        "You can still deploy for less than 1 day."
+    )
+    paused = accounts.Plan(
+        status="inactive",
+        trial_ends="",
+        expired=False,
+        grace_until="2000-01-01 00:00:00 UTC",
+    )
+    assert accounts.plan_label(paused) == (
+        "Your payment is still unpaid. Deploys are paused."
+    )
     assert "Stripe" not in accounts.plan_label(trial)
     assert "Stripe" not in accounts.plan_label(active)
+    assert "Stripe" not in accounts.plan_label(grace)
 
 
 def test_return_activates_only_a_paid_session_for_this_user(
@@ -722,9 +762,19 @@ def test_subscription_update_uses_the_stored_customer(
     )
     assert status == 200
     assert page == "ok"
-    assert store.plan_for(user_id).status == "inactive"
+    plan = store.plan_for(user_id)
+    assert plan.status == "active"
+    assert plan.grace_until
+    assert store.can_deploy(user_id) is True
+    assert "did not go through" in accounts.plan_label(plan)
     assert billing.plan_from_subscription({"status": "trialing"}) == "active"
-    assert billing.plan_from_subscription({"status": "unpaid"}) == "inactive"
+    assert billing.plan_from_subscription({"status": "unpaid"}) == "grace"
+    assert billing.plan_from_subscription({"status": "incomplete"}) == "grace"
+    assert billing.plan_from_subscription({"status": "past_due"}) == "grace"
+    assert billing.plan_from_subscription({"status": "canceled"}) == "inactive"
+    assert (
+        billing.plan_from_subscription({"status": "incomplete_expired"}) == "inactive"
+    )
 
 
 def test_account_page_polls_a_stored_subscription(
@@ -949,3 +999,196 @@ def test_empty_stripe_ids_do_not_clear_a_stored_customer(tmp_path: Path) -> None
     assert store.stripe_ids(user_id) == (CUSTOMER, SUBSCRIPTION)
     assert store.plan_for(user_id).status == "inactive"
     assert store.plan_for(user_id).trial_ends == ""
+    assert store.plan_for(user_id).grace_until == ""
+
+
+def _grace_at(store: accounts.AccountStore, user_id: int, when: str) -> None:
+    connection = sqlite3.connect(store.path)
+    connection.execute(
+        "UPDATE users SET billing_grace_until = ? WHERE id = ?",
+        (when, user_id),
+    )
+    connection.commit()
+    connection.close()
+
+
+def test_checkout_sends_the_customer_email(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD, "Ada@Example.com")
+    user_id, _name = _user(store, token)
+    monkeypatch.setenv(billing.SECRET_ENV, SECRET)
+    seen: dict[str, object] = {}
+
+    def fake_request(
+        _method: str, _path: str, _key: str, body: dict[str, str] | None = None
+    ) -> dict:
+        seen["body"] = body
+        return {"url": CHECKOUT_URL}
+
+    monkeypatch.setattr(billing, "_request", fake_request)
+    status, _page, _headers = deploy.ui_request(
+        "POST",
+        "/billing/checkout",
+        _body({}, token),
+        _cookie(token),
+        store,
+    )
+    assert status == 303
+    body = seen["body"]
+    assert isinstance(body, dict)
+    assert body["customer_email"] == "Ada@Example.com"
+    assert "customer" not in body
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id="",
+        plan="inactive",
+    )
+    status, _page, _headers = deploy.ui_request(
+        "POST",
+        "/billing/checkout",
+        _body({}, token),
+        _cookie(token),
+        store,
+    )
+    assert status == 303
+    again = seen["body"]
+    assert isinstance(again, dict)
+    assert again["customer"] == CUSTOMER
+    assert "customer_email" not in again
+
+
+def test_duplicate_webhook_does_not_overwrite_a_later_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _token, user_id = _registered(tmp_path)
+    monkeypatch.setenv(billing.WEBHOOK_ENV, WEBHOOK)
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="active",
+    )
+
+    def event(event_id: str, status: str) -> dict:
+        return {
+            "id": event_id,
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": SUBSCRIPTION,
+                    "customer": CUSTOMER,
+                    "status": status,
+                }
+            },
+        }
+
+    status, page = _post_webhook(store, event("evt_past", "past_due"))
+    assert status == 200
+    assert page == "ok"
+    first = store.plan_for(user_id)
+    assert first.status == "active"
+    assert first.grace_until
+    assert store.can_deploy(user_id) is True
+    status, page = _post_webhook(store, event("evt_past_again", "past_due"))
+    assert status == 200
+    assert store.plan_for(user_id).grace_until == first.grace_until
+    status, page = _post_webhook(store, event("evt_past", "past_due"))
+    assert status == 200
+    assert page == "ok"
+    assert store.plan_for(user_id).grace_until == first.grace_until
+
+    status, page = _post_webhook(store, event("evt_paid", "active"))
+    assert status == 200
+    assert store.plan_for(user_id).status == "active"
+    assert store.plan_for(user_id).grace_until == ""
+    status, page = _post_webhook(store, event("evt_past", "unpaid"))
+    assert status == 200
+    assert page == "ok"
+    assert store.plan_for(user_id).status == "active"
+    assert store.plan_for(user_id).grace_until == ""
+
+
+def test_grace_allows_deploys_until_it_ends(tmp_path: Path) -> None:
+    store, _token, user_id = _registered(tmp_path)
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="active",
+    )
+    store.set_plan(user_id, "trial")
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="grace",
+    )
+    trial = store.plan_for(user_id)
+    assert trial.status == "trial"
+    assert trial.grace_until
+    assert store.can_deploy(user_id) is True
+    _grace_at(store, user_id, "2000-01-01 00:00:00 UTC")
+    still = store.plan_for(user_id)
+    assert still.status == "trial"
+    assert still.grace_until == ""
+    assert store.can_deploy(user_id) is True
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="active",
+    )
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="grace",
+    )
+    open_grace = store.plan_for(user_id)
+    assert open_grace.status == "active"
+    assert store.can_deploy(user_id) is True
+    _grace_at(store, user_id, "2000-01-01 00:00:00 UTC")
+    closed = store.plan_for(user_id)
+    assert closed.status == "inactive"
+    assert closed.grace_until == "2000-01-01 00:00:00 UTC"
+    assert store.can_deploy(user_id) is False
+    assert accounts.plan_label(closed) == (
+        "Your payment is still unpaid. Deploys are paused."
+    )
+
+
+def test_account_poll_gives_past_due_a_grace_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, token, user_id = _registered(tmp_path)
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="active",
+    )
+    monkeypatch.setenv(billing.SECRET_ENV, SECRET)
+
+    def fake_request(
+        _method: str, path: str, _key: str, _body: dict[str, str] | None = None
+    ) -> dict:
+        assert path == f"/v1/subscriptions/{SUBSCRIPTION}"
+        return {"id": SUBSCRIPTION, "customer": CUSTOMER, "status": "past_due"}
+
+    monkeypatch.setattr(billing, "_request", fake_request)
+    status, page, _headers = deploy.ui_request(
+        "GET", "/account", "", _cookie(token), store
+    )
+    assert status == 200
+    plan = store.plan_for(user_id)
+    assert plan.status == "active"
+    assert plan.grace_until
+    assert store.can_deploy(user_id) is True
+    assert "did not go through" in page
+    assert "Manage billing" in page
+    assert "Subscribe" not in page

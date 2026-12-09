@@ -2331,11 +2331,14 @@ def _billing_checkout(
             session_token,
         )
     base = f"http://{UI_HOST}:{UI_PORT}"
+    customer_id, _subscription_id = store.stripe_ids(user_id)
     try:
         url = billing.create_checkout(
             user_id,
             f"{base}/billing/return?session_id={{CHECKOUT_SESSION_ID}}",
             f"{base}/account",
+            email=store.email_for(user_id),
+            customer_id=customer_id,
         )
     except billing.BillingError as exc:
         return _account_message(400, store, user_id, username, str(exc), session_token)
@@ -2426,6 +2429,26 @@ def _user_for_billing_change(
     return None
 
 
+def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
+    """Store the event id before the plan change. False when it is a duplicate."""
+    event_id = event.get("id")
+    if not store.claim_stripe_event("" if event_id is None else str(event_id)):
+        return False
+    change = billing.change_from_event(event)
+    if change is None:
+        return True
+    user_id = _user_for_billing_change(store, change)
+    if user_id is None:
+        return True
+    store.set_stripe_billing(
+        user_id,
+        customer_id=change.customer_id,
+        subscription_id=change.subscription_id,
+        plan=change.plan,
+    )
+    return True
+
+
 def _stripe_webhook(
     method: str,
     body: str,
@@ -2438,18 +2461,7 @@ def _stripe_webhook(
         event = billing.verify_webhook(body.encode(), signature)
     except billing.BillingError as exc:
         return 400, str(exc), []
-    change = billing.change_from_event(event)
-    if change is None:
-        return 200, "ok", []
-    user_id = _user_for_billing_change(store, change)
-    if user_id is None:
-        return 200, "ok", []
-    store.set_stripe_billing(
-        user_id,
-        customer_id=change.customer_id,
-        subscription_id=change.subscription_id,
-        plan=change.plan,
-    )
+    _apply_stripe_event(store, event)
     return 200, "ok", []
 
 
