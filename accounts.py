@@ -857,7 +857,7 @@ class AccountStore:
                 (bucket, key),
             )
 
-    def start_password_reset(self, email: str) -> str | None:
+    def start_email_reset(self, email: str) -> str | None:
         """Return a one-hour token when an account uses this email."""
         try:
             address = _normalize_email(email)

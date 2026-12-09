@@ -1407,8 +1407,8 @@ def test_attempt_limit_expires(tmp_path: Path) -> None:
 def test_password_reset_is_single_use(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = store.register("ada", PASSWORD, PASSWORD, email="Ada@Example.com")
-    assert store.start_password_reset("nobody@example.com") is None
-    reset = store.start_password_reset("ada@example.com")
+    assert store.start_email_reset("nobody@example.com") is None
+    reset = store.start_email_reset("ada@example.com")
     assert reset is not None
     with sqlite3.connect(store.path) as connection:
         row = connection.execute(

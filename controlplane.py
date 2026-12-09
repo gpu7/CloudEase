@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -712,7 +713,7 @@ def _forgot(
     if _over_limit(store, buckets):
         return _html(429, _forgot_form(WAIT_MESSAGE, address))
     _note_limits(store, buckets)
-    reset_token = store.start_password_reset(address)
+    reset_token = store.start_email_reset(address)
     mail: list[tuple[str, str]] = []
     if reset_token:
         mail = _reset_mail(address, reset_token)
@@ -1256,6 +1257,15 @@ def _record_progress(job_id: str, line: str) -> None:
             job.lines.append(line)
 
 
+def _show_role(job_id: str, role_arn: str) -> None:
+    """Show the role name on the job page. ``report`` also prints, so skip it."""
+    name = _role_name(role_arn)
+    if not name:
+        return
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _record_progress(job_id, f"{stamp} using role {name}")
+
+
 def _error_job(job_id: str, message: str, *hidden: str, log: str | None = None) -> None:
     text = log if log is not None else f"error: {deploy.redact_text(message, *hidden)}"
     deploy.report(text, lambda line: _record_progress(job_id, line))
@@ -1295,9 +1305,7 @@ def _run_deploy(
             replace_saved_upload(folder, uploaded)
             deploy.report(f"replaced saved site files ({len(uploaded)})", record)
         deploy.report("starting deploy", record)
-        role_name = _role_name(secrets[0])
-        if role_name:
-            deploy.report(f"using role {role_name}", record)
+        _show_role(job_id, secrets[0])
         if refresh and site.source_kind == "git":
             refresh_source(folder, site.source)
         if not store.can_deploy(user_id):
@@ -1357,9 +1365,7 @@ def _run_destroy(
     hidden = (secrets[0], secrets[1])
     try:
         deploy.report("starting destroy", record)
-        role_name = _role_name(secrets[0])
-        if role_name:
-            deploy.report(f"using role {role_name}", record)
+        _show_role(job_id, secrets[0])
         _with_operator(
             deploy.destroy,
             Path(target),

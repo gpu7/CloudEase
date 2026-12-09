@@ -664,12 +664,13 @@ def test_hosted_deploy_logs_progress_without_secrets(
     progress = _progress_text(job_headers)
     for text in (logged, progress):
         assert "starting deploy" in text
-        assert "using role CloudEaseDeploy" in text
         assert re.search(
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z done$", text, re.MULTILINE
         )
         assert ROLE not in text
         assert EXTERNAL not in text
+    assert "using role CloudEaseDeploy" in progress
+    assert "using role" not in logged
     assert progress.split("\n", 1)[0] == location.rsplit("/", 1)[-1]
 
 
@@ -906,13 +907,14 @@ def test_hosted_destroy_logs_progress_without_secrets(
     progress = _progress_text(job_headers)
     for text in (logged, progress):
         assert "starting destroy" in text
-        assert "using role CloudEaseDeploy" in text
         assert re.search(
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z done$", text, re.MULTILINE
         )
         assert ROLE not in text
         assert EXTERNAL not in text
         assert "AKIAIOSFODNN7EXAMPLE" not in text
+    assert "using role CloudEaseDeploy" in progress
+    assert "using role" not in logged
     assert progress.split("\n", 1)[0] == location.rsplit("/", 1)[-1]
 
 
