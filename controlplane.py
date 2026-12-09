@@ -107,9 +107,11 @@ def sites_root_for(store: AccountStore) -> Path:
     return root
 
 
-def https_origin() -> str | None:
-    raw = os.environ.get("CLOUDEASE_CONTROL_PLANE_URL", "").strip()
-    parts = urlsplit(raw)
+HOSTED_ORIGIN = "https://cloudease-control-plane.cloudease.workers.dev"
+
+
+def _https_origin(raw: str) -> str | None:
+    parts = urlsplit(raw.strip())
     if parts.scheme != "https" or not parts.netloc:
         return None
     if parts.username or parts.password or parts.query or parts.fragment:
@@ -119,11 +121,16 @@ def https_origin() -> str | None:
     return "https://" + parts.netloc
 
 
+def https_origin() -> str | None:
+    return _https_origin(os.environ.get("CLOUDEASE_CONTROL_PLANE_URL", ""))
+
+
 def public_base() -> str:
-    origin = https_origin()
-    if origin:
-        return origin
-    return f"http://{HOST}:{PORT}"
+    for name in ("CLOUDEASE_PUBLIC_URL", "CLOUDEASE_CONTROL_PLANE_URL"):
+        origin = _https_origin(os.environ.get(name, ""))
+        if origin:
+            return origin
+    return HOSTED_ORIGIN
 
 
 def deployer_role() -> str | None:
@@ -349,6 +356,8 @@ def control_request(
         return _checkout(method, body, received, store)
     if route == "/billing/return":
         return _billing_return(method, path, received, store)
+    if route == "/billing/cancel":
+        return _billing_cancel(method, received, store)
     if route == "/billing/portal":
         return _portal(method, received, store)
     if route == "/deploy":
@@ -598,7 +607,7 @@ def _checkout(
         url = billing.create_checkout(
             user_id,
             f"{base}/billing/return?session_id={{CHECKOUT_SESSION_ID}}",
-            f"{base}/",
+            f"{base}/billing/cancel",
         )
     except billing.BillingError as exc:
         return _dashboard(400, store, user_id, username, token, str(exc))
@@ -642,6 +651,19 @@ def _billing_return(
         subscription_id=change.subscription_id,
         plan=change.plan,
     )
+    return _redirect("/")
+
+
+def _billing_cancel(
+    method: str,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    user_id, _username, _token = _session(store, headers)
+    if user_id is None:
+        return _html(200, login_page("Log in to see your account."))
     return _redirect("/")
 
 

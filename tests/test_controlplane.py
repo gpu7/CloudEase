@@ -1391,10 +1391,21 @@ def test_git_redeploy_ignores_an_attached_folder(
     assert seen["refresh"][1] == "https://github.com/gpu7/CloudEase.git"
 
 
+def _post_checkout(
+    store: accounts.AccountStore, token: str
+) -> tuple[int, str, list[tuple[str, str]]]:
+    return controlplane.control_request(
+        "POST",
+        "/billing/checkout",
+        _form({}, token),
+        _cookie(token),
+        store=store,
+    )
+
+
 def test_checkout_uses_the_public_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example/")
     seen: dict[str, object] = {}
 
     def fake_checkout(user_id: int, success: str, cancel: str) -> str:
@@ -1404,22 +1415,92 @@ def test_checkout_uses_the_public_base(
         return "https://checkout.stripe.com/c/pay/cs_test_123"
 
     monkeypatch.setattr(billing, "create_checkout", fake_checkout)
+    monkeypatch.delenv("CLOUDEASE_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("CLOUDEASE_CONTROL_PLANE_URL", raising=False)
     store = _store(tmp_path)
     token = _login(store)
-    status, _page, headers = controlplane.control_request(
-        "POST",
-        "/billing/checkout",
-        _form({}, token),
-        _cookie(token),
-        store=store,
-    )
+    hosted = "https://cloudease-control-plane.cloudease.workers.dev"
+    status, _page, headers = _post_checkout(store, token)
     assert status == 303
     assert _location(headers) == "https://checkout.stripe.com/c/pay/cs_test_123"
     assert seen["user"] == _user_id(store, token)
     assert seen["success"] == (
+        f"{hosted}/billing/return?session_id={{CHECKOUT_SESSION_ID}}"
+    )
+    assert seen["cancel"] == f"{hosted}/billing/cancel"
+
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example/")
+    status, _page, _headers = _post_checkout(store, token)
+    assert status == 303
+    assert seen["success"] == (
         "https://control.example/billing/return?session_id={CHECKOUT_SESSION_ID}"
     )
-    assert seen["cancel"] == "https://control.example/"
+    assert seen["cancel"] == "https://control.example/billing/cancel"
+
+    monkeypatch.setenv("CLOUDEASE_PUBLIC_URL", "https://public.example")
+    status, _page, _headers = _post_checkout(store, token)
+    assert status == 303
+    assert seen["success"] == (
+        "https://public.example/billing/return?session_id={CHECKOUT_SESSION_ID}"
+    )
+    assert seen["cancel"] == "https://public.example/billing/cancel"
+
+    monkeypatch.setenv("CLOUDEASE_PUBLIC_URL", "http://127.0.0.1:8766")
+    status, _page, _headers = _post_checkout(store, token)
+    assert status == 303
+    assert seen["cancel"] == "https://control.example/billing/cancel"
+
+
+def test_billing_cancel_returns_home_without_changing_the_plan(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    assert store.plan_for(user_id).status == "trial"
+    status, page, _headers = controlplane.control_request(
+        "GET", "/billing/cancel", b"", {}, store=store
+    )
+    assert status == 200
+    assert "Log in" in page
+    status, _page, headers = controlplane.control_request(
+        "GET", "/billing/cancel", b"", _cookie(token), store=store
+    )
+    assert status == 303
+    assert _location(headers) == "/"
+    assert store.plan_for(user_id).status == "trial"
+
+
+def test_paid_return_activates_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+
+    def fake_retrieve(session_id: str) -> dict[str, str]:
+        assert session_id == "cs_test_paid"
+        return {
+            "mode": "subscription",
+            "status": "complete",
+            "payment_status": "paid",
+            "client_reference_id": str(user_id),
+            "customer": "cus_test",
+            "subscription": "sub_test",
+        }
+
+    monkeypatch.setattr(billing, "retrieve_checkout", fake_retrieve)
+    status, _page, headers = controlplane.control_request(
+        "GET",
+        "/billing/return?session_id=cs_test_paid",
+        b"",
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert _location(headers) == "/"
+    assert store.plan_for(user_id).status == "active"
+    assert store.stripe_ids(user_id) == ("cus_test", "sub_test")
 
 
 def test_active_checkout_is_rejected(
