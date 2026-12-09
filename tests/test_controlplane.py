@@ -1558,6 +1558,40 @@ def test_active_checkout_is_rejected(
     assert message == "This account already has an active plan."
 
 
+def test_active_plan_shows_manage_billing(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert ">Subscribe</button>" in page
+    assert "Manage billing" not in page
+
+    store.set_plan(user_id, "active")
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert ">Subscribe</button>" not in page
+    assert ">Manage billing</button>" in page
+    assert "The billing portal is not configured yet." in page
+    assert 'href="/billing/portal"' not in page
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_test",
+        subscription_id="",
+        plan="active",
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert ">Subscribe</button>" not in page
+    assert '<a class="primary" href="/billing/portal">Manage billing</a>' in page
+    assert "not configured yet" not in page
+
+
 def test_portal_without_a_customer_explains_that(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = _login(store)
