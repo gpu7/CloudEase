@@ -3,6 +3,7 @@
   if (!form) return;
   var sent = document.getElementById("sent");
   var failed = document.getElementById("form-error");
+  var defaultError = failed ? failed.textContent : "";
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     if (!form.reportValidity()) return;
@@ -34,7 +35,10 @@
       body: JSON.stringify(body),
     }).then(function (response) {
       return response.json().then(function (payload) {
-        return { ok: response.ok && payload && payload.ok };
+        return {
+          ok: response.ok && payload && payload.ok,
+          error: payload && payload.error,
+        };
       }, function () {
         return { ok: false };
       });
@@ -46,6 +50,7 @@
         }
         if (sent) sent.hidden = false;
       } else if (failed) {
+        failed.textContent = result.error || defaultError;
         failed.hidden = false;
       }
     }).catch(function () {
