@@ -1307,6 +1307,56 @@ def test_no_waf_detaches_without_deleting_the_acl(tmp_path: Path) -> None:
     assert len(session.cloudfront.updates) == 3
 
 
+def test_drop_web_acl_deletes_the_acl_and_clears_state(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    dist = next(iter(session.cloudfront.distributions.values()))
+    before = deploy.load_state(site)
+    assert before["web_acl_arn"]
+
+    deploy.deploy(
+        site,
+        session=session,
+        sleep=lambda _seconds: None,
+        waf=False,
+        drop_web_acl=True,
+    )
+    assert dist["Config"]["WebACLId"] == ""
+    assert len(session.waf.deleted) == 1
+    assert session.waf.acls == {}
+    saved = deploy.load_state(site)
+    assert "web_acl_name" not in saved
+    assert "web_acl_id" not in saved
+    assert "web_acl_arn" not in saved
+
+
+def test_failed_web_acl_delete_keeps_the_saved_acl(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / ".cloudease.json").unlink()
+    session = FakeSession()
+    deploy.deploy(site, session=session, sleep=lambda _seconds: None)
+    before = deploy.load_state(site)
+
+    def deny(**_kwargs: object) -> None:
+        raise _client_error("AccessDeniedException", "DeleteWebACL", 403)
+
+    session.waf.delete_web_acl = deny
+    with pytest.raises(ClientError):
+        deploy.deploy(
+            site,
+            session=session,
+            sleep=lambda _seconds: None,
+            waf=False,
+            drop_web_acl=True,
+        )
+    saved = deploy.load_state(site)
+    assert saved["web_acl_arn"] == before["web_acl_arn"]
+    assert saved["web_acl_id"] == before["web_acl_id"]
+    assert saved["web_acl_name"] == before["web_acl_name"]
+
+
 def test_redeploy_adds_spa_errors_once(tmp_path: Path) -> None:
     site = _site(tmp_path)
     (site / ".cloudease.json").unlink()

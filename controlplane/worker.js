@@ -1,6 +1,7 @@
 import { Container, getContainer } from "@cloudflare/containers";
 
 import { containerEnvironment, envStamp } from "./container-env.mjs";
+import { RESET_FAILED_PAGE, takeMail } from "./mail-header.mjs";
 
 const STALE_BOT_USER = '{"error":"The bot user is not available."}';
 const BOT_RETRY = "X-CloudEase-Bot-Retry";
@@ -36,6 +37,48 @@ function decodeProgress(encoded) {
     bytes[i] = binary.charCodeAt(i);
   }
   return new TextDecoder().decode(bytes);
+}
+
+async function deliverMail(response, env) {
+  const headers = new Headers(response.headers);
+  const payload = takeMail(headers);
+  if (!payload) {
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  let sent = false;
+  if (!payload.failed) {
+    try {
+      if (env && env.MAIL && typeof env.MAIL.fetch === "function") {
+        const result = await env.MAIL.fetch("https://cloudease-mail/", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            kind: "reset",
+            to: payload.to,
+            text: payload.text,
+          }),
+        });
+        const body = await result.json();
+        sent = Boolean(result.ok && body && body.ok === true);
+      }
+    } catch {
+      sent = false;
+    }
+  }
+  if (!sent) {
+    headers.set("content-type", "text/html; charset=utf-8");
+    headers.delete("content-length");
+    return new Response(RESET_FAILED_PAGE, { status: 200, headers });
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 export class ControlPlane extends Container {
@@ -97,12 +140,13 @@ export class ControlPlane extends Container {
       await this.ctx.storage.put("containerEnvStamp", this.pendingEnvStamp);
       this.pendingEnvStamp = "";
     }
+    const delivered = await deliverMail(response, this.env);
     if (!isBotPath(request.url) || request.headers.get(BOT_RETRY) === "1") {
-      return response;
+      return delivered;
     }
-    const body = await response.clone().text();
+    const body = await delivered.clone().text();
     if (body !== STALE_BOT_USER || !botSecretsReady(this.env)) {
-      return response;
+      return delivered;
     }
     // The previous image returns this after a valid token when the username
     // was never registered. Start the current image once; it creates the account.

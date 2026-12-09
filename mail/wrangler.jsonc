@@ -8,6 +8,10 @@
       "name": "EMAIL",
       "destination_address": "richardcaseyhpc@protonmail.com",
       "allowed_sender_addresses": ["contact@cloudease.us"]
+    },
+    {
+      "name": "RESET",
+      "allowed_sender_addresses": ["contact@cloudease.us"]
     }
   ]
 }

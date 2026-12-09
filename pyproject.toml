@@ -5,7 +5,7 @@ description = "Deploy a static site to S3 and CloudFront."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-dependencies = ["boto3"]
+dependencies = ["boto3", "cryptography"]
 
 [project.scripts]
 cloudease = "deploy:main"

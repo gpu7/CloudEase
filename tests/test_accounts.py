@@ -1,5 +1,7 @@
+import base64
 import http.client
 import os
+import secrets
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -1280,6 +1282,7 @@ def test_session_expires_and_cookie_sets_max_age(
     assert "Max-Age=86400" in cookie
     assert "HttpOnly" in cookie
     assert "SameSite=Lax" in cookie
+    assert "Secure" not in cookie
     fresh = cookie.split(";", 1)[0].split("=", 1)[1]
     assert store.user_for_token(fresh) == _user(store, fresh)
 
@@ -1387,3 +1390,103 @@ def test_active_plan_requires_the_local_override(
     assert status == 303
     assert dict(headers)["Location"] == "/account"
     assert store.plan_for(user_id).status == "active"
+
+
+def test_attempt_limit_expires(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    for offset in range(accounts.ATTEMPT_LIMIT):
+        store.note_attempt("login-user", "ada", now=float(offset))
+    assert store.attempts_limited("login-user", "ada", now=100)
+    assert not store.attempts_limited(
+        "login-user", "ada", now=accounts.ATTEMPT_WINDOW + 5
+    )
+    store.clear_attempts("login-user", "ada")
+    assert not store.attempts_limited("login-user", "ada", now=100)
+
+
+def test_password_reset_is_single_use(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD, email="Ada@Example.com")
+    assert store.start_email_reset("nobody@example.com") is None
+    reset = store.start_email_reset("ada@example.com")
+    assert reset is not None
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "SELECT token_hash, used FROM password_resets"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == accounts._token_hash(reset)
+    assert int(row[1]) == 0
+    with pytest.raises(accounts.AccountError, match="do not match"):
+        store.reset_password(reset, "new-password", "other-password")
+    with pytest.raises(accounts.AccountError, match="at least 8"):
+        store.reset_password(reset, "short", "short")
+    store.reset_password(reset, "new-password", "new-password")
+    assert store.user_for_token(token) is None
+    with pytest.raises(accounts.AccountError, match="invalid or expired"):
+        store.reset_password(reset, "another-password", "another-password")
+    fresh = store.login("ada", "new-password")
+    assert store.user_for_token(fresh) is not None
+    with pytest.raises(accounts.AccountError):
+        store.login("ada", PASSWORD)
+
+
+def test_connection_secrets_stay_encrypted_at_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
+    path = tmp_path / "accounts.sqlite"
+    store = accounts.AccountStore(path)
+    session = store.register("ada", PASSWORD, PASSWORD)
+    user_id, _username = store.user_for_token(session)
+    external = "ext-secret-value"
+    assert store.finish_connection(store.start_connection(user_id), ROLE, external) == (
+        "saved"
+    )
+    store.add_role(user_id, "local", ROLE, external)
+    with sqlite3.connect(path) as connection:
+        row = connection.execute(
+            "SELECT role_arn, external_id FROM connections"
+        ).fetchone()
+        local = connection.execute("SELECT role_arn FROM roles").fetchone()
+    assert row is not None and local is not None
+    assert row[0] == ROLE
+    assert row[1] == external
+    assert local[0] == ROLE
+
+    key = base64.b64encode(secrets.token_bytes(32)).decode()
+    monkeypatch.setenv("CLOUDEASE_DATA_KEY", key)
+    sealed = accounts.AccountStore(path)
+    assert sealed.connection_secrets(user_id) == (ROLE, external)
+    sealed.add_role(user_id, "later", ROLE, external)
+    with sqlite3.connect(path) as connection:
+        row = connection.execute(
+            "SELECT role_arn, external_id FROM connections WHERE role_arn != ''"
+        ).fetchone()
+        local = connection.execute("SELECT role_arn FROM roles").fetchone()
+    assert row is not None and local is not None
+    assert str(row[0]).startswith("enc1:")
+    assert ROLE not in str(row[0])
+    assert external not in str(row[1])
+    assert local[0] == ROLE
+    saved_role, saved_external = str(row[0]), str(row[1])
+
+    monkeypatch.setenv(
+        "CLOUDEASE_DATA_KEY", base64.b64encode(secrets.token_bytes(32)).decode()
+    )
+    broken = accounts.AccountStore(path)
+    assert broken.connection_secrets(user_id) is None
+    with sqlite3.connect(path) as connection:
+        row = connection.execute(
+            "SELECT role_arn, external_id FROM connections WHERE role_arn != ''"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == saved_role
+    assert row[1] == saved_external
+    broken.disconnect_aws(user_id)
+    with sqlite3.connect(path) as connection:
+        blanks = connection.execute(
+            "SELECT role_arn, external_id FROM connections"
+        ).fetchall()
+    assert blanks
+    assert all(role == "" and other == "" for role, other in blanks)
