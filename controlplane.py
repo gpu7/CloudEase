@@ -1721,15 +1721,25 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
 </form>"""
             )
         return "".join(parts)
-    if plan.status != "active":
+    if plan.status == "active":
+        if plan.stripe_customer_id:
+            parts.append(
+                '<p><a class="primary" href="/billing/portal">Manage billing</a></p>'
+            )
+        else:
+            parts.append(
+                '<p><button class="primary" disabled>Manage billing</button></p>'
+                "<p>The billing portal is not configured yet.</p>"
+            )
+    else:
         parts.append(
             f"""<form method="post" action="/billing/checkout">
 {csrf_input(token)}
 <p><button class="primary" type="submit">Subscribe</button></p>
 </form>"""
         )
-    if plan.stripe_customer_id:
-        parts.append('<p><a href="/billing/portal">Manage billing</a></p>')
+        if plan.stripe_customer_id:
+            parts.append('<p><a href="/billing/portal">Manage billing</a></p>')
     return "".join(parts)
 
 
