@@ -85,6 +85,17 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
     }
     assert "cloudfront:CreateDistribution" in _actions(by_sid["CloudFrontCreate"])
     assert "cloudfront:TagResource" in _actions(by_sid["CloudFrontDistributions"])
+    assert "cloudfront:UpdateDistribution" not in _actions(
+        by_sid["CloudFrontDistributions"]
+    )
+    update = by_sid["CloudFrontDistributionUpdate"]
+    assert _actions(update) == {"cloudfront:UpdateDistribution"}
+    assert update["Resource"] == (
+        "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*"
+    )
+    assert _resource_tag(update) == "true"
+    assert _resource_tag(by_sid["CloudFrontDistributions"]) is None
+    assert _resource_tag(by_sid["CertificateRequest"]) is None
     assert "cloudfront:CreateOriginAccessControl" in _actions(
         by_sid["CloudFrontCreate"]
     )
@@ -100,9 +111,11 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
         deploy_actions.update(_actions(statement))
     assert DEPLOY_DELETE_ACTIONS.isdisjoint(deploy_actions)
     assert "wafv2:ListWebACLs" not in deploy_actions
+    assert "acm:UpdateCertificate" not in deploy_actions
     for sid in (
         "CloudFrontCreate",
         "CloudFrontDistributions",
+        "CloudFrontDistributionUpdate",
         "CloudFrontOriginAccessControl",
         "WebAcl",
         "WebAclManagedRuleGroup",
@@ -116,6 +129,14 @@ def test_deploy_scopes_resources_to_the_customer_account() -> None:
 
 def statement_region(statement: dict) -> str:
     return statement["Condition"]["StringEquals"]["aws:RequestedRegion"]
+
+
+def _resource_tag(statement: dict) -> str | None:
+    equals = statement.get("Condition", {}).get("StringEquals", {})
+    value = equals.get("aws:ResourceTag/cloudease")
+    if value is None:
+        return None
+    return str(value)
 
 
 _EXTERNAL_ID = {"Fn::Select": [2, {"Fn::Split": ["/", {"Ref": "AWS::StackId"}]}]}
@@ -198,11 +219,24 @@ def test_teardown_stays_a_separate_scoped_policy() -> None:
         "arn:aws:s3:::cloudease-*",
         "arn:aws:s3:::cloudease-*/*",
     ]
+    read = by_sid["CloudFrontDistributionRead"]
+    assert read["Resource"] == (
+        "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*"
+    )
+    assert _actions(read) == {
+        "cloudfront:GetDistribution",
+        "cloudfront:GetDistributionConfig",
+    }
+    assert _resource_tag(read) is None
     distributions = by_sid["CloudFrontDistributionTeardown"]
     assert distributions["Resource"] == (
         "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*"
     )
-    assert "cloudfront:DeleteDistribution" in _actions(distributions)
+    assert _actions(distributions) == {
+        "cloudfront:UpdateDistribution",
+        "cloudfront:DeleteDistribution",
+    }
+    assert _resource_tag(distributions) == "true"
     assert "cloudfront:GetOriginAccessControl" not in _actions(distributions)
     controls = by_sid["CloudFrontOriginAccessControlTeardown"]
     assert controls["Resource"] == (
@@ -220,6 +254,8 @@ def test_teardown_stays_a_separate_scoped_policy() -> None:
     assert by_sid["CertificateTeardown"]["Resource"] == (
         "arn:aws:acm:us-east-1:CUSTOMER_ACCOUNT_ID:certificate/*"
     )
+    assert _resource_tag(by_sid["CertificateTeardown"]) == "true"
+    assert "acm:UpdateCertificate" not in text
     for statement in policy["Statement"]:
         if statement["Sid"] == "S3Teardown":
             continue
@@ -286,6 +322,20 @@ def test_connect_template_trusts_the_deployer_and_calls_back() -> None:
     assert teardown_by_sid["WebAclTeardown"]["Resource"] == {
         "Fn::Sub": "arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/cloudease-*/*"
     }
+    connect_read = teardown_by_sid["CloudFrontDistributionRead"]
+    assert _actions(connect_read) == {
+        "cloudfront:GetDistribution",
+        "cloudfront:GetDistributionConfig",
+    }
+    assert _resource_tag(connect_read) is None
+    connect_distributions = teardown_by_sid["CloudFrontDistributionTeardown"]
+    assert _actions(connect_distributions) == {
+        "cloudfront:UpdateDistribution",
+        "cloudfront:DeleteDistribution",
+    }
+    assert _resource_tag(connect_distributions) == "true"
+    assert _resource_tag(teardown_by_sid["CertificateTeardown"]) == "true"
+    assert "acm:UpdateCertificate" not in text
     callback = template["Resources"]["ConnectCallback"]
     assert callback["DependsOn"] == "CloudEaseDeployRole"
     assert callback["Properties"]["ExternalId"] == _EXTERNAL_ID

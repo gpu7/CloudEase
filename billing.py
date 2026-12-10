@@ -27,6 +27,23 @@ PRICE_CENTS = 700
 SIGNATURE_TOLERANCE = 300
 _ACTIVE = frozenset({"active", "trialing"})
 _GRACE = frozenset({"past_due", "unpaid", "incomplete"})
+_REFUND_TYPES = frozenset(
+    {
+        "charge.refunded",
+        "refund.created",
+        "refund.updated",
+        "refund.failed",
+    }
+)
+_DISPUTE_TYPES = frozenset(
+    {
+        "charge.dispute.created",
+        "charge.dispute.updated",
+        "charge.dispute.closed",
+        "charge.dispute.funds_withdrawn",
+        "charge.dispute.funds_reinstated",
+    }
+)
 _SESSION_ID = re.compile(r"cs_[A-Za-z0-9_]+")
 _SUBSCRIPTION_ID = re.compile(r"sub_[A-Za-z0-9_]+")
 _CUSTOMER_ID = re.compile(r"cus_[A-Za-z0-9_]+")
@@ -223,6 +240,16 @@ def change_from_event(event: dict) -> SubscriptionChange | None:
             _stripe_id(obj.get("id")),
             plan_from_subscription(obj),
         )
+    return None
+
+
+def event_notice(event: dict) -> tuple[str, str] | None:
+    """Name a refund or dispute. The type is one of the known event names."""
+    kind = str(event.get("type") or "")
+    if kind in _REFUND_TYPES:
+        return "stripe_refund", kind
+    if kind in _DISPUTE_TYPES:
+        return "stripe_dispute", kind
     return None
 
 

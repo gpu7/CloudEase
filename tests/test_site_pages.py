@@ -137,8 +137,12 @@ def test_legal_pages_state_renewal_retention_and_rights() -> None:
     terms = _page("terms/index.html")
     privacy = _page("privacy/index.html")
     assert renewal in pricing
+    assert "Sales tax may be added where required." in pricing
     assert "does not refund the current period" in pricing
     assert "AWS keeps billing you" in pricing
+    assert "Sales tax may be added where required." not in faq
+    assert "Sales tax may be added where required." not in terms
+    assert "Sales tax may be added where required." not in privacy
     assert "renews each month until you cancel" in faq
     assert "does not refund the current period" in faq
     assert "AWS keeps billing you" in faq

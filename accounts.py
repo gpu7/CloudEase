@@ -201,6 +201,10 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _stripe_event_text(event_id: str) -> str:
+    return event_id.strip()[:255]
+
+
 _CSRF_SECRET = secrets.token_bytes(32)
 
 
@@ -768,17 +772,26 @@ class AccountStore:
             return ""
         return str(row["email"] or "")
 
-    def claim_stripe_event(self, event_id: str) -> bool:
-        """Reserve one Stripe event id. An empty id is applied and not stored.
+    def stripe_event_seen(self, event_id: str) -> bool:
+        """True when this Stripe event id is already stored."""
+        text = _stripe_event_text(event_id)
+        if not text:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM stripe_events WHERE event_id = ?",
+                (text,),
+            ).fetchone()
+        return row is not None
 
-        False means this id was already stored, so the caller must not change
-        the user again.
+    def claim_stripe_event(self, event_id: str) -> bool:
+        """Store one Stripe event id after it was applied. An empty id is not stored.
+
+        False means this id was already stored.
         """
-        text = event_id.strip()
+        text = _stripe_event_text(event_id)
         if not text:
             return True
-        if len(text) > 255:
-            text = text[:255]
         try:
             with self._connect() as conn:
                 conn.execute(
