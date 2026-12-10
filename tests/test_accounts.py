@@ -1494,6 +1494,7 @@ def test_connection_secrets_stay_encrypted_at_rest(
     monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
     path = tmp_path / "accounts.sqlite"
     store = accounts.AccountStore(path)
+    assert store.connections_sealed == 0
     session = store.register("ada", PASSWORD, PASSWORD)
     user_id, _username = store.user_for_token(session)
     external = "ext-secret-value"
@@ -1514,7 +1515,11 @@ def test_connection_secrets_stay_encrypted_at_rest(
     key = base64.b64encode(secrets.token_bytes(32)).decode()
     monkeypatch.setenv("CLOUDEASE_DATA_KEY", key)
     sealed = accounts.AccountStore(path)
+    assert sealed.connections_sealed == 1
     assert sealed.connection_secrets(user_id) == (ROLE, external)
+    again = accounts.AccountStore(path)
+    assert again.connections_sealed == 0
+    assert again.connection_secrets(user_id) == (ROLE, external)
     sealed.add_role(user_id, "later", ROLE, external)
     with sqlite3.connect(path) as connection:
         row = connection.execute(
@@ -1532,6 +1537,7 @@ def test_connection_secrets_stay_encrypted_at_rest(
         "CLOUDEASE_DATA_KEY", base64.b64encode(secrets.token_bytes(32)).decode()
     )
     broken = accounts.AccountStore(path)
+    assert broken.connections_sealed == 0
     assert broken.connection_secrets(user_id) is None
     with sqlite3.connect(path) as connection:
         row = connection.execute(

@@ -461,7 +461,7 @@ class AccountStore:
             )
             self._migrate(conn)
             self.csrf_secret = _ensure_csrf_secret(conn)
-            self._seal_saved_connections(conn)
+            self.connections_sealed = self._seal_saved_connections(conn)
         global _CSRF_SECRET
         _CSRF_SECRET = self.csrf_secret
         _restrict(self.path, 0o600)
@@ -935,13 +935,14 @@ class AccountStore:
             return None
         return role, external
 
-    def _seal_saved_connections(self, conn: sqlite3.Connection) -> None:
+    def _seal_saved_connections(self, conn: sqlite3.Connection) -> int:
         """Rewrite plaintext customer role rows when the data key is set."""
         if _data_key() is None:
-            return
+            return 0
         rows = conn.execute(
             "SELECT id, role_arn, external_id FROM connections"
         ).fetchall()
+        updated = 0
         for row in rows:
             role = str(row["role_arn"])
             external = str(row["external_id"])
@@ -957,6 +958,8 @@ class AccountStore:
                 """,
                 (sealed_role, sealed_external, int(row["id"])),
             )
+            updated += 1
+        return updated
 
     def attempts_limited(self, bucket: str, key: str, now: float | None = None) -> bool:
         current = time.time() if now is None else now

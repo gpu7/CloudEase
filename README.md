@@ -369,6 +369,8 @@ Do not tag a commit whose `project.version` does not match the tag.
 
 Pushes and pull requests to `main` run on Python 3.12 with [uv](https://docs.astral.sh/uv/): `ruff check`, `ruff format --check`, and `pytest`. That default test run does not install moto and does not need AWS credentials.
 
+Dependabot checks the control-plane npm packages in `controlplane/package.json`.
+
 ```bash
 uv sync --python 3.12 --dev
 uv run ruff check .
