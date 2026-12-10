@@ -1420,6 +1420,24 @@ class AccountStore:
             return None
         return _hosted_job(row)
 
+    def latest_hosted_job(self, user_id: int, site_id: int) -> HostedJob | None:
+        """Newest job for one site. A later success hides an older error."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, user_id, site_id, kind, status, waf, domain, refresh,
+                       url, message, log
+                FROM hosted_jobs
+                WHERE user_id = ? AND site_id = ?
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (user_id, site_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return _hosted_job(row)
+
     def unfinished_hosted_jobs(self) -> list[HostedJob]:
         with self._connect() as conn:
             rows = conn.execute(

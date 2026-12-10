@@ -65,6 +65,9 @@ from accounts import (
 )
 
 STATE_NAME = ".cloudease.json"
+_START_OVER = "Destroy and redeploy."
+_DIFFERENT_DOMAIN = "Destroy and redeploy to use a different domain."
+_RETRY_DNS = "Add the DNS record, then Redeploy."
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
 MANAGED_RULE_GROUP = "AWSManagedRulesCommonRuleSet"
 TAG_KEY = "cloudease"
@@ -409,8 +412,7 @@ def bucket_exists(s3, bucket: str) -> bool:
             return False
         if _error_code(exc) in {"403", "AccessDenied"} or _status_code(exc) == 403:
             raise DeployError(
-                f"Cannot access S3 bucket {bucket}. "
-                "Delete .cloudease.json in the site folder to start over."
+                f"Cannot access S3 bucket {bucket}. " + _START_OVER
             ) from exc
         raise
     return True
@@ -420,10 +422,7 @@ def ensure_bucket(s3, bucket: str | None, region: str) -> str:
     if bucket:
         if bucket_exists(s3, bucket):
             return bucket
-        raise DeployError(
-            f"Saved bucket {bucket} was not found. "
-            "Delete .cloudease.json in the site folder to start over."
-        )
+        raise DeployError(f"Saved bucket {bucket} was not found. " + _START_OVER)
     for _attempt in range(5):
         name = f"cloudease-{secrets.token_hex(4)}"
         try:
@@ -561,8 +560,7 @@ def ensure_oac(
             )
         except ClientError as exc:
             raise DeployError(
-                "Saved origin access control was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved origin access control was not found. " + _START_OVER
             ) from exc
         return oac_id
     created = aws_call(
@@ -600,8 +598,7 @@ def _saved_certificate(acm, certificate_arn: str) -> dict:
     except ClientError as exc:
         if _error_code(exc) in {"ResourceNotFoundException", "404"}:
             raise DeployError(
-                "Saved certificate was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved certificate was not found. " + _START_OVER
             ) from exc
         raise
     return described["Certificate"]
@@ -643,8 +640,7 @@ def ensure_certificate(
     saved_domain = state.get("domain")
     if saved_domain and saved_domain != domain:
         raise DeployError(
-            f"This folder is already deployed for {saved_domain}. "
-            "Delete .cloudease.json in the site folder to use a different domain."
+            f"This site is already deployed for {saved_domain}. " + _DIFFERENT_DOMAIN
         )
     certificate_arn = state.get("certificate_arn")
     if certificate_arn:
@@ -652,8 +648,7 @@ def ensure_certificate(
         cert_domain = certificate.get("DomainName")
         if cert_domain != domain:
             raise DeployError(
-                f"Saved certificate is for {cert_domain}, not {domain}. "
-                "Delete .cloudease.json in the site folder to start over."
+                f"Saved certificate is for {cert_domain}, not {domain}. " + _START_OVER
             )
         report("reusing certificate", progress)
         return certificate_arn
@@ -720,14 +715,11 @@ def wait_for_certificate(
         if status == "ISSUED":
             return records
         if status in _CERTIFICATE_FAILURES:
-            raise DeployError(
-                f"Certificate for {domain} is {status}. "
-                "Delete .cloudease.json in the site folder to start over."
-            )
+            raise DeployError(f"Certificate for {domain} is {status}. " + _START_OVER)
         if now() >= deadline:
             raise DeployError(
                 f"Timed out waiting for the certificate for {domain} to be issued. "
-                "Add the validation CNAME, then run the same command again."
+                + _RETRY_DNS
             )
         sleep(POLL_SECONDS)
 
@@ -756,10 +748,7 @@ def ensure_web_acl(
                 absent=frozenset({"WAFNonexistentItemException", "404"}),
             )
         except ClientError as exc:
-            raise DeployError(
-                "Saved web ACL was not found. "
-                "Delete .cloudease.json in the site folder to start over."
-            ) from exc
+            raise DeployError("Saved web ACL was not found. " + _START_OVER) from exc
         acl = current["WebACL"]
         return {
             "web_acl_name": acl["Name"],
@@ -885,8 +874,7 @@ def ensure_distribution(
             )
         except ClientError as exc:
             raise DeployError(
-                "Saved CloudFront distribution was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved CloudFront distribution was not found. " + _START_OVER
             ) from exc
         distribution = current["Distribution"]
         return distribution["Id"], distribution["DomainName"], True
@@ -1212,8 +1200,8 @@ def _deploy_locked(
         saved_domain = state.get("domain")
         if saved_domain and saved_domain != domain:
             raise DeployError(
-                f"This folder is already deployed for {saved_domain}. "
-                "Delete .cloudease.json in the site folder to use a different domain."
+                f"This site is already deployed for {saved_domain}. "
+                + _DIFFERENT_DOMAIN
             )
     session = session or boto3.Session()
     region = session_region(session, state)
@@ -1639,8 +1627,7 @@ def show_status(
     except ClientError as exc:
         if _error_code(exc) in {"NoSuchDistribution", "404"}:
             raise DeployError(
-                "Saved CloudFront distribution was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved CloudFront distribution was not found. " + _START_OVER
             ) from exc
         raise
     distribution = current["Distribution"]
@@ -1651,8 +1638,7 @@ def show_status(
     except ClientError as exc:
         if _error_code(exc) in {"NoSuchDistribution", "404"}:
             raise DeployError(
-                "Saved CloudFront distribution was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved CloudFront distribution was not found. " + _START_OVER
             ) from exc
         raise
     lines = [

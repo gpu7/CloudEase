@@ -866,6 +866,71 @@ def test_hosted_aws_error_fails_the_job(
         assert EXTERNAL not in text
 
 
+def test_hosted_deploy_error_shows_on_the_job_and_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    calls = {"n": 0}
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise deploy.DeployError(
+                "Timed out waiting for the certificate for example.com to be issued. "
+                + deploy._RETRY_DNS
+            )
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    message = html.unescape(page.split('id="message">', 1)[1].split("<", 1)[0])
+    assert message == (
+        "Timed out waiting for the certificate for example.com to be issued. "
+        "Add the DNS record, then Redeploy."
+    )
+    assert ".cloudease.json" not in message
+    assert "command" not in message
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    site_id = store.list_hosted_sites(user_id)[0].id
+    shown = html.unescape(
+        dashboard.split(f'id="site-error-{site_id}">', 1)[1].split("<", 1)[0]
+    )
+    assert shown == message
+
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": str(site_id)}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert f'id="site-error-{site_id}"' not in dashboard
+
+
 def test_hosted_destroy_logs_progress_without_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
