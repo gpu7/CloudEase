@@ -43,6 +43,7 @@ _LOGIN_FAILED = "Unknown username or password."
 _REGISTER_FAILED = "Could not register that username."
 _EMAIL_FAILED = "Enter an email address."
 _RESET_FAILED = "That reset link is invalid or expired."
+_VERIFY_FAILED = "That verification link is invalid or expired."
 ATTEMPT_LIMIT = 5
 ATTEMPT_WINDOW = 10 * 60
 _ENC_PREFIX = "enc1:"
@@ -368,7 +369,8 @@ class AccountStore:
                     stripe_customer_id TEXT NOT NULL DEFAULT '',
                     stripe_subscription_id TEXT NOT NULL DEFAULT '',
                     email TEXT NOT NULL DEFAULT '',
-                    billing_grace_until TEXT NOT NULL DEFAULT ''
+                    billing_grace_until TEXT NOT NULL DEFAULT '',
+                    email_verified INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -419,6 +421,13 @@ class AccountStore:
                     value TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS password_resets (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS email_verifications (
                     id INTEGER PRIMARY KEY,
                     user_id INTEGER NOT NULL,
                     token_hash TEXT NOT NULL,
@@ -483,9 +492,10 @@ class AccountStore:
                 conn.execute(
                     """
                     INSERT INTO users (
-                        username, salt, password_hash, plan, trial_ends, email
+                        username, salt, password_hash, plan, trial_ends, email,
+                        email_verified
                     )
-                    VALUES (?, ?, ?, 'trial', ?, ?)
+                    VALUES (?, ?, ?, 'trial', ?, ?, 0)
                     """,
                     (name, salt.hex(), digest, _trial_end(), address),
                 )
@@ -580,6 +590,19 @@ class AccountStore:
 
     def can_deploy(self, user_id: int) -> bool:
         return self.plan_for(user_id).status in {"trial", "active"}
+
+    def email_is_verified(self, user_id: int) -> bool:
+        """An account with no email has nothing to confirm."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT email, email_verified FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        if not str(row["email"] or "").strip():
+            return True
+        return int(row["email_verified"] or 0) == 1
 
     def set_plan(self, user_id: int, plan: str) -> None:
         choice = plan.strip()
@@ -970,7 +993,7 @@ class AccountStore:
             )
 
     def start_email_reset(self, email: str) -> str | None:
-        """Return a one-hour token when an account uses this email."""
+        """Return a one-hour token when a verified account uses this email."""
         try:
             address = _normalize_email(email)
         except AccountError:
@@ -982,6 +1005,7 @@ class AccountStore:
                 """
                 SELECT id FROM users
                 WHERE lower(email) = lower(?) AND email != ''
+                  AND email_verified = 1
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -1027,6 +1051,15 @@ class AccountStore:
             ):
                 raise AccountError(_RESET_FAILED)
             user_id = int(row["user_id"])
+            account = conn.execute(
+                "SELECT email, email_verified FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if account is None or (
+                str(account["email"] or "").strip()
+                and int(account["email_verified"] or 0) != 1
+            ):
+                raise AccountError(_RESET_FAILED)
             salt = secrets.token_bytes(16)
             conn.execute(
                 """
@@ -1043,6 +1076,78 @@ class AccountStore:
                 (user_id, int(row["id"])),
             )
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def start_email_verification(self, user_id: int) -> str | None:
+        """Return a one-hour token when this account still needs verification."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT email, email_verified FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if not str(row["email"] or "").strip():
+                return None
+            if int(row["email_verified"] or 0) == 1:
+                return None
+            conn.execute(
+                """
+                DELETE FROM email_verifications
+                WHERE user_id = ? AND used = 0
+                """,
+                (user_id,),
+            )
+            token = secrets.token_urlsafe(32)
+            expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
+            conn.execute(
+                """
+                INSERT INTO email_verifications (
+                    user_id, token_hash, expires_at, used
+                )
+                VALUES (?, ?, ?, 0)
+                """,
+                (user_id, _token_hash(token), expires),
+            )
+        return token
+
+    def confirm_email(self, token: str) -> None:
+        """Mark the account verified. The link does not start a session."""
+        digest = _token_hash(token) if token else ""
+        with self._connect() as conn:
+            row = None
+            if digest:
+                row = conn.execute(
+                    """
+                    SELECT id, user_id, token_hash, expires_at, used
+                    FROM email_verifications
+                    WHERE token_hash = ?
+                    """,
+                    (digest,),
+                ).fetchone()
+            if (
+                row is None
+                or not digest
+                or not hmac.compare_digest(digest, str(row["token_hash"]))
+                or int(row["used"])
+                or str(row["expires_at"]) <= _format_time(datetime.now(UTC))
+            ):
+                raise AccountError(_VERIFY_FAILED)
+            user_id = int(row["user_id"])
+            conn.execute(
+                "UPDATE users SET email_verified = 1 WHERE id = ?",
+                (user_id,),
+            )
+            conn.execute(
+                "UPDATE email_verifications SET used = 1 WHERE id = ?",
+                (int(row["id"]),),
+            )
+            conn.execute(
+                """
+                DELETE FROM email_verifications
+                WHERE user_id = ? AND id != ?
+                """,
+                (user_id, int(row["id"])),
+            )
 
     def disconnect_aws(self, user_id: int) -> None:
         """Forget saved connect roles for this user. Sites stay."""
@@ -1327,6 +1432,7 @@ class AccountStore:
             if name not in columns:
                 conn.execute(f"ALTER TABLE deploys ADD COLUMN {name} {declaration}")
         user_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(users)")}
+        added_verified = "email_verified" not in user_columns
         user_additions = (
             ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
             ("trial_ends", "TEXT NOT NULL DEFAULT ''"),
@@ -1334,10 +1440,13 @@ class AccountStore:
             ("stripe_subscription_id", "TEXT NOT NULL DEFAULT ''"),
             ("email", "TEXT NOT NULL DEFAULT ''"),
             ("billing_grace_until", "TEXT NOT NULL DEFAULT ''"),
+            ("email_verified", "INTEGER NOT NULL DEFAULT 0"),
         )
         for name, declaration in user_additions:
             if name not in user_columns:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
+        if added_verified:
+            conn.execute("UPDATE users SET email_verified = 1")
         session_columns = {
             str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")
         }

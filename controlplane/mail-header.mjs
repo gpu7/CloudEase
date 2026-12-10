@@ -9,6 +9,15 @@ export const RESET_FAILED_PAGE = `<!DOCTYPE html>
 </body>
 </html>`;
 
+export const VERIFY_FAILED_PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Verification email not sent</title></head>
+<body>
+<p>We could not send the verification email. Please try again.</p>
+<p><a href="/">CloudEase</a></p>
+</body>
+</html>`;
+
 export function takeMail(headers) {
   const encoded = headers.get(MAIL_HEADER);
   if (!encoded) {
@@ -22,7 +31,12 @@ export function takeMail(headers) {
       bytes[i] = binary.charCodeAt(i) & 0xff;
     }
     const payload = JSON.parse(new TextDecoder().decode(bytes));
-    if (!payload || payload.kind !== "reset" || typeof payload.to !== "string") {
+    const kind = payload && payload.kind;
+    if (
+      !payload ||
+      (kind !== "reset" && kind !== "verify") ||
+      typeof payload.to !== "string"
+    ) {
       return { failed: true };
     }
     return payload;

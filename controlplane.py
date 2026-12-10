@@ -69,6 +69,10 @@ BUSY = (
 WAIT_MESSAGE = "Please wait a few minutes before trying again."
 RESET_SENT = "If that email is on an account, we sent a reset link."
 RESET_BAD = "That reset link is invalid or expired."
+VERIFY_BAD = "That verification link is invalid or expired."
+VERIFY_MESSAGE = "Verify your email before you deploy."
+VERIFY_RESENT = "We sent another verification email."
+LOGIN_MAIL_NOTE = "Didn't get the email? Check spam or request again."
 _MAIL_HEADER = "X-CloudEase-Mail"
 _GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
 _BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -403,6 +407,8 @@ def _control_request(
     if len(target) > 1:
         target = target.rstrip("/")
     route = target or "/"
+    if route == "/health":
+        return _health(method)
     if route == "/connect/callback":
         return _callback(method, body, store)
     if route == "/stripe/webhook":
@@ -419,6 +425,10 @@ def _control_request(
         return _forgot(method, body, received, store)
     if route == "/reset":
         return _reset(method, path, body, received, store)
+    if route == "/verify":
+        return _verify(method, path, body, received, store)
+    if route == "/verify/resend":
+        return _verify_resend(method, body, received, store)
     if route == "/logout":
         return _logout(method, body, received, store)
     if route == "/disconnect":
@@ -476,6 +486,15 @@ def make_server(
 
         def do_GET(self) -> None:
             self._handle("GET", b"")
+
+        def do_HEAD(self) -> None:
+            target = self.path.split("?", 1)[0]
+            if len(target) > 1:
+                target = target.rstrip("/")
+            if (target or "/") == "/health":
+                self._handle("HEAD", b"")
+                return
+            self.send_error(501)
 
         def do_POST(self) -> None:
             try:
@@ -567,12 +586,29 @@ def _register(
         )
     except AccountError as exc:
         return _html(400, register_page(str(exc), username, email))
-    return _redirect(_nav_handoff(True), set_cookie_header(token, secure=True))
+    found = store.user_for_token(token)
+    mail: list[tuple[str, str]] = []
+    if found is not None:
+        verify_token = store.start_email_verification(found[0])
+        if verify_token:
+            mail = _verify_mail(store.email_for(found[0]), verify_token)
+    return _redirect(_nav_handoff(True), set_cookie_header(token, secure=True), mail)
+
+
+def _health(method: str) -> tuple[int, str, list[tuple[str, str]]]:
+    if method == "GET":
+        return _json(200, {"status": "ok"})
+    if method == "HEAD":
+        return 200, "", [("Content-Type", "application/json; charset=utf-8")]
+    return _missing()
 
 
 def _hosted_login(message: str = "", username: str = "") -> str:
     page = login_page(message, username)
-    extra = '<p><a href="/forgot">Forgot password</a></p>'
+    extra = (
+        '<p><a href="/forgot">Forgot password</a></p>\n'
+        f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>"
+    )
     needle = '<p><a href="/register">Register</a></p>'
     if needle in page:
         return page.replace(needle, needle + "\n" + extra, 1)
@@ -600,6 +636,14 @@ def _forgot_buckets(email: str, headers: dict[str, str]) -> list[tuple[str, str]
     ip = _client_ip(headers)
     if ip:
         buckets.append(("forgot-ip", ip))
+    return buckets
+
+
+def _verify_buckets(user_id: int, headers: dict[str, str]) -> list[tuple[str, str]]:
+    buckets = [("verify-user", str(user_id))]
+    ip = _client_ip(headers)
+    if ip:
+        buckets.append(("verify-ip", ip))
     return buckets
 
 
@@ -709,6 +753,22 @@ def _reset_mail(address: str, token: str) -> list[tuple[str, str]]:
     return [(_MAIL_HEADER, encoded)]
 
 
+def _verify_mail(address: str, token: str) -> list[tuple[str, str]]:
+    link = public_base() + "/verify?token=" + quote(token, safe="")
+    text = (
+        "Verify your CloudEase email.\n\n"
+        f"{link}\n\n"
+        "This link works for one hour and can be used once.\n"
+        "If you did not create a CloudEase account, you can ignore this email.\n"
+    )
+    payload = json.dumps(
+        {"kind": "verify", "to": address, "text": text},
+        separators=(",", ":"),
+    )
+    encoded = base64.b64encode(payload.encode()).decode()
+    return [(_MAIL_HEADER, encoded)]
+
+
 def _forgot(
     method: str,
     body: bytes,
@@ -812,6 +872,101 @@ def _reset(
             return _html(400, _reset_bad())
         return _html(400, _reset_form(token, str(exc)))
     return _html(200, _reset_done())
+
+
+def _verify_form(token: str, message: str = "") -> str:
+    note = f"<p>{html.escape(message)}</p>" if message else ""
+    hidden = html.escape(token, quote=True)
+    return _auth_page(
+        "Verify email",
+        f"""{note}
+<h1>Verify your email</h1>
+<form method="post" action="/verify">
+{csrf_input()}
+<input type="hidden" name="token" value="{hidden}">
+<p><button type="submit">Verify email</button></p>
+</form>
+""",
+    )
+
+
+def _verify_done() -> str:
+    return _auth_page(
+        "Email verified",
+        """
+<h1>Email verified</h1>
+<p>You can deploy now.</p>
+<p><a href="/">Your sites</a></p>
+<p><a href="/login">Log in</a></p>
+""",
+    )
+
+
+def _verify_bad(message: str = "") -> str:
+    note = html.escape(message or VERIFY_BAD)
+    return _auth_page(
+        "Verify email",
+        f"""
+<p>{note}</p>
+<p><a href="/login">Log in</a></p>
+""",
+    )
+
+
+def _verify(
+    method: str,
+    path: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method == "GET":
+        token = _query_value(path, "token")
+        if not token:
+            return _html(400, _verify_bad())
+        return _html(200, _verify_form(token))
+    if method != "POST":
+        return _missing()
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    token = fields.get("token", "")
+    if not csrf_valid("", fields.get("csrf", "")):
+        return _html(403, _verify_bad(CSRF_EXPIRED))
+    try:
+        store.confirm_email(token)
+    except AccountError as exc:
+        if str(exc) == VERIFY_BAD:
+            return _html(400, _verify_bad())
+        return _html(400, _verify_form(token, str(exc)))
+    return _html(200, _verify_done())
+
+
+def _verify_resend(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if store.email_is_verified(user_id):
+        return _redirect("/")
+    buckets = _verify_buckets(user_id, headers)
+    if _over_limit(store, buckets):
+        return _dashboard(429, store, user_id, username, token, WAIT_MESSAGE)
+    _note_limits(store, buckets)
+    verify_token = store.start_email_verification(user_id)
+    mail: list[tuple[str, str]] = []
+    if verify_token:
+        mail = _verify_mail(store.email_for(user_id), verify_token)
+    return _dashboard(200, store, user_id, username, token, VERIFY_RESENT, mail)
 
 
 def _disconnect(
@@ -1058,6 +1213,8 @@ def _deploy(
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     if not store.can_deploy(user_id):
         return _dashboard(400, store, user_id, username, token, INACTIVE_MESSAGE)
+    if not store.email_is_verified(user_id):
+        return _dashboard(400, store, user_id, username, token, VERIFY_MESSAGE)
     git_raw = fields.get("git", "").strip()
     parsed_git = ""
     if not files and git_raw:
@@ -1134,6 +1291,8 @@ def _redeploy(
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     if not store.can_deploy(user_id):
         return _dashboard(400, store, user_id, username, token, INACTIVE_MESSAGE)
+    if not store.email_is_verified(user_id):
+        return _dashboard(400, store, user_id, username, token, VERIFY_MESSAGE)
     site = _owned_site(store, user_id, fields)
     if site is None:
         return _dashboard(400, store, user_id, username, token, "Site was not found.")
@@ -1326,6 +1485,9 @@ def _run_deploy(
 
     if not store.can_deploy(user_id):
         _error_job(job_id, INACTIVE_MESSAGE)
+        return
+    if not store.email_is_verified(user_id):
+        _error_job(job_id, VERIFY_MESSAGE)
         return
     site = store.get_hosted_site(user_id, site_id)
     secrets = store.connection_secrets(user_id)
@@ -2252,6 +2414,18 @@ _SITE_FOOTER = """<footer class="site-footer">
 _LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'
 
 
+def _verify_notice(store: AccountStore, user_id: int, token: str) -> str:
+    if store.email_is_verified(user_id):
+        return ""
+    return f"""
+<p id="verify-email">Verify your email before you deploy. Check spam or request the link again.</p>
+<form method="post" action="/verify/resend">
+{csrf_input(token)}
+<p><button type="submit">Send the verification email again</button></p>
+</form>
+"""
+
+
 def _dashboard(
     status: int,
     store: AccountStore,
@@ -2259,8 +2433,11 @@ def _dashboard(
     username: str,
     token: str,
     message: str,
+    extra: list[tuple[str, str]] | None = None,
 ) -> tuple[int, str, list[tuple[str, str]]]:
-    return _html(status, _dashboard_page(store, user_id, username, token, message))
+    return _html(
+        status, _dashboard_page(store, user_id, username, token, message), extra
+    )
 
 
 def _dashboard_page(
@@ -2287,6 +2464,7 @@ def _dashboard_page(
 </header>
 <main class="wrap">
 {note}
+{_verify_notice(store, user_id, token)}
 <section class="card">
 <h2>Account</h2>
 {_billing_html(store, user_id, token)}
@@ -2814,10 +2992,16 @@ def _plain(status: int, body: str) -> tuple[int, str, list[tuple[str, str]]]:
     return status, body, [("Content-Type", "text/plain; charset=utf-8")]
 
 
-def _redirect(location: str, cookie: str | None = None):
+def _redirect(
+    location: str,
+    cookie: str | None = None,
+    extra: list[tuple[str, str]] | None = None,
+):
     headers = [("Location", location)]
     if cookie is not None:
         headers.append(("Set-Cookie", cookie))
+    if extra:
+        headers.extend(extra)
     return 303, "", headers
 
 
@@ -2951,6 +3135,8 @@ def _bot_deploy(
         return _bot_error(400, str(exc))
     if not store.can_deploy(user_id):
         return _bot_error(400, INACTIVE_MESSAGE)
+    if not store.email_is_verified(user_id):
+        return _bot_error(400, VERIFY_MESSAGE)
     if store.connection_secrets(user_id) is None:
         return _bot_error(400, "Connect an AWS account before deploying.")
     if _account_busy(user_id):
@@ -2989,6 +3175,8 @@ def _bot_redeploy(
         return _bot_error(404, "Site was not found.")
     if not store.can_deploy(user_id):
         return _bot_error(400, INACTIVE_MESSAGE)
+    if not store.email_is_verified(user_id):
+        return _bot_error(400, VERIFY_MESSAGE)
     if store.connection_secrets(user_id) is None:
         return _bot_error(400, "Connect an AWS account before deploying.")
     if _account_busy(user_id):

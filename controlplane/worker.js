@@ -1,7 +1,7 @@
 import { Container, getContainer } from "@cloudflare/containers";
 
 import { containerEnvironment, envStamp } from "./container-env.mjs";
-import { RESET_FAILED_PAGE, takeMail } from "./mail-header.mjs";
+import { RESET_FAILED_PAGE, VERIFY_FAILED_PAGE, takeMail } from "./mail-header.mjs";
 
 const STALE_BOT_USER = '{"error":"The bot user is not available."}';
 const BOT_RETRY = "X-CloudEase-Bot-Retry";
@@ -57,7 +57,7 @@ async function deliverMail(response, env) {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            kind: "reset",
+            kind: payload.kind,
             to: payload.to,
             text: payload.text,
           }),
@@ -72,7 +72,8 @@ async function deliverMail(response, env) {
   if (!sent) {
     headers.set("content-type", "text/html; charset=utf-8");
     headers.delete("content-length");
-    return new Response(RESET_FAILED_PAGE, { status: 200, headers });
+    const page = payload.kind === "verify" ? VERIFY_FAILED_PAGE : RESET_FAILED_PAGE;
+    return new Response(page, { status: 200, headers });
   }
   return new Response(response.body, {
     status: response.status,

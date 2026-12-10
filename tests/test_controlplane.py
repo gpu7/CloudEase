@@ -2,9 +2,11 @@
 
 import base64
 import html
+import http.client
 import json
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -2904,6 +2906,9 @@ def test_password_reset_mail_hides_the_token(tmp_path: Path) -> None:
     store = _store(tmp_path)
     session = store.register("ada", "password1", "password1", email="Ada@Example.com")
     user_id = _user_id(store, session)
+    verify = store.start_email_verification(user_id)
+    assert verify is not None
+    store.confirm_email(verify)
     status, page, headers = controlplane.control_request(
         "POST",
         "/forgot",
@@ -3363,3 +3368,255 @@ def test_hosted_grace_keeps_manage_billing(
     assert body == "ok"
     assert store.plan_for(user_id).status == "active"
     assert store.plan_for(user_id).grace_until == ""
+
+
+def _mail_payload(headers: list[tuple[str, str]]) -> dict[str, str]:
+    encoded = dict(headers)[controlplane._MAIL_HEADER]
+    payload = json.loads(base64.b64decode(encoded))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _mail_token(payload: dict[str, str]) -> str:
+    return payload["text"].split("token=", 1)[1].split()[0]
+
+
+def test_health_needs_no_login(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    status, body, headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 200
+    assert body == '{"status":"ok"}'
+    assert dict(headers)["Content-Type"].startswith("application/json")
+    assert "Set-Cookie" not in dict(headers)
+
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/health", b"", {}, store=store
+    )
+    assert status == 200
+    assert body == ""
+    assert dict(headers)["Content-Type"].startswith("application/json")
+    assert "Set-Cookie" not in dict(headers)
+
+    status, _page, _headers = controlplane.control_request(
+        "POST", "/health", b"", {}, store=store
+    )
+    assert status == 404
+
+    server = controlplane.make_server(store, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        connection.request("HEAD", "/health")
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.read() == b""
+        connection.close()
+        other = http.client.HTTPConnection(host, port, timeout=5)
+        other.request("HEAD", "/login")
+        denied = other.getresponse()
+        assert denied.status == 501
+        denied.read()
+        other.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_email_verification_blocks_reset_and_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[bool] = []
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        started.append(True)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.delenv("CLOUDEASE_PLAN_OVERRIDE", raising=False)
+    _sync(monkeypatch)
+    store = _store(tmp_path)
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "ada",
+                "email": "ada@example.com",
+                "password": "password1",
+                "confirm": "password1",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 303
+    assert "nav/on" in _location(headers)
+    assert page == ""
+    payload = _mail_payload(headers)
+    assert payload["kind"] == "verify"
+    assert payload["to"] == "ada@example.com"
+    first = _mail_token(payload)
+    assert first not in page
+    assert first not in _location(headers)
+    cookie = dict(headers)["Set-Cookie"]
+    session = cookie.split(";", 1)[0].split("=", 1)[1]
+    user_id = _user_id(store, session)
+    assert store.email_is_verified(user_id) is False
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "SELECT token_hash, used FROM email_verifications"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == accounts._token_hash(first)
+    assert int(row[1]) == 0
+
+    status, login, _headers = controlplane.control_request(
+        "GET", "/login", b"", {}, store=store
+    )
+    assert status == 200
+    assert controlplane.LOGIN_MAIL_NOTE in login
+    assert controlplane.LOGIN_MAIL_NOTE not in accounts.login_page()
+
+    status, forgot, headers = controlplane.control_request(
+        "POST",
+        "/forgot",
+        _form({"email": "ada@example.com"}, ""),
+        {},
+        store=store,
+    )
+    assert status == 200
+    assert controlplane.RESET_SENT in forgot
+    assert controlplane._MAIL_HEADER not in dict(headers)
+
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(session), store=store
+    )
+    assert status == 200
+    assert 'id="verify-email"' in dashboard
+    assert 'action="/verify/resend"' in dashboard
+    assert 'id="after-cancel"' not in dashboard
+    assert controlplane._AFTER_CANCEL not in dashboard
+    assert controlplane._RENEWAL in dashboard
+
+    status, blocked, headers = controlplane.control_request(
+        "POST", "/deploy", _form({}, session), _cookie(session), store=store
+    )
+    assert status == 400
+    assert controlplane.VERIFY_MESSAGE in blocked
+    assert "Location" not in dict(headers)
+    assert started == []
+
+    status, blocked, headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": "1"}, session),
+        _cookie(session),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.VERIFY_MESSAGE in blocked
+    assert started == []
+
+    _bot_env(monkeypatch, user="ada")
+    status, body, _headers = _bot_call(
+        store,
+        "POST",
+        "/bot/deploy",
+        json.dumps({"git": "https://github.com/example/repo"}).encode(),
+    )
+    assert status == 400
+    assert json.loads(body)["error"] == controlplane.VERIFY_MESSAGE
+    assert started == []
+    assert store.email_is_verified(store.ensure_user("bot")) is True
+
+    last = ""
+    for _attempt in range(accounts.ATTEMPT_LIMIT):
+        status, resent, headers = controlplane.control_request(
+            "POST",
+            "/verify/resend",
+            _form({}, session),
+            _cookie(session),
+            store=store,
+        )
+        assert status == 200
+        assert controlplane.VERIFY_RESENT in resent
+        payload = _mail_payload(headers)
+        assert payload["kind"] == "verify"
+        last = _mail_token(payload)
+        assert last not in resent
+    status, limited, headers = controlplane.control_request(
+        "POST",
+        "/verify/resend",
+        _form({}, session),
+        _cookie(session),
+        store=store,
+    )
+    assert status == 429
+    assert controlplane.WAIT_MESSAGE in limited
+    assert controlplane._MAIL_HEADER not in dict(headers)
+
+    status, form, _headers = controlplane.control_request(
+        "GET", f"/verify?token={last}", b"", {}, store=store
+    )
+    assert status == 200
+    assert f'value="{last}"' in form
+    assert store.email_is_verified(user_id) is False
+    status, done, _headers = controlplane.control_request(
+        "POST",
+        "/verify",
+        _form({"token": last}, ""),
+        {},
+        store=store,
+    )
+    assert status == 200
+    assert "Email verified" in done
+    assert last not in done
+    assert store.email_is_verified(user_id) is True
+    status, again, _headers = controlplane.control_request(
+        "POST",
+        "/verify",
+        _form({"token": last}, ""),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.VERIFY_BAD in again
+
+    status, home, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(session), store=store
+    )
+    assert 'id="verify-email"' not in home
+
+    try:
+        _connect(store, user_id)
+        body_bytes, upload_headers = _upload(
+            session, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"}
+        )
+        upload_headers.update(_cookie(session))
+        status, _page, response_headers = controlplane.control_request(
+            "POST", "/deploy", body_bytes, upload_headers, store=store
+        )
+        assert status == 303
+        assert started == [True]
+        assert "/jobs/" in _location(response_headers)
+
+        store.set_stripe_billing(
+            user_id,
+            customer_id="cus_test",
+            subscription_id="",
+            plan="inactive",
+        )
+        status, canceled, _headers = controlplane.control_request(
+            "GET", "/", b"", _cookie(session), store=store
+        )
+        assert status == 200
+        assert 'id="after-cancel"' in canceled
+        assert controlplane._AFTER_CANCEL in canceled
+    finally:
+        _clear_jobs()
