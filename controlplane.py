@@ -3043,6 +3043,14 @@ def _site_deployed(site: HostedSite) -> bool:
     return site.url.startswith("https://") and " " not in site.url
 
 
+def _site_error(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Latest failed job for this site. A newer success clears it."""
+    job = store.latest_hosted_job(user_id, site.id)
+    if job is None or job.status != "error" or not job.message.strip():
+        return ""
+    return f'<p class="alert" id="site-error-{site.id}">{html.escape(job.message)}</p>'
+
+
 def _site_status(site: HostedSite) -> str:
     """Visible deploy state for a site row."""
     if _site_deployed(site):
@@ -3099,6 +3107,7 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
 {cost}
 </div>
 <p class="url">{link}</p>
+{_site_error(store, user_id, site)}
 {_site_dns(store, site)}
 <div class="actions">
 <form method="post" action="/redeploy"{form_enctype}>

@@ -2019,18 +2019,28 @@ def test_pending_certificate_does_not_attach_alias(tmp_path: Path) -> None:
     session.acm.next_status = "PENDING_VALIDATION"
     sleep, now = _advancing_clock()
 
-    with pytest.raises(deploy.DeployError, match="run the same command again"):
+    with pytest.raises(deploy.DeployError, match="Add the DNS record, then Redeploy"):
         deploy.deploy(site, session=session, sleep=sleep, now=now, domain="example.com")
 
     assert len(session.acm.requested) == 1
     assert session.cloudfront.distributions == {}
     assert "certificate_arn" in deploy.load_state(site)
 
-    with pytest.raises(deploy.DeployError, match="run the same command again"):
+    with pytest.raises(deploy.DeployError, match="Add the DNS record, then Redeploy"):
         deploy.deploy(site, session=session, sleep=sleep, now=now, domain="example.com")
 
     assert len(session.acm.requested) == 1
     assert session.cloudfront.distributions == {}
+
+
+def test_deploy_errors_do_not_tell_the_customer_to_use_the_cli() -> None:
+    text = Path(__file__).resolve().parents[1].joinpath("deploy.py").read_text()
+    assert "Delete .cloudease.json" not in text
+    assert "run the same command again" not in text
+    assert "This folder is already deployed" not in text
+    assert deploy._START_OVER == "Destroy and redeploy."
+    assert deploy._DIFFERENT_DOMAIN == "Destroy and redeploy to use a different domain."
+    assert deploy._RETRY_DNS == "Add the DNS record, then Redeploy."
 
 
 def test_saved_certificate_missing_does_not_request_another(tmp_path: Path) -> None:
