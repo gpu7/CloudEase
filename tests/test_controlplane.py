@@ -2714,6 +2714,10 @@ def test_hosted_responses_send_security_headers(
     assert 'href="/forgot"' in page
     assert "Forgot password" not in accounts.login_page()
     _security(headers)
+    policy = dict(headers)["Content-Security-Policy"]
+    assert "form-action 'self' https://checkout.stripe.com;" in policy
+    assert "*.stripe.com" not in policy
+    assert dict(headers)["Strict-Transport-Security"] == controlplane._HSTS
 
     status, body, headers = controlplane.control_request(
         "POST", "/connect/callback", b"not-json", {}, store=store
