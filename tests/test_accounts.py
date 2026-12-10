@@ -219,8 +219,10 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
         store,
     )
     assert status == 400
-    assert _message(page) == "Could not register that username."
-    assert "already" not in _message(page)
+    assert _message(page) == (
+        "That username is already registered. That email is already on an account. "
+        "Log in to request the verification email again."
+    )
 
     wrong = _body({"username": "ada", "password": "wrong-password"})
     missing = _body({"username": "nobody", "password": PASSWORD})
@@ -231,6 +233,84 @@ def test_register_rejects_short_mismatch_and_duplicate(tmp_path: Path) -> None:
         assert status == 400
         messages.append(_message(page))
     assert messages == ["Unknown username or password."] * 3
+
+
+def test_register_names_a_taken_username_and_keeps_a_shared_email(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    store.register("ada", PASSWORD, PASSWORD, email="ada@example.com")
+    capsys.readouterr()
+
+    with pytest.raises(
+        accounts.AccountError, match="That username is already registered.$"
+    ):
+        store.register("ada", PASSWORD, PASSWORD, email="new@example.com")
+    logged = capsys.readouterr().err
+    assert logged.strip() == "CloudEase event=register_failed reason=username_taken"
+    assert "ada@example.com" not in logged
+    assert "new@example.com" not in logged
+    assert "ada" not in logged.split("reason=", 1)[-1]
+
+    status, page, _headers = deploy.ui_request(
+        "POST",
+        "/register",
+        _body(
+            {
+                "username": "ada",
+                "email": "ada@example.com",
+                "password": PASSWORD,
+                "confirm": PASSWORD,
+            }
+        ),
+        None,
+        store,
+    )
+    assert status == 400
+    assert "That email is already on an account." in _message(page)
+    logged = capsys.readouterr().err
+    assert (
+        logged.strip()
+        == "CloudEase event=register_failed reason=username_taken email_taken=1"
+    )
+    assert "ada@example.com" not in logged
+
+    status, _page, headers = deploy.ui_request(
+        "POST",
+        "/register",
+        _body(
+            {
+                "username": "bea",
+                "email": "ada@example.com",
+                "password": PASSWORD,
+                "confirm": PASSWORD,
+            }
+        ),
+        None,
+        store,
+    )
+    assert status == 303
+    assert (
+        _user(store, dict(headers)["Set-Cookie"].split("=", 1)[1].split(";", 1)[0])[1]
+        == "bea"
+    )
+
+    fresh = _store(tmp_path / "constraint")
+    fresh.register("ada", PASSWORD, PASSWORD, email="ada@example.com")
+    with sqlite3.connect(fresh.path) as conn:
+        conn.execute(
+            "CREATE UNIQUE INDEX users_customer_once ON users(stripe_customer_id)"
+        )
+    capsys.readouterr()
+    with pytest.raises(accounts.AccountError, match="Could not register that account."):
+        fresh.register("cy", PASSWORD, PASSWORD, email="other@example.com")
+    logged = capsys.readouterr().err
+    assert logged.strip() == (
+        "CloudEase event=register_failed reason=constraint "
+        "column=users.stripe_customer_id"
+    )
+    assert "other@example.com" not in logged
+    assert "cy" not in logged
 
 
 def test_saved_role_deploys_only_for_its_user(

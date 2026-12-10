@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -40,8 +41,14 @@ INACTIVE_MESSAGE = (
 _PLANS = frozenset({"trial", "active", "inactive"})
 _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 _LOGIN_FAILED = "Unknown username or password."
-_REGISTER_FAILED = "Could not register that username."
+_USERNAME_TAKEN = "That username is already registered."
+_USERNAME_AND_EMAIL_TAKEN = (
+    "That username is already registered. That email is already on an account. "
+    "Log in to request the verification email again."
+)
+_REGISTER_FAILED = "Could not register that account."
 _EMAIL_FAILED = "Enter an email address."
+_CONSTRAINT_COLUMN = re.compile(r"\busers\.([a-z_]+)\b")
 _RESET_FAILED = "That reset link is invalid or expired."
 _VERIFY_FAILED = "That verification link is invalid or expired."
 ATTEMPT_LIMIT = 5
@@ -348,6 +355,56 @@ def _normalize_username(value: str) -> str:
     return name
 
 
+def _username_stored(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM users WHERE username = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _email_stored(conn: sqlite3.Connection, address: str) -> bool:
+    """True when a non-blank address is already stored. Blank is not taken."""
+    if not address:
+        return False
+    row = conn.execute(
+        """
+        SELECT 1 FROM users
+        WHERE email != '' AND lower(email) = lower(?)
+        """,
+        (address,),
+    ).fetchone()
+    return row is not None
+
+
+def _constraint_column(message: str) -> str:
+    """Return the users column named by sqlite, or a blank string."""
+    match = _CONSTRAINT_COLUMN.search(message)
+    if match is None:
+        return ""
+    return match.group(1)
+
+
+def _log_register_failed(
+    reason: str, *, email_taken: bool = False, column: str = ""
+) -> None:
+    """Log a collision reason. The line has no username, email, or password."""
+    parts = [f"CloudEase event=register_failed reason={reason}"]
+    if email_taken:
+        parts.append("email_taken=1")
+    if column:
+        parts.append(f"column=users.{column}")
+    print(" ".join(parts), file=sys.stderr, flush=True)
+
+
+def _username_collision(conn: sqlite3.Connection, address: str) -> AccountError:
+    email_taken = _email_stored(conn, address)
+    _log_register_failed("username_taken", email_taken=email_taken)
+    if email_taken:
+        return AccountError(_USERNAME_AND_EMAIL_TAKEN)
+    return AccountError(_USERNAME_TAKEN)
+
+
 def _password_matches(password: str, salt_hex: str, expected: str) -> bool:
     try:
         digest = _hash_password(password, bytes.fromhex(salt_hex))
@@ -505,6 +562,8 @@ class AccountStore:
         digest = _hash_password(password, salt)
         try:
             with self._connect() as conn:
+                if _username_stored(conn, name):
+                    raise _username_collision(conn, address)
                 conn.execute(
                     """
                     INSERT INTO users (
@@ -516,6 +575,14 @@ class AccountStore:
                     (name, salt.hex(), digest, _trial_end(), address),
                 )
         except sqlite3.IntegrityError as exc:
+            column = _constraint_column(str(exc))
+            if column == "username":
+                with self._connect() as conn:
+                    raise _username_collision(conn, address) from exc
+            if column:
+                _log_register_failed("constraint", column=column)
+            else:
+                _log_register_failed("constraint")
             raise AccountError(_REGISTER_FAILED) from exc
         return self.login(name, password)
 
