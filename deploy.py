@@ -68,6 +68,10 @@ STATE_NAME = ".cloudease.json"
 _START_OVER = "Destroy and redeploy."
 _DIFFERENT_DOMAIN = "Destroy and redeploy to use a different domain."
 _RETRY_DNS = "Add the DNS record, then Redeploy."
+DNS_NOW = "Add this DNS record now."
+_DNS_TYPES = frozenset({"A", "AAAA", "CAA", "CNAME", "MX", "NS", "TXT"})
+_STAMPED_LINE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z (?P<text>.*)$")
+_RECORD_LINE = re.compile(r"^(?P<name>\S+) (?P<kind>[A-Z0-9]+) (?P<value>\S+)$")
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
 MANAGED_RULE_GROUP = "AWSManagedRulesCommonRuleSet"
 TAG_KEY = "cloudease"
@@ -668,29 +672,77 @@ def ensure_certificate(
     return str(created["CertificateArn"])
 
 
-def _validation_cnames(certificate: dict) -> list[tuple[str, str]]:
-    records: list[tuple[str, str]] = []
+def _validation_records(certificate: dict) -> list[tuple[str, str, str]]:
+    """Every ACM resource record. DNS validation is usually one CNAME."""
+    records: list[tuple[str, str, str]] = []
     for option in certificate.get("DomainValidationOptions", []):
         record = option.get("ResourceRecord") or {}
         name = record.get("Name")
         value = record.get("Value")
-        if record.get("Type") == "CNAME" and name and value:
-            records.append((str(name), str(value)))
+        kind = str(record.get("Type") or "")
+        if name and value and kind in _DNS_TYPES:
+            records.append((str(name), kind, str(value)))
     return records
 
 
+def _store_validation(
+    state: dict[str, str], records: list[tuple[str, str, str]]
+) -> bool:
+    """Remember the first CNAME. The checklist still prints that pair."""
+    for name, kind, value in records:
+        if kind == "CNAME":
+            state["validation_name"] = name
+            state["validation_value"] = value
+            return True
+    return False
+
+
 def _print_validation_records(
-    domain: str,
-    records: list[tuple[str, str]],
+    records: list[tuple[str, str, str]],
     progress: Callable[[str], None] | None = None,
 ) -> None:
-    report(f"You must control DNS for {domain}.", progress)
-    report(
-        "Add this CNAME and leave it in place so ACM can renew the certificate:",
-        progress,
-    )
-    for name, value in records:
-        report(f"CNAME {name} {value}", progress)
+    report(DNS_NOW, progress)
+    for name, kind, value in records:
+        report(f"{name} {kind} {value}", progress)
+
+
+def parse_validation_records(lines: list[str]) -> list[tuple[str, str, str]]:
+    """Copy-paste records already written to a progress log."""
+    found: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for line in lines:
+        text = line.strip()
+        stamped = _STAMPED_LINE.fullmatch(text)
+        if stamped:
+            text = stamped.group("text")
+        match = _RECORD_LINE.fullmatch(text)
+        if match is None or match.group("kind") not in _DNS_TYPES:
+            continue
+        item = (match.group("name"), match.group("kind"), match.group("value"))
+        if item in seen:
+            continue
+        seen.add(item)
+        found.append(item)
+    return found
+
+
+def validation_records_for(
+    lines: list[str],
+    state: dict[str, str] | None = None,
+    *,
+    domain_job: bool = False,
+) -> list[tuple[str, str, str]]:
+    """Records from this job's log, or the saved CNAME while a domain job runs."""
+    parsed = parse_validation_records(lines)
+    if parsed:
+        return parsed
+    if not domain_job or not state:
+        return []
+    name = state.get("validation_name", "")
+    value = state.get("validation_value", "")
+    if name and value:
+        return [(name, "CNAME", value)]
+    return []
 
 
 def wait_for_certificate(
@@ -700,15 +752,18 @@ def wait_for_certificate(
     sleep=time.sleep,
     now=time.monotonic,
     progress: Callable[[str], None] | None = None,
-) -> list[tuple[str, str]]:
+    on_records: Callable[[list[tuple[str, str, str]]], None] | None = None,
+) -> list[tuple[str, str, str]]:
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     printed = False
     report("waiting for certificate", progress)
     while True:
         certificate = _saved_certificate(acm, certificate_arn)
-        records = _validation_cnames(certificate)
+        records = _validation_records(certificate)
         if records and not printed:
-            _print_validation_records(domain, records, progress)
+            _print_validation_records(records, progress)
+            if on_records is not None:
+                on_records(records)
             printed = True
         status = str(certificate.get("Status", ""))
         report(f"certificate {domain} status {status}", progress)
@@ -1239,6 +1294,11 @@ def _deploy_locked(
         state["domain"] = domain
         state["certificate_arn"] = certificate_arn
         save_state(root, state)
+
+        def remember(found: list[tuple[str, str, str]]) -> None:
+            if _store_validation(state, found):
+                save_state(root, state)
+
         records = wait_for_certificate(
             acm,
             certificate_arn,
@@ -1246,9 +1306,9 @@ def _deploy_locked(
             sleep=sleep,
             now=now,
             progress=progress,
+            on_records=remember,
         )
-        if records:
-            state["validation_name"], state["validation_value"] = records[0]
+        if _store_validation(state, records):
             save_state(root, state)
 
     web_acl_arn = None
