@@ -182,6 +182,10 @@ def test_legal_pages_state_renewal_retention_and_rights() -> None:
     assert "contact@cloudease.us" in privacy
     assert "Amazon S3 stores a backup" in privacy
     assert "30 days after it is deleted" in privacy
+    assert (
+        "Old versions of the control-plane backup are removed after 30 days." in privacy
+    )
+    assert "The current backup is kept." in privacy
     assert "logs for 90 days" in privacy
     assert "session cookie named cloudease" in privacy
     assert "cloudease_nav" in privacy
