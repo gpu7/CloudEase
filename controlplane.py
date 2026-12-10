@@ -587,12 +587,12 @@ def _register(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method == "GET":
-        return _html(200, register_page())
+        return _html(200, _hosted_register(register_page()))
     if method != "POST":
         return _missing()
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if not csrf_valid("", fields.get("csrf", "")):
-        return _html(403, register_page(CSRF_EXPIRED))
+        return _html(403, _hosted_register(register_page(CSRF_EXPIRED)))
     username = fields.get("username", "")
     email = fields.get("email", "")
     try:
@@ -603,7 +603,7 @@ def _register(
             email=require_email(email),
         )
     except AccountError as exc:
-        return _html(400, register_page(str(exc), username, email))
+        return _html(400, _hosted_register(register_page(str(exc), username, email)))
     found = store.user_for_token(token)
     mail: list[tuple[str, str]] = []
     if found is not None:
@@ -631,16 +631,28 @@ def _upload_js(method: str) -> tuple[int, str, list[tuple[str, str]]]:
     )
 
 
+_FAQ = '<p>Questions? See the <a href="https://cloudease.us/faq">FAQ</a>.</p>'
+
+
 def _hosted_login(message: str = "", username: str = "") -> str:
     page = login_page(message, username)
     extra = (
         '<p><a href="/forgot">Forgot password</a></p>\n'
-        f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>"
+        f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>\n"
+        f"{_FAQ}"
     )
     needle = '<p><a href="/register">Register</a></p>'
     if needle in page:
         return page.replace(needle, needle + "\n" + extra, 1)
     return page + extra
+
+
+def _hosted_register(page: str) -> str:
+    """Add the public FAQ link. The local register page does not get it."""
+    needle = '<p><a href="/login">Log in</a></p>'
+    if needle in page:
+        return page.replace(needle, needle + "\n" + _FAQ, 1)
+    return page + _FAQ
 
 
 def _limit_key(value: str) -> str:
@@ -2278,6 +2290,25 @@ footer.site-footer a {
   color: var(--ink);
   text-decoration: none;
 }
+footer.site-footer .operator {
+  flex-basis: 100%;
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+}
+footer.site-footer .operator a { color: var(--muted); }
+main.auth {
+  max-width: 28rem;
+  margin: 0.5rem auto 0;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+main.auth section.card {
+  padding: 1.5rem 1.25rem;
+  border-radius: 0.75rem;
+}
+main.auth h1 {
+  font-size: 2rem;
+  line-height: 1.2;
+}
 header.bar form { margin: 0; }
 h1 {
   margin: 0 0 0.75rem;
@@ -2476,6 +2507,7 @@ _SITE_FOOTER = """<footer class="site-footer">
 <a href="https://cloudease.us/privacy">Privacy</a>
 <a href="https://cloudease.us/terms">Terms</a>
 <a href="https://cloudease.us/contacts">Contact</a>
+<p class="operator">Operated by Richard Casey. <a href="mailto:richardcaseyhpc@protonmail.com">richardcaseyhpc@protonmail.com</a></p>
 </footer>"""
 
 _LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'

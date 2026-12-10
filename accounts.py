@@ -1607,6 +1607,9 @@ def login_page(message: str = "", username: str = "") -> str:
     return _page(
         "Log in",
         f"""{note}
+<main class="auth">
+<section class="card">
+<h1>Log in</h1>
 <form method="post" action="/login">
 {csrf_input()}
 <p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
@@ -1614,6 +1617,8 @@ def login_page(message: str = "", username: str = "") -> str:
 <p><button type="submit">Log in</button></p>
 </form>
 <p><a href="/register">Register</a></p>
+</section>
+</main>
 """,
     )
 
@@ -1625,6 +1630,8 @@ def register_page(message: str = "", username: str = "", email: str = "") -> str
     return _page(
         "Register",
         f"""{note}
+<main class="auth">
+<section class="card">
 <h1>Create your account</h1>
 <p>A new account includes a {TRIAL_DAYS}-day free trial.</p>
 <form method="post" action="/register">
@@ -1637,6 +1644,8 @@ def register_page(message: str = "", username: str = "", email: str = "") -> str
 <p><button type="submit">Register</button></p>
 </form>
 <p><a href="/login">Log in</a></p>
+</section>
+</main>
 """,
     )
 

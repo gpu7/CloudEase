@@ -33,6 +33,14 @@ def test_home_footer_links_to_terms_and_privacy() -> None:
     assert 'href="/faq"' in footer
 
 
+def test_footers_name_the_operator() -> None:
+    for name in PAGES:
+        footer = _page(name).split('<footer class="site-footer">', 1)[1]
+        assert "Operated by Richard Casey." in footer
+        assert f'href="mailto:{EMAIL}"' in footer
+        assert EMAIL in footer
+
+
 QUESTIONS = (
     "What does CloudEase do?",
     "How do I deploy a site?",
