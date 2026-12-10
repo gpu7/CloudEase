@@ -1892,12 +1892,15 @@ def test_domain_requests_certificate_and_sets_alias(
     assert state["validation_name"] == "_abc.example.com."
     assert state["validation_value"] == "_xyz.acm-validations.aws."
     err = capsys.readouterr().err
-    assert "You must control DNS for example.com." in err
-    assert "CNAME _abc.example.com. _xyz.acm-validations.aws." in err
+    assert deploy.DNS_NOW in err
+    assert "_abc.example.com. CNAME _xyz.acm-validations.aws." in err
+    assert "You must control DNS" not in err
+    assert "Add this CNAME and leave it" not in err
     phrases = [
         "requesting certificate",
         "waiting for certificate",
-        "CNAME _abc.example.com. _xyz.acm-validations.aws.",
+        deploy.DNS_NOW,
+        "_abc.example.com. CNAME _xyz.acm-validations.aws.",
         "certificate example.com status ISSUED",
         "attaching domain",
     ]
@@ -2018,19 +2021,80 @@ def test_pending_certificate_does_not_attach_alias(tmp_path: Path) -> None:
     session = FakeSession()
     session.acm.next_status = "PENDING_VALIDATION"
     sleep, now = _advancing_clock()
+    lines: list[str] = []
+
+    with pytest.raises(deploy.DeployError, match="Add the DNS record, then Redeploy"):
+        deploy.deploy(
+            site,
+            session=session,
+            sleep=sleep,
+            now=now,
+            domain="example.com",
+            progress=lines.append,
+        )
+
+    assert len(session.acm.requested) == 1
+    assert session.cloudfront.distributions == {}
+    saved = deploy.load_state(site)
+    assert "certificate_arn" in saved
+    assert saved["validation_name"] == "_abc.example.com."
+    assert saved["validation_value"] == "_xyz.acm-validations.aws."
+    assert any(line.endswith(deploy.DNS_NOW) for line in lines)
+    assert any(
+        line.endswith("_abc.example.com. CNAME _xyz.acm-validations.aws.")
+        for line in lines
+    )
 
     with pytest.raises(deploy.DeployError, match="Add the DNS record, then Redeploy"):
         deploy.deploy(site, session=session, sleep=sleep, now=now, domain="example.com")
 
     assert len(session.acm.requested) == 1
     assert session.cloudfront.distributions == {}
-    assert "certificate_arn" in deploy.load_state(site)
 
-    with pytest.raises(deploy.DeployError, match="Add the DNS record, then Redeploy"):
-        deploy.deploy(site, session=session, sleep=sleep, now=now, domain="example.com")
 
-    assert len(session.acm.requested) == 1
-    assert session.cloudfront.distributions == {}
+def test_validation_records_include_every_acm_resource_record() -> None:
+    certificate = {
+        "DomainValidationOptions": [
+            {
+                "ResourceRecord": {
+                    "Name": "_a.example.com.",
+                    "Type": "CNAME",
+                    "Value": "_a.acm-validations.aws.",
+                }
+            },
+            {
+                "ResourceRecord": {
+                    "Name": "_b.example.com.",
+                    "Type": "CNAME",
+                    "Value": "_b.acm-validations.aws.",
+                }
+            },
+            {"ResourceRecord": {"Name": "skip.example.com.", "Type": "EMAIL"}},
+        ]
+    }
+    assert deploy._validation_records(certificate) == [
+        ("_a.example.com.", "CNAME", "_a.acm-validations.aws."),
+        ("_b.example.com.", "CNAME", "_b.acm-validations.aws."),
+    ]
+    lines = [
+        "2026-12-10T00:00:00Z " + deploy.DNS_NOW,
+        "2026-12-10T00:00:00Z _a.example.com. CNAME _a.acm-validations.aws.",
+        "2026-12-10T00:00:01Z _b.example.com. CNAME _b.acm-validations.aws.",
+        "2026-12-10T00:00:02Z certificate example.com status PENDING_VALIDATION",
+        "2026-12-10T00:00:03Z updating S3 bucket",
+    ]
+    assert deploy.validation_records_for(lines, {}) == [
+        ("_a.example.com.", "CNAME", "_a.acm-validations.aws."),
+        ("_b.example.com.", "CNAME", "_b.acm-validations.aws."),
+    ]
+    saved = {
+        "validation_name": "_a.example.com.",
+        "validation_value": "_a.acm-validations.aws.",
+    }
+    assert deploy.validation_records_for(["uploading files (1)"], saved) == []
+    assert deploy.validation_records_for(
+        ["uploading files (1)"], saved, domain_job=True
+    ) == [("_a.example.com.", "CNAME", "_a.acm-validations.aws.")]
 
 
 def test_deploy_errors_do_not_tell_the_customer_to_use_the_cli() -> None:

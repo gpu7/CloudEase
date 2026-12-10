@@ -770,6 +770,144 @@ def test_hosted_deploy_stores_a_custom_domain(
     assert kept.certificate_arn == certificate
 
 
+def test_hosted_validation_record_shows_while_the_deploy_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = "_abc.www.example.com. CNAME _xyz.acm-validations.aws."
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        progress = kwargs["progress"]
+        assert callable(progress)
+        deploy.save_state(
+            folder,
+            {
+                "domain": "www.example.com",
+                "certificate_arn": (
+                    "arn:aws:acm:us-east-1:123456789012:certificate/cert-1"
+                ),
+                "validation_name": "_abc.www.example.com.",
+                "validation_value": "_xyz.acm-validations.aws.",
+                "region": "us-east-1",
+            },
+        )
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return SITE_URL
+        deploy.report(deploy.DNS_NOW, progress)
+        deploy.report(record, progress)
+        started.set()
+        release.wait(5)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    real_spawn = controlplane.spawn
+    monkeypatch.setattr(controlplane, "spawn", lambda fn: fn())
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(
+        token,
+        "docs/index.html",
+        b"<h1>Hi</h1>",
+        {"name": "docs", "domain": "www.example.com"},
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    site = store.list_hosted_sites(user_id)[0]
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert f'id="dns-{site.id}"' in dashboard
+
+    monkeypatch.setattr(controlplane, "spawn", real_spawn)
+    location = ""
+    try:
+        status, _page, response_headers = controlplane.control_request(
+            "POST",
+            "/redeploy",
+            _form(
+                {"site_id": str(site.id), "domain": "www.example.com"},
+                token,
+            ),
+            _cookie(token),
+            store=store,
+        )
+        assert status == 303
+        location = _location(response_headers)
+        assert started.wait(5)
+        status, page, _headers = controlplane.control_request(
+            "GET", location, b"", _cookie(token), store=store
+        )
+        assert status == 200
+        assert page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+        assert page.split('id="dns-now">', 1)[1].split("<", 1)[0] == deploy.DNS_NOW
+        shown = html.unescape(
+            page.split('id="dns-record">', 1)[1].split("</pre>", 1)[0]
+        )
+        assert shown == record
+        assert ".cloudease.json" not in page
+        assert "run the same command" not in page
+        status, dashboard, _headers = controlplane.control_request(
+            "GET", "/", b"", _cookie(token), store=store
+        )
+        assert status == 200
+        assert (
+            dashboard.split(f'id="dns-now-{site.id}">', 1)[1].split("<", 1)[0]
+            == deploy.DNS_NOW
+        )
+        row = html.unescape(
+            dashboard.split(f'id="dns-record-{site.id}">', 1)[1].split("</pre>", 1)[0]
+        )
+        assert row == record
+        assert f'id="dns-{site.id}"' not in dashboard
+    finally:
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with controlplane._jobs_lock:
+                busy = (
+                    user_id in controlplane._running or user_id in controlplane._waiting
+                )
+            if not busy:
+                break
+            time.sleep(0.02)
+
+    assert location
+    deadline = time.monotonic() + 5
+    page = ""
+    while time.monotonic() < deadline:
+        status, page, _headers = controlplane.control_request(
+            "GET", location, b"", _cookie(token), store=store
+        )
+        assert status == 200
+        if page.split('id="job">', 1)[1].split("<", 1)[0] == "done":
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("deploy did not finish")
+    assert 'id="dns-now"' not in page
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert f'id="dns-now-{site.id}"' not in dashboard
+    assert f'id="dns-{site.id}"' in dashboard
+
+
 def test_hosted_deploy_rejects_a_bad_domain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2361,7 +2499,10 @@ def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
     assert deploy.monthly_cost_brief(False) in new_form
     assert f'data-on="{deploy.monthly_cost_brief(True)}"' in new_form
     assert "Optional, e.g. www.example.com." in new_form
-    assert "After deploy we show the DNS records to add." in new_form
+    assert "The DNS record appears on the deploy page as soon as it is ready." in (
+        new_form
+    )
+    assert "Add it while the deploy runs." in new_form
     priced_item = page.split(f'id="site-{priced}"', 1)[1].split("</li>", 1)[0]
     plain_item = page.split(f'id="site-{plain}"', 1)[1].split("</li>", 1)[0]
     assert 'name="waf" value="yes" checked' in priced_item

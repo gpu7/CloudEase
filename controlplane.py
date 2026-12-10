@@ -1652,6 +1652,8 @@ def _job(
     job = _job_for(user_id, job_id, store)
     if job is None:
         return _missing()
+    if job.store is None:
+        job.store = store
     return _html(200, _job_page(job), _progress_header(job))
 
 
@@ -2995,7 +2997,8 @@ def _domain_field(value: str | None = None) -> str:
     return (
         f'<p><label>Domain <input name="domain"{extra} autocomplete="off"></label></p>'
         '<p class="hint">Optional, e.g. www.example.com. '
-        "After deploy we show the DNS records to add.</p>"
+        "The DNS record appears on the deploy page as soon as it is ready. "
+        "Add it while the deploy runs.</p>"
     )
 
 
@@ -3025,6 +3028,19 @@ def _site_state(store: AccountStore, site: HostedSite) -> dict[str, str]:
     return deploy.load_state(Path(target))
 
 
+def _dns_now_box(records: list[tuple[str, str, str]], suffix: str = "") -> str:
+    """Copy-paste validation records. The job page has no suffix."""
+    if not records:
+        return ""
+    now_id = "dns-now" if not suffix else f"dns-now-{suffix}"
+    record_id = "dns-record" if not suffix else f"dns-record-{suffix}"
+    lines = "\n".join(f"{name} {kind} {value}" for name, kind, value in records)
+    return (
+        f'<p id="{now_id}">{html.escape(deploy.DNS_NOW)}</p>'
+        f'<pre id="{record_id}">{html.escape(lines)}</pre>'
+    )
+
+
 def _site_dns(store: AccountStore, site: HostedSite) -> str:
     """Validation and site DNS records for a saved custom domain."""
     if not site.domain:
@@ -3037,6 +3053,20 @@ def _site_dns(store: AccountStore, site: HostedSite) -> str:
         host = site.url.removeprefix("https://")
     checklist = deploy.dns_checklist(site.domain, host, name, value)
     return f'<pre id="dns-{site.id}">{html.escape(checklist)}</pre>'
+
+
+def _site_pending_dns(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Validation records while the latest domain job has not finished."""
+    job = store.latest_hosted_job(user_id, site.id)
+    if job is None or job.status == "done" or job.kind == "destroy":
+        return ""
+    lines = [line for line in job.log.split("\n") if line]
+    records = deploy.validation_records_for(
+        lines,
+        _site_state(store, site),
+        domain_job=bool(job.domain),
+    )
+    return _dns_now_box(records, str(site.id))
 
 
 def _site_deployed(site: HostedSite) -> bool:
@@ -3066,6 +3096,14 @@ def _site_cost(store: AccountStore, site: HostedSite) -> str:
     waf = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
     text = html.escape(deploy.monthly_cost_brief(waf))
     return f'<span class="cost" id="cost-{site.id}">{text}</span>'
+
+
+def _site_records(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Pending validation box, or the checklist once that job has finished."""
+    pending = _site_pending_dns(store, user_id, site)
+    if pending:
+        return pending
+    return _site_dns(store, site)
 
 
 def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
@@ -3108,7 +3146,7 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
 </div>
 <p class="url">{link}</p>
 {_site_error(store, user_id, site)}
-{_site_dns(store, site)}
+{_site_records(store, user_id, site)}
 <div class="actions">
 <form method="post" action="/redeploy"{form_enctype}>
 {csrf_input(token)}
@@ -3204,6 +3242,19 @@ def _job_status_view(job: Job) -> tuple[str, str]:
     return "Done", "ok"
 
 
+def _job_validation_records(job: Job) -> list[tuple[str, str, str]]:
+    """Records saved for this site, or still only present in the job log."""
+    state: dict[str, str] = {}
+    store = job.store
+    if store is not None and job.site_id:
+        site = store.get_hosted_site(job.user_id, job.site_id)
+        if site is not None:
+            state = _site_state(store, site)
+    with _jobs_lock:
+        lines = list(job.lines)
+    return deploy.validation_records_for(lines, state, domain_job=bool(job.domain))
+
+
 def _job_page(job: Job) -> str:
     label, kind = _job_status_view(job)
     refresh = ""
@@ -3222,6 +3273,9 @@ def _job_page(job: Job) -> str:
     if job.message:
         tone = "alert" if job.status == "error" else "banner"
         message = f'<p class="{tone}" id="message">{html.escape(job.message)}</p>'
+    pending = ""
+    if job.status != "done":
+        pending = _dns_now_box(_job_validation_records(job))
     with _jobs_lock:
         lines = list(job.lines)
     log = ""
@@ -3236,6 +3290,7 @@ def _job_page(job: Job) -> str:
 {url}
 {message}
 {waiting}
+{pending}
 {log}
 <p><a href="/">Sites</a></p>
 </main>
