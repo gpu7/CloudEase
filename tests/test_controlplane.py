@@ -2933,10 +2933,14 @@ def test_hosted_responses_send_security_headers(
     assert "Forgot password" not in accounts.login_page()
     _security(headers)
     policy = dict(headers)["Content-Security-Policy"]
-    assert "form-action 'self' https://checkout.stripe.com;" in policy
+    assert (
+        "form-action 'self' https://cloudease.us https://checkout.stripe.com;" in policy
+    )
     assert "script-src 'self';" in policy
     assert "script-src 'self' 'unsafe-inline'" not in policy
     assert "style-src 'self' 'unsafe-inline'" in policy
+    assert "billing.stripe.com" not in policy
+    assert "*" not in policy.split("form-action", 1)[1].split(";", 1)[0]
     assert "*.stripe.com" not in policy
     assert dict(headers)["Strict-Transport-Security"] == controlplane._HSTS
 
