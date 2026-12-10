@@ -116,7 +116,7 @@ The credentials need permission for:
 
 The bucket blocks public access. CloudFront reads it through an origin access control.
 
-A new bucket, distribution, web ACL, and certificate are tagged `cloudease=true`. Requesting a certificate sends that tag, so the role also needs `acm:AddTagsToCertificate` on `*`. Origin access controls are not tagged. The distribution tag is a `cloudfront:TagResource` call after `CreateDistribution`. `CreateDistribution` accepts only `DistributionConfig`. The policy does not require the tag yet. Adding `s3:PutBucketTagging` or `cloudfront:TagResource` to this file does not change a role you already attached. That role needs the new action before the next new bucket or distribution can be tagged.
+A new bucket, distribution, web ACL, and certificate are tagged `cloudease=true`. Requesting a certificate sends that tag, so the role also needs `acm:AddTagsToCertificate` on `*`. Origin access controls are not tagged. The distribution tag is a `cloudfront:TagResource` call after `CreateDistribution`. `CreateDistribution` accepts only `DistributionConfig`. Update and delete of a distribution, and certificate delete, require the tag `cloudease=true`. Create does not, because that tag is applied after create. Adding `s3:PutBucketTagging` or `cloudfront:TagResource` to this file does not change a role you already attached. That role needs the new action before the next new bucket or distribution can be tagged. Existing customer roles change only when that customer launches Connect AWS again.
 
 ## How a customer connects their AWS account
 

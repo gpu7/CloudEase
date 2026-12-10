@@ -108,6 +108,10 @@ def create_checkout(
     customer_id: str = "",
 ) -> str:
     key = secret_key()
+    # Stripe Tax is not enabled. automatic_tax is omitted until the Stripe
+    # Dashboard has an origin address and tax registrations. Turning it on
+    # before that makes Checkout fail. The pricing page and dashboard do
+    # not say that tax may be added.
     fields = {
         "mode": "subscription",
         "client_reference_id": str(user_id),
@@ -250,13 +254,50 @@ def change_from_event(event: dict) -> SubscriptionChange | None:
 
 
 def event_notice(event: dict) -> tuple[str, str] | None:
-    """Name a refund or dispute. The type is one of the known event names."""
+    """Name a refund or dispute. The type is one of the known event names.
+
+    The stored plan is left unchanged. A refund can be partial, and a
+    dispute can be won. Subscription events already set grace or inactive.
+    """
     kind = str(event.get("type") or "")
     if kind in _REFUND_TYPES:
         return "stripe_refund", kind
     if kind in _DISPUTE_TYPES:
         return "stripe_dispute", kind
     return None
+
+
+def _event_object(event: dict) -> dict | None:
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    return obj
+
+
+def event_customer_id(event: dict) -> str:
+    """Stripe customer id on the event object, when the payload has one."""
+    obj = _event_object(event)
+    if obj is None:
+        return ""
+    return _stripe_id(obj.get("customer"))
+
+
+def event_amount_cents(event: dict) -> int | None:
+    """Refunded cents on a charge, otherwise the object amount. No Stripe call."""
+    obj = _event_object(event)
+    if obj is None:
+        return None
+    kind = str(event.get("type") or "")
+    if kind == "charge.refunded":
+        raw = obj.get("amount_refunded")
+        if raw is None:
+            raw = obj.get("amount")
+    else:
+        raw = obj.get("amount")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
 
 
 def _stripe_id(value: object) -> str:

@@ -45,6 +45,9 @@ _EMAIL_FAILED = "Enter an email address."
 _RESET_FAILED = "That reset link is invalid or expired."
 _VERIFY_FAILED = "That verification link is invalid or expired."
 ATTEMPT_LIMIT = 5
+# Login by username is a backstop. Five failures must not lock the person
+# out from every address. The IP bucket still uses ATTEMPT_LIMIT.
+LOGIN_USER_LIMIT = 50
 ATTEMPT_WINDOW = 10 * 60
 _ENC_PREFIX = "enc1:"
 _JOB_LOG_LIMIT = 200
@@ -983,8 +986,16 @@ class AccountStore:
             updated += 1
         return updated
 
-    def attempts_limited(self, bucket: str, key: str, now: float | None = None) -> bool:
+    def attempts_limited(
+        self,
+        bucket: str,
+        key: str,
+        now: float | None = None,
+        *,
+        limit: int | None = None,
+    ) -> bool:
         current = time.time() if now is None else now
+        cap = ATTEMPT_LIMIT if limit is None else limit
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -993,7 +1004,7 @@ class AccountStore:
                 """,
                 (bucket, key, current - ATTEMPT_WINDOW),
             ).fetchone()
-        return int(row["n"]) >= ATTEMPT_LIMIT
+        return int(row["n"]) >= cap
 
     def note_attempt(self, bucket: str, key: str, now: float | None = None) -> None:
         current = time.time() if now is None else now
@@ -1403,6 +1414,34 @@ class AccountStore:
                 "DELETE FROM hosted_sites WHERE user_id = ? AND id = ?",
                 (user_id, site_id),
             )
+
+    def delete_account(self, user_id: int) -> str:
+        """Remove the user and the rows that belong to that user.
+
+        Stripe event ids and the CSRF secret stay. The caller clears the
+        login-user attempt bucket.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT username FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccountError("That account was not found.")
+            username = str(row["username"])
+            for statement in (
+                "DELETE FROM sessions WHERE user_id = ?",
+                "DELETE FROM password_resets WHERE user_id = ?",
+                "DELETE FROM email_verifications WHERE user_id = ?",
+                "DELETE FROM connections WHERE user_id = ?",
+                "DELETE FROM roles WHERE user_id = ?",
+                "DELETE FROM deploys WHERE user_id = ?",
+                "DELETE FROM hosted_sites WHERE user_id = ?",
+                "DELETE FROM hosted_jobs WHERE user_id = ?",
+            ):
+                conn.execute(statement, (user_id,))
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return username
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         conn.execute(

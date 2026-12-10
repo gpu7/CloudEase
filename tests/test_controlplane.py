@@ -1649,9 +1649,9 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
 
     trial = page_for()
     assert controlplane._RENEWAL in trial
-    assert controlplane._SALES_TAX in trial
-    assert trial.index(">Subscribe</button>") < trial.index('id="sales-tax"')
-    assert trial.index('id="sales-tax"') < trial.index('id="renewal"')
+    assert "Sales tax may be added where required." not in trial
+    assert 'id="sales-tax"' not in trial
+    assert trial.index(">Subscribe</button>") < trial.index('id="renewal"')
     assert controlplane._AFTER_CANCEL not in trial
 
     store.set_stripe_billing(
@@ -1660,7 +1660,7 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     active = page_for()
     assert controlplane._RENEWAL in active
     assert "Manage billing" in active
-    assert controlplane._SALES_TAX not in active
+    assert "Sales tax may be added where required." not in active
     assert 'id="sales-tax"' not in active
     assert controlplane._AFTER_CANCEL not in active
 
@@ -1669,11 +1669,156 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     )
     canceled = page_for()
     assert controlplane._RENEWAL in canceled
-    assert controlplane._SALES_TAX in canceled
-    assert canceled.index(">Subscribe</button>") < canceled.index('id="sales-tax"')
+    assert "Sales tax may be added where required." not in canceled
+    assert canceled.index(">Subscribe</button>") < canceled.index('id="renewal"')
     assert canceled.index("Manage billing") < canceled.index('id="renewal"')
     assert canceled.index('id="renewal"') < canceled.index('id="after-cancel"')
     assert controlplane._AFTER_CANCEL in canceled
+
+
+def test_delete_account_requires_confirmation_and_a_clear_account(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", "password1", "password1", email="ada@example.com")
+    user_id = _user_id(store, token)
+    assert (
+        store.finish_connection(store.start_connection(user_id), ROLE, EXTERNAL)
+        == "saved"
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="delete-account"' in page
+    assert "Type delete to confirm" in page
+
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        urlencode({"confirm": "delete"}).encode(),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 403
+    assert store.user_for_token(token) is not None
+
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "nope"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.DELETE_CONFIRM in page
+    assert store.user_for_token(token) is not None
+
+    store.add_hosted_site(user_id, "Docs", "upload", "kept", str(tmp_path / "docs"))
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.DELETE_SITES in page
+    assert store.list_hosted_sites(user_id)
+    store.delete_hosted_site(user_id, store.list_hosted_sites(user_id)[0].id)
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_test",
+        subscription_id="sub_test",
+        plan="active",
+    )
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.DELETE_PLAN in page
+    assert "Manage billing" in page
+    assert store.user_for_token(token) is not None
+
+    trial_token = store.register(
+        "cleo", "password1", "password1", email="cleo@example.com"
+    )
+    trial_id = _user_id(store, trial_token)
+    assert (
+        store.finish_connection(store.start_connection(trial_id), ROLE, EXTERNAL)
+        == "saved"
+    )
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, trial_token),
+        _cookie(trial_token),
+        store=store,
+    )
+    assert status == 200
+    assert "Account deleted" in page
+    assert "cleo@example.com" not in page
+    assert "Max-Age=0" in dict(headers)["Set-Cookie"]
+    assert store.user_for_token(trial_token) is None
+    assert store.connection_secrets(trial_id) is None
+    assert store.user_for_token(token) is not None
+
+    busy = _store(tmp_path / "busy")
+    busy_token = busy.register("bea", "password1", "password1")
+    busy_id = _user_id(busy, busy_token)
+    busy.save_hosted_job("job-running", busy_id, 1, "deploy", "running")
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, busy_token),
+        _cookie(busy_token),
+        store=busy,
+    )
+    assert status == 400
+    assert controlplane.DELETE_BUSY in page
+    assert busy.user_for_token(busy_token) is not None
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_test",
+        subscription_id="sub_test",
+        plan="inactive",
+    )
+    assert store.claim_stripe_event("evt_keep")
+    # The busy database replaced the process-wide form key. Sign with this one.
+    csrf = accounts.use_csrf(store.csrf_secret)
+    try:
+        body = _form({"confirm": "delete"}, token)
+    finally:
+        accounts.reset_csrf(csrf)
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        body,
+        _cookie(token),
+        store=store,
+    )
+    assert status == 200
+    assert "Account deleted" in page
+    assert "ada@example.com" not in page
+    assert "Max-Age=0" in dict(headers)["Set-Cookie"]
+    assert store.user_for_token(token) is None
+    assert store.connection_secrets(user_id) is None
+    assert store.stripe_event_seen("evt_keep")
+    assert store.csrf_secret
+    logged = capsys.readouterr().err
+    assert logged.count("CloudEase event=account_deleted") == 2
+    assert "ada@example.com" not in logged
+    assert "cleo@example.com" not in logged
+    assert "ada" not in logged
+    assert "cleo" not in logged
+    assert ROLE not in logged
+    assert EXTERNAL not in logged
 
 
 def test_portal_without_a_customer_explains_that(tmp_path: Path) -> None:
@@ -2860,6 +3005,9 @@ def test_login_and_forgot_are_rate_limited(
         assert status == 400
         assert "Unknown username or password." in page
     assert "event=login_locked" not in capsys.readouterr().err
+    for _attempt in range(accounts.LOGIN_USER_LIMIT - accounts.ATTEMPT_LIMIT):
+        status, page = post("ada", "wrong-password")
+        assert status == 400
     status, page = post("ada", "wrong-password")
     assert status == 429
     assert controlplane.WAIT_MESSAGE in page
@@ -2937,6 +3085,9 @@ def test_login_and_forgot_are_rate_limited(
     assert "CloudEase event=login_locked scope=ip" in logged
     assert "bea" not in logged
     assert "203.0.113.5" not in logged
+    status, page = shared_post("ada", "203.0.113.9")
+    assert status == 400
+    assert "Unknown username or password." in page
     status, page = shared_post("bea", "203.0.113.9")
     assert status == 400
     assert "Unknown username or password." in page
@@ -2961,7 +3112,7 @@ def test_login_and_forgot_are_rate_limited(
     )
     assert status == 303
     assert "Secure" in dict(headers)["Set-Cookie"]
-    for _attempt in range(accounts.ATTEMPT_LIMIT):
+    for _attempt in range(accounts.LOGIN_USER_LIMIT):
         status, page, _headers = controlplane.control_request(
             "POST",
             "/login",
@@ -3425,7 +3576,8 @@ def test_hosted_webhook_logs_a_refund_and_retries_a_failed_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = _store(tmp_path)
-    user_id = _user_id(store, _login(store))
+    token = store.register("ada", "password1", "password1", email="ada@example.com")
+    user_id = _user_id(store, token)
     store.set_stripe_billing(
         user_id,
         customer_id="cus_123",
@@ -3438,7 +3590,14 @@ def test_hosted_webhook_logs_a_refund_and_retries_a_failed_apply(
         {
             "id": "evt_hosted_refund",
             "type": "charge.refunded",
-            "data": {"object": {"id": charge, "customer": "cus_123", "amount": 4242}},
+            "data": {
+                "object": {
+                    "id": charge,
+                    "customer": "cus_123",
+                    "amount": 4242,
+                    "amount_refunded": 700,
+                }
+            },
         }
     )
     status, body, _headers = controlplane.control_request(
@@ -3452,8 +3611,42 @@ def test_hosted_webhook_logs_a_refund_and_retries_a_failed_apply(
     assert body == "ok"
     logged = capsys.readouterr().err
     assert "CloudEase event=stripe_refund type=charge.refunded" in logged
+    assert "email=ada@example.com" in logged
+    assert "amount_cents=700" in logged
     assert charge not in logged
     assert "4242" not in logged
+    assert "cus_123" not in logged
+    assert store.plan_for(user_id).status == "active"
+    dispute = "dp_hosted_secret"
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_dispute",
+            "type": "charge.dispute.created",
+            "data": {
+                "object": {
+                    "id": dispute,
+                    "charge": charge,
+                    "customer": "cus_123",
+                    "amount": 700,
+                }
+            },
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    logged = capsys.readouterr().err
+    assert "CloudEase event=stripe_dispute type=charge.dispute.created" in logged
+    assert "email=ada@example.com" in logged
+    assert "amount_cents=700" in logged
+    assert charge not in logged
+    assert dispute not in logged
     assert "cus_123" not in logged
     assert store.plan_for(user_id).status == "active"
     payload, signature = _signed_event(
