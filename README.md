@@ -255,6 +255,8 @@ controlplane/configure-cloudflare.sh
 
 The script installs the Worker dependencies, runs `npx wrangler deploy` from `controlplane/`, and uploads the AWS key, the deployer role ARN, the state bucket, and the `*.workers.dev` origin as Worker secrets. It does not print the access key. The `*.workers.dev` name needs no DNS record.
 
+Hosted pages send a Content Security Policy. `form-action` includes `'self'` so login, register, and the other same-origin forms can post. It also includes `https://cloudease.us` because those posts redirect there, and `https://checkout.stripe.com` for Subscribe. Chrome and Safari check that redirect and report the form URL.
+
 The image builds from the repository root because it needs `deploy.py` and the IAM templates. You can build it by hand with:
 
 ```bash

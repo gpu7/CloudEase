@@ -356,12 +356,14 @@ def refresh_source(folder: Path, url: str) -> None:
 _HSTS = "max-age=31536000; includeSubDomains"
 _NOSNIFF = "nosniff"
 _REFERRER = "strict-origin-when-cross-origin"
-# Chrome and Safari also apply form-action to the 303 after a POST, then
-# name the form URL in the console. Subscribe redirects to Checkout.
+# 'self' lets login, register, and the other same-origin forms post.
+# Chrome and Safari also apply form-action to the 303 and then name the
+# form URL in the console. Login, register, and logout redirect to
+# https://cloudease.us. Subscribe redirects to Checkout.
 _CSP = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; "
     "script-src 'self'; "
-    "form-action 'self' https://checkout.stripe.com; "
+    "form-action 'self' https://cloudease.us https://checkout.stripe.com; "
     "base-uri 'self'; frame-ancestors 'none'"
 )
 # GET-shaped pages. HEAD replays these as GET and drops the body.
