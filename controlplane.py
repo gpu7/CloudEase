@@ -35,6 +35,7 @@ import deploy
 from accounts import (
     CSRF_EXPIRED,
     INACTIVE_MESSAGE,
+    LOGIN_USER_LIMIT,
     PLAN_OVERRIDE_DENIED,
     AccountError,
     AccountStore,
@@ -75,7 +76,10 @@ VERIFY_BAD = "That verification link is invalid or expired."
 VERIFY_MESSAGE = "Verify your email before you deploy."
 VERIFY_RESENT = "We sent another verification email."
 LOGIN_MAIL_NOTE = "Didn't get the email? Check spam or request again."
-_SALES_TAX = "Sales tax may be added where required."
+DELETE_SITES = "Destroy your sites before deleting the account."
+DELETE_PLAN = "Cancel the subscription in Manage billing before deleting the account."
+DELETE_BUSY = "Wait until the current deploy or destroy finishes."
+DELETE_CONFIRM = "Type delete to confirm."
 _MAIL_HEADER = "X-CloudEase-Mail"
 _GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
 _BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -475,6 +479,8 @@ def _control_request(
         return _logout(method, body, received, store)
     if route == "/disconnect":
         return _disconnect(method, body, received, store)
+    if route == "/account/delete":
+        return _delete_account(method, body, received, store)
     if route == "/plan":
         return _plan(method, body, received, store)
     if route == "/billing/checkout":
@@ -765,9 +771,14 @@ def _over_limit(store: AccountStore, buckets: list[tuple[str, str]]) -> bool:
 def _login_lock_scope(
     store: AccountStore, buckets: list[tuple[str, str]]
 ) -> str | None:
-    """Name the first full bucket. IP is listed before the username."""
+    """Name the first full bucket. IP is listed before the username.
+
+    The username bucket uses a higher limit so a few failures cannot lock
+    the account from every address.
+    """
     for bucket, key in buckets:
-        if store.attempts_limited(bucket, key):
+        limit = LOGIN_USER_LIMIT if bucket == "login-user" else None
+        if store.attempts_limited(bucket, key, limit=limit):
             return "ip" if bucket == "login-ip" else "username"
     return None
 
@@ -1114,6 +1125,96 @@ def _disconnect(
         return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
     store.disconnect_aws(user_id)
     return _redirect("/")
+
+
+def _account_deleted_page() -> str:
+    return _page(
+        "Account deleted",
+        """
+<main class="wrap">
+<h1>Account deleted</h1>
+<p>Your login and saved connection are gone.</p>
+<p><a href="/register">Create an account</a></p>
+</main>
+""",
+    )
+
+
+def _remove_account_files(store: AccountStore, user_id: int) -> None:
+    """Remove saved site folders for this account. Skip paths outside sites/."""
+    base = os.path.realpath(sites_root_for(store))
+    for site in store.list_hosted_sites(user_id):
+        if not site.folder:
+            continue
+        target = os.path.realpath(site.folder)
+        if not target.startswith(base + os.sep):
+            continue
+        shutil.rmtree(target, ignore_errors=True)
+        parent = os.path.dirname(target)
+        if (
+            parent.startswith(base + os.sep)
+            and os.path.isdir(parent)
+            and not os.listdir(parent)
+        ):
+            os.rmdir(parent)
+
+
+def _delete_block(store: AccountStore, user_id: int) -> str:
+    """Why deletion must wait. Empty when the account can be deleted."""
+    if store.list_hosted_sites(user_id):
+        return DELETE_SITES
+    plan = store.plan_for(user_id)
+    _customer, subscription = store.stripe_ids(user_id)
+    if plan.status == "active" or (subscription and plan.status != "inactive"):
+        return DELETE_PLAN
+    with _jobs_lock:
+        busy = user_id in _running or user_id in _waiting
+    if busy or any(job.user_id == user_id for job in store.unfinished_hosted_jobs()):
+        return DELETE_BUSY
+    return ""
+
+
+def _log_email(address: str) -> str:
+    text = address.strip()
+    if not text or any(character.isspace() for character in text) or "@" not in text:
+        return ""
+    return text
+
+
+def _delete_account(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    """Delete the login after the customer types delete. No Stripe or AWS call."""
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if fields.get("confirm", "") != "delete":
+        return _dashboard(400, store, user_id, username, token, DELETE_CONFIRM)
+    reason = _delete_block(store, user_id)
+    if reason:
+        return _dashboard(400, store, user_id, username, token, reason)
+    _remove_account_files(store, user_id)
+    try:
+        removed = store.delete_account(user_id)
+    except AccountError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    store.clear_attempts("login-user", _limit_key(removed))
+    print("CloudEase event=account_deleted", file=sys.stderr, flush=True)
+    return _html(
+        200,
+        _account_deleted_page(),
+        [("Set-Cookie", clear_cookie_header(secure=True))],
+    )
 
 
 def _plan(
@@ -2203,11 +2304,17 @@ def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
     notice = billing.event_notice(event)
     if notice is not None:
         token, kind = notice
-        print(
-            f"CloudEase event={token} type={kind}",
-            file=sys.stderr,
-            flush=True,
-        )
+        parts = [f"CloudEase event={token} type={kind}"]
+        customer = billing.event_customer_id(event)
+        owner = store.user_for_stripe_customer(customer) if customer else None
+        if owner is not None:
+            email = _log_email(store.email_for(owner))
+            if email:
+                parts.append(f"email={email}")
+        amount = billing.event_amount_cents(event)
+        if amount is not None:
+            parts.append(f"amount_cents={amount}")
+        print(" ".join(parts), file=sys.stderr, flush=True)
     change = billing.change_from_event(event)
     if change is not None:
         user_id = _user_for_billing_change(store, change)
@@ -2639,6 +2746,7 @@ def _dashboard_page(
 {_billing_html(store, user_id, token)}
 {_connect_html(store, user_id, token)}
 </section>
+{_delete_account_card(token)}
 <section class="card">
 <h2>New site</h2>
 {_deploy_form(token)}
@@ -2666,6 +2774,22 @@ _RENEWAL = (
 _AFTER_CANCEL = (
     "Your sites still run and AWS still bills you. Destroy sites to stop AWS charges."
 )
+
+
+def _delete_account_card(token: str) -> str:
+    return f"""<section class="card" id="delete-account">
+<h2>Delete account</h2>
+<p>This removes your login, the saved AWS connection, and any saved upload copy.
+It does not destroy AWS resources.
+Destroy each site and cancel the subscription first.</p>
+<form method="post" action="/account/delete">
+{csrf_input(token)}
+<p><label>Type delete to confirm
+<input name="confirm" autocomplete="off"></label></p>
+<p><button type="submit">Delete account</button></p>
+</form>
+</section>
+"""
 
 
 def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
@@ -2698,7 +2822,6 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
             f"""<form method="post" action="/billing/checkout">
 {csrf_input(token)}
 <p>{badge}<button class="primary" type="submit">Subscribe</button></p>
-<p id="sales-tax">{html.escape(_SALES_TAX)}</p>
 </form>"""
         )
         if plan.stripe_customer_id:

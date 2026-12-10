@@ -184,6 +184,7 @@ def test_checkout_redirects_to_stripe(
     assert body["line_items[0][price_data][product_data][name]"] == "CloudEase"
     assert body["custom_text[submit][message]"] == billing.CHECKOUT_SUBMIT_MESSAGE
     assert "consent_collection" not in body
+    assert "automatic_tax" not in body
     assert "line_items[0][price]" not in body
     assert "customer_email" not in body
     assert "customer" not in body

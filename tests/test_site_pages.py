@@ -150,7 +150,7 @@ def test_legal_pages_state_renewal_retention_and_rights() -> None:
         "$7 a month through Stripe and renews monthly until you cancel."
     ) in pricing
     assert pricing.index(">Subscribe</a>") < pricing.index(renewal)
-    assert "Sales tax may be added where required." in pricing
+    assert "Sales tax may be added where required." not in pricing
     assert "does not refund the current period" in pricing
     assert "AWS keeps billing you" in pricing
     assert "Sales tax may be added where required." not in faq
@@ -181,7 +181,12 @@ def test_legal_pages_state_renewal_retention_and_rights() -> None:
     assert "Cloudflare hosts this website" in privacy
     assert "contact@cloudease.us" in privacy
     assert "Amazon S3 stores a backup" in privacy
-    assert "30 days after it is deleted" in privacy
+    assert "Delete account removes them immediately." in privacy
+    assert "30 days after it is deleted" not in privacy
+    assert "Type delete to confirm." in privacy
+    assert "Type delete to confirm." in terms
+    assert "There is no delete button" not in privacy
+    assert "There is no delete button" not in terms
     assert (
         "Old versions of the control-plane backup are removed after 30 days." in privacy
     )
