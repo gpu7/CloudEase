@@ -2034,13 +2034,14 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     store = _store(tmp_path)
     links = (
         'href="https://cloudease.us/"',
-        'href="https://cloudease.us/pricing"',
-        'href="https://cloudease.us/contacts"',
+        'href="https://cloudease.us/pricing/"',
+        'href="https://cloudease.us/contacts/"',
     )
     footer = (
         'class="site-footer"',
-        'href="https://cloudease.us/privacy"',
-        'href="https://cloudease.us/terms"',
+        'href="https://cloudease.us/privacy/"',
+        'href="https://cloudease.us/terms/"',
+        'href="https://cloudease.us/faq/"',
     )
     brand = '<a class="brand" href="https://cloudease.us/">CloudEase</a>'
     status, login, _headers = controlplane.control_request(
@@ -2054,8 +2055,9 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert "Operated by Richard Casey." in login
     assert 'href="mailto:richardcaseyhpc@protonmail.com"' in login
     assert 'class="auth"' in login
-    assert "<h1>Log in</h1>" in login
-    assert 'href="https://cloudease.us/faq"' in login
+    assert "<h1>Sign in to CloudEase</h1>" in login
+    assert controlplane.LOGIN_MAIL_NOTE not in login
+    assert 'href="https://cloudease.us/faq/"' in login
     assert "Questions? See the" in login
     assert "cloudease.us" not in accounts.login_page()
     assert "Questions? See the" not in accounts.login_page()
@@ -2069,7 +2071,8 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert all(link in register for link in footer)
     assert "Operated by Richard Casey." in register
     assert 'class="auth"' in register
-    assert 'href="https://cloudease.us/faq"' in register
+    assert "<h1>Create your CloudEase account</h1>" in register
+    assert 'href="https://cloudease.us/faq/"' in register
 
     status, landing, _headers = controlplane.control_request(
         "GET", "/", b"", {}, store=store
@@ -4089,8 +4092,9 @@ def test_email_verification_blocks_reset_and_deploy(
         "GET", "/login", b"", {}, store=store
     )
     assert status == 200
-    assert controlplane.LOGIN_MAIL_NOTE in login
+    assert controlplane.LOGIN_MAIL_NOTE not in login
     assert controlplane.LOGIN_MAIL_NOTE not in accounts.login_page()
+    assert controlplane.LOGIN_MAIL_NOTE in controlplane._hosted_login(mail_note=True)
 
     status, forgot, headers = controlplane.control_request(
         "POST",

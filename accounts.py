@@ -1653,11 +1653,11 @@ def login_page(message: str = "", username: str = "") -> str:
     note = f"<p>{html.escape(message)}</p>" if message else ""
     value = html.escape(username, quote=True)
     return _page(
-        "Log in",
+        "Sign in to CloudEase",
         f"""{note}
 <main class="auth">
 <section class="card">
-<h1>Log in</h1>
+<h1>Sign in to CloudEase</h1>
 <form method="post" action="/login">
 {csrf_input()}
 <p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
@@ -1676,11 +1676,11 @@ def register_page(message: str = "", username: str = "", email: str = "") -> str
     value = html.escape(username, quote=True)
     address = html.escape(email, quote=True)
     return _page(
-        "Register",
+        "Create your CloudEase account",
         f"""{note}
 <main class="auth">
 <section class="card">
-<h1>Create your account</h1>
+<h1>Create your CloudEase account</h1>
 <p>A new account includes a {TRIAL_DAYS}-day free trial.</p>
 <form method="post" action="/register">
 {csrf_input()}
@@ -1688,7 +1688,7 @@ def register_page(message: str = "", username: str = "", email: str = "") -> str
 <p><label>Email <input type="email" name="email" value="{address}" autocomplete="email"></label></p>
 <p><label>Password <input type="password" name="password" autocomplete="new-password"></label></p>
 <p><label>Repeat password <input type="password" name="confirm" autocomplete="new-password"></label></p>
-<p>By registering you agree to the <a href="https://cloudease.us/terms">Terms</a> and <a href="https://cloudease.us/privacy">Privacy</a>.</p>
+<p>By registering you agree to the <a href="https://cloudease.us/terms/">Terms</a> and <a href="https://cloudease.us/privacy/">Privacy</a>.</p>
 <p><button type="submit">Register</button></p>
 </form>
 <p><a href="/login">Log in</a></p>

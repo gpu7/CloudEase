@@ -110,12 +110,12 @@ def test_register_stores_an_email_and_still_allows_a_blank_one(
     )
     assert status == 400
     assert _message(page) == "Enter an email address."
-    assert "<h1>Create your account</h1>" in page
+    assert "<h1>Create your CloudEase account</h1>" in page
     assert "7-day free trial" in page
     assert 'autocomplete="email"' in page
     assert 'autocomplete="new-password"' in page
-    assert 'href="https://cloudease.us/terms"' in page
-    assert 'href="https://cloudease.us/privacy"' in page
+    assert 'href="https://cloudease.us/terms/"' in page
+    assert 'href="https://cloudease.us/privacy/"' in page
     assert "By registering you agree to the" in page
     login = accounts.login_page()
     assert 'autocomplete="username"' in login
@@ -771,7 +771,7 @@ def test_http_register_and_logout(tmp_path: Path) -> None:
         assert status == 200
         assert 'action="/register"' in page
         assert "placeholder" not in page
-        assert "<h1>Create your account</h1>" in page
+        assert "<h1>Create your CloudEase account</h1>" in page
         assert 'autocomplete="username"' in page
         assert 'autocomplete="current-password"' not in page
         assert 'autocomplete="off"' not in page
