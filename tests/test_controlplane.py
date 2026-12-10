@@ -1596,7 +1596,8 @@ def test_active_plan_shows_manage_billing(tmp_path: Path) -> None:
     )
     assert status == 200
     assert ">Subscribe</button>" in page
-    assert "Manage billing" not in page
+    assert 'href="/billing/portal"' not in page
+    assert ">Manage billing</button>" not in page
 
     store.set_plan(user_id, "active")
     status, page, _headers = controlplane.control_request(
@@ -1619,6 +1620,41 @@ def test_active_plan_shows_manage_billing(tmp_path: Path) -> None:
     assert ">Subscribe</button>" not in page
     assert '<a class="primary" href="/billing/portal">Manage billing</a>' in page
     assert "not configured yet" not in page
+
+
+def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+
+    def page_for() -> str:
+        status, page, _headers = controlplane.control_request(
+            "GET", "/", b"", _cookie(token), store=store
+        )
+        assert status == 200
+        return page
+
+    trial = page_for()
+    assert controlplane._RENEWAL in trial
+    assert trial.index(">Subscribe</button>") < trial.index('id="renewal"')
+    assert controlplane._AFTER_CANCEL not in trial
+
+    store.set_stripe_billing(
+        user_id, customer_id="cus_test", subscription_id="", plan="active"
+    )
+    active = page_for()
+    assert controlplane._RENEWAL in active
+    assert "Manage billing" in active
+    assert controlplane._AFTER_CANCEL not in active
+
+    store.set_stripe_billing(
+        user_id, customer_id="cus_test", subscription_id="", plan="inactive"
+    )
+    canceled = page_for()
+    assert controlplane._RENEWAL in canceled
+    assert canceled.index("Manage billing") < canceled.index('id="renewal"')
+    assert canceled.index('id="renewal"') < canceled.index('id="after-cancel"')
+    assert controlplane._AFTER_CANCEL in canceled
 
 
 def test_portal_without_a_customer_explains_that(tmp_path: Path) -> None:
