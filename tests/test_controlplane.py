@@ -19,6 +19,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 import accounts
 import billing
 import controlplane
+import controlstate
 import deploy
 
 ROLE = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
@@ -2761,6 +2762,8 @@ def _security(headers: list[tuple[str, str]]) -> None:
     found = dict(headers)
     assert found["Strict-Transport-Security"] == controlplane._HSTS
     assert found["Content-Security-Policy"] == controlplane._CSP
+    assert found["X-Content-Type-Options"] == controlplane._NOSNIFF
+    assert found["Referrer-Policy"] == controlplane._REFERRER
 
 
 def _clear_jobs() -> None:
@@ -2830,6 +2833,8 @@ def test_hosted_responses_send_security_headers(
     local = {name for name, _value in headers}
     assert "Strict-Transport-Security" not in local
     assert "Content-Security-Policy" not in local
+    assert "X-Content-Type-Options" not in local
+    assert "Referrer-Policy" not in local
 
 
 def test_login_and_forgot_are_rate_limited(
@@ -3547,6 +3552,7 @@ def test_startup_logs_how_many_connections_were_sealed(
     monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(database))
     monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
     monkeypatch.delenv("CLOUDEASE_STRIPE_LIVE", raising=False)
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
     store = accounts.AccountStore(database)
     session = store.register("ada", "password1", "password1")
     found = store.user_for_token(session)
@@ -3583,6 +3589,7 @@ def test_missing_data_key_still_starts_outside_live_mode(
 ) -> None:
     monkeypatch.delenv("CLOUDEASE_STRIPE_LIVE", raising=False)
     monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
     monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(tmp_path / "control.sqlite"))
     monkeypatch.setattr(controlplane, "resume_hosted_jobs", lambda _store: None)
 
@@ -3698,14 +3705,26 @@ def _mail_token(payload: dict[str, str]) -> str:
     return payload["text"].split("token=", 1)[1].split()[0]
 
 
-def test_health_needs_no_login(tmp_path: Path) -> None:
+def test_health_needs_no_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
     store = _store(tmp_path)
     status, body, headers = controlplane.control_request(
         "GET", "/health", b"", {}, store=store
     )
     assert status == 200
-    assert body == '{"status":"ok"}'
+    assert body == '{"status":"ok","database_ok":true,"backup_age_seconds":null}'
     assert dict(headers)["Content-Type"].startswith("application/json")
+    assert "Set-Cookie" not in dict(headers)
+    _security(headers)
+
+    home, _page, _home_headers = controlplane.control_request(
+        "GET", "/", b"", {}, store=store
+    )
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/", b"", {}, store=store
+    )
+    assert status == home
+    assert body == ""
     assert "Set-Cookie" not in dict(headers)
 
     status, body, headers = controlplane.control_request(
@@ -3720,6 +3739,10 @@ def test_health_needs_no_login(tmp_path: Path) -> None:
         "POST", "/health", b"", {}, store=store
     )
     assert status == 404
+    status, _page, _headers = controlplane.control_request(
+        "HEAD", "/stripe/webhook", b"", {}, store=store
+    )
+    assert status == 404
 
     server = controlplane.make_server(store, "127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -3731,17 +3754,93 @@ def test_health_needs_no_login(tmp_path: Path) -> None:
         response = connection.getresponse()
         assert response.status == 200
         assert response.read() == b""
+        assert response.getheader("Content-Length") == "0"
         connection.close()
         other = http.client.HTTPConnection(host, port, timeout=5)
         other.request("HEAD", "/login")
-        denied = other.getresponse()
-        assert denied.status == 501
-        denied.read()
+        login = other.getresponse()
+        assert login.status == 200
+        assert login.read() == b""
+        assert login.getheader("Content-Length") == "0"
         other.close()
+        missing = http.client.HTTPConnection(host, port, timeout=5)
+        missing.request("HEAD", "/no-such")
+        gone = missing.getresponse()
+        assert gone.status == 404
+        assert gone.read() == b""
+        missing.close()
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_health_reports_a_stale_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    monkeypatch.setattr(controlstate.time, "time", lambda: 1_000_000.0)
+    store = _store(tmp_path)
+    stamp = controlstate.backup_stamp(store.path)
+
+    stamp.write_text(f"{1_000_000 - 30}\n", encoding="utf-8")
+    status, body, headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 200
+    assert json.loads(body) == {
+        "status": "ok",
+        "database_ok": True,
+        "backup_age_seconds": 30,
+    }
+    assert "Set-Cookie" not in dict(headers)
+    assert STATE_BUCKET not in body
+
+    status, body, _headers = controlplane.control_request(
+        "HEAD", "/health", b"", {}, store=store
+    )
+    assert status == 200
+    assert body == ""
+
+    stamp.write_text(f"{1_000_000 - 600}\n", encoding="utf-8")
+    status, body, _headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    assert json.loads(body) == {
+        "status": "degraded",
+        "database_ok": True,
+        "backup_age_seconds": 600,
+        "reason": "backup stale",
+    }
+    status, body, _headers = controlplane.control_request(
+        "HEAD", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    assert body == ""
+
+    stamp.unlink()
+    status, body, _headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    assert json.loads(body) == {
+        "status": "degraded",
+        "database_ok": True,
+        "backup_age_seconds": None,
+        "reason": "backup missing",
+    }
+
+    monkeypatch.setattr(store, "database_ok", lambda: False)
+    stamp.write_text(f"{1_000_000 - 30}\n", encoding="utf-8")
+    status, body, _headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    payload = json.loads(body)
+    assert payload["database_ok"] is False
+    assert payload["status"] == "degraded"
+    assert payload["reason"] == "database"
 
 
 def test_email_verification_blocks_reset_and_deploy(

@@ -480,6 +480,15 @@ class AccountStore:
         finally:
             conn.close()
 
+    def database_ok(self) -> bool:
+        """True when a read of users succeeds. An empty table is fine."""
+        try:
+            with self._connect() as conn:
+                conn.execute("SELECT 1 FROM users LIMIT 1")
+        except sqlite3.Error:
+            return False
+        return True
+
     def register(
         self, username: str, password: str, confirm: str, email: str = ""
     ) -> str:

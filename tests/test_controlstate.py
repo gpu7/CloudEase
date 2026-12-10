@@ -48,8 +48,12 @@ class _Store:
         self.objects.pop((Bucket, Key), None)
 
 
-def test_sync_is_off_without_a_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sync_is_off_without_a_bucket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
+    database = tmp_path / "control.sqlite"
+    monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(database))
 
     def boom(*_args, **_kwargs):
         raise AssertionError("s3")
@@ -57,6 +61,7 @@ def test_sync_is_off_without_a_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(controlstate, "_client", boom)
     assert controlstate.backup(force=True) is False
     assert controlstate.restore() is False
+    assert not controlstate.backup_stamp(database).exists()
 
 
 def test_backup_and_restore_round_trip(
@@ -77,9 +82,15 @@ def test_backup_and_restore_round_trip(
     gone.write_text("gone", encoding="utf-8")
 
     store = _Store()
+    assert not controlstate.backup_stamp(database).exists()
     assert controlstate.backup(store, force=True) is True
+    stamp = controlstate.backup_stamp(database)
+    assert stamp.is_file()
+    assert stamp.stat().st_mode & 0o777 == 0o600
+    assert int(stamp.read_text(encoding="utf-8").strip()) > 0
     gone.unlink()
     assert controlstate.backup(store, force=True) is True
+    recorded = stamp.read_text(encoding="utf-8")
     database.unlink()
     site.unlink()
     assert controlstate.restore(store) is True
@@ -91,6 +102,7 @@ def test_backup_and_restore_round_trip(
     assert site.read_text(encoding="utf-8") == "hello"
     assert not gone.exists()
     assert (database.parent / ".state-ready").is_file()
+    assert stamp.read_text(encoding="utf-8") == recorded
     assert store.uploads
     assert {key for key, _extra in store.uploads} >= {
         "control.sqlite",

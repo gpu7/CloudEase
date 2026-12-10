@@ -53,7 +53,7 @@
 <h2>Who else handles this data</h2>
 <p>Stripe processes the subscription payment. Cloudflare hosts this website and the control plane, and sends mail from contact@cloudease.us. Proton Mail receives contact form and support messages. Cloudflare Turnstile provides spam protection on the contact form and may set its own cookie. Amazon S3 stores a backup of the control-plane account database and the saved upload copies. That backup is not the site bucket in the AWS account you connect.</p>
 <h2>How long we keep it</h2>
-<p>We keep the account, the AWS connection, and the saved upload copy while the account is active and for 30 days after it is deleted. We keep logs for 90 days. Destroy removes the bucket, the distribution, and the other resources in your AWS account. It also removes that site's saved upload copy from CloudEase. AWS may keep its own logs and bills.</p>
+<p>We keep the account, the AWS connection, and the saved upload copy while the account is active and for 30 days after it is deleted. Old versions of the control-plane backup are removed after 30 days. The current backup is kept. We keep logs for 90 days. Destroy removes the bucket, the distribution, and the other resources in your AWS account. It also removes that site's saved upload copy from CloudEase. AWS may keep its own logs and bills.</p>
 <h2>Cookies</h2>
 <p>The control plane sets a session cookie named cloudease so you stay signed in. It is not used for advertising. cloudease.us sets a cookie named cloudease_nav so the header can show Dashboard. That cookie is not your session. Cloudflare Turnstile may set its own cookie on the contact form.</p>
 <h2>Children</h2>

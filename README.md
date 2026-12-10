@@ -337,7 +337,10 @@ The default `pytest` run does not need Cloudflare, AWS, Stripe, or git credentia
 
 The public pages live in `site/`. They are static HTML and CSS, plus `site/form.js` and a Pages Function at `site/functions/api/contact.js`. There is no build step. Cloudflare Pages project `cloudease` serves that directory at <https://cloudease.us>. Privacy is at `/privacy` and terms are at `/terms`. Every page links to them, and to Contact, in the footer. Unknown paths use `site/404.html`.
 
-`www.cloudease.us` does not resolve yet. Set a CNAME for `www` to `cloudease-4gs.pages.dev`, then add `www.cloudease.us` as a custom domain on the `cloudease` Pages project. That DNS change is made in the zone, not by this repository.
+`www.cloudease.us` answers through Cloudflare and currently returns HTTP 522. The hostname is proxied, and it is not a CNAME to `cloudease-4gs.pages.dev`, so a Pages Function never runs. Two dashboard steps clear that. This repository does not apply either one.
+
+1. In the `cloudease.us` zone, open Rules, then Redirect Rules, then Create rule. Match hostname `www.cloudease.us`. Dynamic redirect to `concat("https://cloudease.us", http.request.uri.path)`, preserve the query string, status 301. That rule runs at the edge and does not need the origin.
+2. On the Pages project `cloudease`, open Custom domains and add `www.cloudease.us`. Once Pages serves the hostname, the Function 301s `www` to `https://cloudease.us` and keeps the path and query. A CNAME from `www` to `cloudease-4gs.pages.dev` is the DNS record that reaches Pages.
 
 The support form posts to `/api/contact`. That Pages Function checks the honeypot, Cloudflare Turnstile, and the fields, then calls the private Worker `cloudease-mail`. The Worker sends through Cloudflare Email Routing from `contact@cloudease.us` and only to `richardcaseyhpc@protonmail.com`. Pages cannot hold a `send_email` binding, so the `EMAIL` binding lives in `mail/wrangler.jsonc`. The Worker source is outside `site/` so a Pages upload does not publish it. The Turnstile secret is the Pages secret `TURNSTILE_SECRET`. Do not commit it.
 

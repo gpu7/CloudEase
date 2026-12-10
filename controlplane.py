@@ -30,6 +30,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 import billing
+import controlstate
 import deploy
 from accounts import (
     CSRF_EXPIRED,
@@ -349,6 +350,8 @@ def refresh_source(folder: Path, url: str) -> None:
 
 
 _HSTS = "max-age=31536000; includeSubDomains"
+_NOSNIFF = "nosniff"
+_REFERRER = "strict-origin-when-cross-origin"
 # Chrome and Safari also apply form-action to the 303 after a POST, then
 # name the form URL in the console. Subscribe redirects to Checkout.
 _CSP = (
@@ -357,18 +360,50 @@ _CSP = (
     "form-action 'self' https://checkout.stripe.com; "
     "base-uri 'self'; frame-ancestors 'none'"
 )
+# GET-shaped pages. HEAD replays these as GET and drops the body.
+# Routes that write or call Stripe stay on their real method.
+_HEAD_ROUTES = frozenset(
+    {
+        "/",
+        "/billing/cancel",
+        "/forgot",
+        "/health",
+        "/login",
+        "/plan",
+        "/register",
+        "/reset",
+        "/stay",
+        "/upload.js",
+        "/verify",
+    }
+)
+
+
+def _request_route(path: str) -> str:
+    target = path.split("?", 1)[0]
+    if len(target) > 1:
+        target = target.rstrip("/")
+    return target or "/"
+
+
+def _allows_head(route: str) -> bool:
+    return route in _HEAD_ROUTES or route.startswith("/jobs/")
 
 
 def _with_security(
     headers: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Add HSTS and CSP to one hosted response. Local UI does not call this."""
+    """Add browser headers to one hosted response. Local UI does not call this."""
     present = {name.lower() for name, _value in headers}
     extra: list[tuple[str, str]] = []
     if "strict-transport-security" not in present:
         extra.append(("Strict-Transport-Security", _HSTS))
     if "content-security-policy" not in present:
         extra.append(("Content-Security-Policy", _CSP))
+    if "x-content-type-options" not in present:
+        extra.append(("X-Content-Type-Options", _NOSNIFF))
+    if "referrer-policy" not in present:
+        extra.append(("Referrer-Policy", _REFERRER))
     return [*headers, *extra]
 
 
@@ -382,12 +417,18 @@ def control_request(
 ) -> tuple[int, str, list[tuple[str, str]]]:
     """Handle one hosted request. Tests call this instead of opening a socket."""
     csrf_token = use_csrf(store.csrf_secret)
+    served = method
+    route = _request_route(path)
+    if method == "HEAD" and _allows_head(route):
+        method = "GET"
     try:
         status, response, response_headers = _control_request(
             method, path, body, headers, store=store
         )
     finally:
         reset_csrf(csrf_token)
+    if served == "HEAD" and _allows_head(route):
+        response = ""
     secured = _with_security(response_headers)
     if _container_busy():
         names = {name.lower() for name, _value in secured}
@@ -405,12 +446,9 @@ def _control_request(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     received = headers or {}
-    target = path.split("?", 1)[0]
-    if len(target) > 1:
-        target = target.rstrip("/")
-    route = target or "/"
+    route = _request_route(path)
     if route == "/health":
-        return _health(method)
+        return _health(method, store)
     if route == "/upload.js":
         return _upload_js(method)
     if route == "/connect/callback":
@@ -492,13 +530,7 @@ def make_server(
             self._handle("GET", b"")
 
         def do_HEAD(self) -> None:
-            target = self.path.split("?", 1)[0]
-            if len(target) > 1:
-                target = target.rstrip("/")
-            if (target or "/") == "/health":
-                self._handle("HEAD", b"")
-                return
-            self.send_error(501)
+            self._handle("HEAD", b"")
 
         def do_POST(self) -> None:
             try:
@@ -527,13 +559,15 @@ def make_server(
             body: str,
             headers: list[tuple[str, str]],
         ) -> None:
-            data = body.encode()
+            head = self.command == "HEAD"
+            data = b"" if head else body.encode()
             self.send_response(status)
             for key, value in headers:
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if not head:
+                self.wfile.write(data)
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -561,6 +595,9 @@ def main() -> None:
             flush=True,
         )
     resume_hosted_jobs(store)
+    # The first backup lands one watch interval after start, so /health stays
+    # degraded until that upload succeeds.
+    _start_state_watch()
     server = make_server(store, host, port)
     print(f"CloudEase control plane at http://{host}:{port}", flush=True)
     server.serve_forever()
@@ -613,12 +650,45 @@ def _register(
     return _redirect(_nav_handoff(True), set_cookie_header(token, secure=True), mail)
 
 
-def _health(method: str) -> tuple[int, str, list[tuple[str, str]]]:
-    if method == "GET":
-        return _json(200, {"status": "ok"})
-    if method == "HEAD":
-        return 200, "", [("Content-Type", "application/json; charset=utf-8")]
-    return _missing()
+_state_watch_started = False
+_state_watch_lock = threading.Lock()
+
+
+def _start_state_watch() -> None:
+    """Start the backup loop once, and only when a state bucket is configured."""
+    global _state_watch_started
+    if not controlstate.bucket_name():
+        return
+    with _state_watch_lock:
+        if _state_watch_started:
+            return
+        threading.Thread(
+            target=controlstate.watch,
+            name="cloudease-state",
+            daemon=True,
+        ).start()
+        _state_watch_started = True
+
+
+def _health(method: str, store: AccountStore) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    database_ok = store.database_ok()
+    age, backup_problem = controlstate.backup_report(store.path)
+    problems: list[str] = []
+    if not database_ok:
+        problems.append("database")
+    if backup_problem:
+        problems.append(backup_problem)
+    payload: dict[str, object] = {
+        "status": "degraded" if problems else "ok",
+        "database_ok": database_ok,
+        "backup_age_seconds": age,
+    }
+    if problems:
+        payload["reason"] = "; ".join(problems)
+        return _json(503, payload)
+    return _json(200, payload)
 
 
 def _upload_js(method: str) -> tuple[int, str, list[tuple[str, str]]]:

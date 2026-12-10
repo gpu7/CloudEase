@@ -14,12 +14,22 @@ test("the old Pages host redirects and keeps the path", () => {
   );
 });
 
+test("www redirects to the apex and keeps the path", () => {
+  assert.equal(
+    canonicalRedirect("https://www.cloudease.us/"),
+    "https://cloudease.us/",
+  );
+  assert.equal(
+    canonicalRedirect("https://www.cloudease.us/pricing?x=1"),
+    "https://cloudease.us/pricing?x=1",
+  );
+});
+
 test("the live site and preview hosts stay put", () => {
   assert.equal(canonicalRedirect("https://cloudease.us/"), null);
   assert.equal(
     canonicalRedirect("https://7335990b.cloudease-4gs.pages.dev/pricing"),
     null,
   );
-  assert.equal(canonicalRedirect("https://www.cloudease.us/"), null);
   assert.equal(canonicalRedirect("not a url"), null);
 });
