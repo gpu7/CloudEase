@@ -707,16 +707,19 @@ def _upload_js(method: str) -> tuple[int, str, list[tuple[str, str]]]:
     )
 
 
-_FAQ = '<p>Questions? See the <a href="https://cloudease.us/faq">FAQ</a>.</p>'
+_FAQ = '<p>Questions? See the <a href="https://cloudease.us/faq/">FAQ</a>.</p>'
 
 
-def _hosted_login(message: str = "", username: str = "") -> str:
+def _hosted_login(
+    message: str = "", username: str = "", *, mail_note: bool = False
+) -> str:
+    """Hosted login page. The spam note is only for a response that sent mail."""
     page = login_page(message, username)
-    extra = (
-        '<p><a href="/forgot">Forgot password</a></p>\n'
-        f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>\n"
-        f"{_FAQ}"
-    )
+    parts = ['<p><a href="/forgot">Forgot password</a></p>']
+    if mail_note:
+        parts.append(f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>")
+    parts.append(_FAQ)
+    extra = "\n".join(parts)
     needle = '<p><a href="/register">Register</a></p>'
     if needle in page:
         return page.replace(needle, needle + "\n" + extra, 1)
@@ -2671,8 +2674,8 @@ body > form button[type="submit"] {
 
 _SITE_NAV = """<nav class="site-nav" aria-label="CloudEase">
 <a href="https://cloudease.us/">Home</a>
-<a href="https://cloudease.us/pricing">Pricing</a>
-<a href="https://cloudease.us/contacts">Contact</a>
+<a href="https://cloudease.us/pricing/">Pricing</a>
+<a href="https://cloudease.us/contacts/">Contact</a>
 </nav>"""
 
 _SITE_HEADER = f"""<header class="bar">
@@ -2681,9 +2684,10 @@ _SITE_HEADER = f"""<header class="bar">
 </header>"""
 
 _SITE_FOOTER = """<footer class="site-footer">
-<a href="https://cloudease.us/privacy">Privacy</a>
-<a href="https://cloudease.us/terms">Terms</a>
-<a href="https://cloudease.us/contacts">Contact</a>
+<a href="https://cloudease.us/privacy/">Privacy</a>
+<a href="https://cloudease.us/terms/">Terms</a>
+<a href="https://cloudease.us/faq/">FAQ</a>
+<a href="https://cloudease.us/contacts/">Contact</a>
 <p class="operator">Operated by Richard Casey. <a href="mailto:richardcaseyhpc@protonmail.com">richardcaseyhpc@protonmail.com</a></p>
 </footer>"""
 

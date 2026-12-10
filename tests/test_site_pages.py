@@ -20,17 +20,17 @@ def test_terms_and_privacy_name_the_contact_email() -> None:
         if name == "privacy/index.html":
             assert "Your email address." in page
         assert "in the AWS account you connect" in page
-        assert 'href="/privacy"' in page
-        assert 'href="/terms"' in page
+        assert 'href="/privacy/"' in page
+        assert 'href="/terms/"' in page
         assert 'class="site-footer"' in page
         assert 'href="/styles.css"' in page
 
 
 def test_home_footer_links_to_terms_and_privacy() -> None:
     footer = _page("index.html").split('<footer class="site-footer">', 1)[1]
-    assert 'href="/privacy"' in footer
-    assert 'href="/terms"' in footer
-    assert 'href="/faq"' in footer
+    assert 'href="/privacy/"' in footer
+    assert 'href="/terms/"' in footer
+    assert 'href="/faq/"' in footer
 
 
 def test_footers_name_the_operator() -> None:
@@ -64,17 +64,17 @@ QUESTIONS = (
 
 def test_faq_page_lists_the_customer_questions() -> None:
     page = _page("faq/index.html")
-    assert 'href="/faq" aria-current="page"' in page
+    assert 'href="/faq/" aria-current="page"' in page
     for question in QUESTIONS:
         assert f"<dt>{question}</dt>" in page
     header = page.split("<nav>", 1)[1].split("</nav>", 1)[0]
     footer = page.split('<footer class="site-footer">', 1)[1]
-    assert 'href="/faq"' in header
-    assert 'href="/faq"' in footer
+    assert 'href="/faq/"' in header
+    assert 'href="/faq/"' in footer
     home = _page("index.html")
     home_nav = home.split("<nav>", 1)[1].split("</nav>", 1)[0]
-    assert 'href="/faq"' in home_nav
-    assert "https://cloudease.us/faq" in (ROOT / "site" / "sitemap.xml").read_text()
+    assert 'href="/faq/"' in home_nav
+    assert "https://cloudease.us/faq/" in (ROOT / "site" / "sitemap.xml").read_text()
     assert "Is there a bot or API?" not in page
     assert "Basic firewall (WAF)" in page
     assert "It stays off until you do." in page
@@ -122,6 +122,37 @@ def test_marketing_pages_describe_live_billing() -> None:
         assert "AWS" in page
 
 
+def test_public_urls_match_the_live_page() -> None:
+    expected = {
+        "index.html": "https://cloudease.us/",
+        "pricing/index.html": "https://cloudease.us/pricing/",
+        "faq/index.html": "https://cloudease.us/faq/",
+        "contacts/index.html": "https://cloudease.us/contacts/",
+        "privacy/index.html": "https://cloudease.us/privacy/",
+        "terms/index.html": "https://cloudease.us/terms/",
+        "404.html": "https://cloudease.us/404",
+    }
+    sitemap = (ROOT / "site" / "sitemap.xml").read_text()
+    for name, url in expected.items():
+        page = _page(name)
+        assert f'<link rel="canonical" href="{url}">' in page
+        assert f'<meta property="og:url" content="{url}">' in page
+        if name == "404.html":
+            assert '<meta name="robots" content="noindex">' in page
+            assert "<loc>https://cloudease.us/404</loc>" not in sitemap
+        else:
+            assert f"<loc>{url}</loc>" in sitemap
+    card = _page("pricing/index.html").split("<h2>Paid</h2>", 1)[1]
+    card = card.split("</section>", 1)[0]
+    assert '<p class="price">$7<span class="muted">/month</span></p>' in card
+    assert "$7/month" not in card
+    assert (
+        "Renews monthly until you cancel. Cancel anytime from your dashboard." in card
+    )
+    for name in ("terms/index.html", "privacy/index.html", "contacts/index.html"):
+        assert "Email Address Obfuscation" in _page(name)
+
+
 def test_pricing_lists_features_once() -> None:
     page = _page("pricing/index.html")
     assert page.count("<h2>Everything included</h2>") == 1
@@ -133,13 +164,11 @@ def test_pricing_lists_features_once() -> None:
 def test_home_states_the_trust_lines() -> None:
     main = _page("index.html").split("<main>", 1)[1].split("</main>", 1)[0]
     assert "We never see your AWS keys." in main
-    assert 'href="/faq"' in main
+    assert 'href="/faq/"' in main
 
 
 def test_legal_pages_state_renewal_retention_and_rights() -> None:
-    renewal = (
-        "$7/month, renews monthly until you cancel. Cancel anytime from your dashboard."
-    )
+    renewal = "Renews monthly until you cancel. Cancel anytime from your dashboard."
     pricing = _page("pricing/index.html")
     faq = _page("faq/index.html")
     terms = _page("terms/index.html")

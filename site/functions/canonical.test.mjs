@@ -6,7 +6,7 @@ import { canonicalRedirect } from "./canonical.mjs";
 test("the old Pages host redirects and keeps the path", () => {
   assert.equal(
     canonicalRedirect("https://cloudease-4gs.pages.dev/pricing?x=1"),
-    "https://cloudease.us/pricing?x=1",
+    "https://cloudease.us/pricing/?x=1",
   );
   assert.equal(
     canonicalRedirect("https://cloudease-4gs.pages.dev/"),
@@ -21,7 +21,26 @@ test("www redirects to the apex and keeps the path", () => {
   );
   assert.equal(
     canonicalRedirect("https://www.cloudease.us/pricing?x=1"),
-    "https://cloudease.us/pricing?x=1",
+    "https://cloudease.us/pricing/?x=1",
+  );
+});
+
+test("only the directory pages gain a trailing slash", () => {
+  assert.equal(
+    canonicalRedirect("https://www.cloudease.us/pricing/"),
+    "https://cloudease.us/pricing/",
+  );
+  assert.equal(
+    canonicalRedirect("https://www.cloudease.us/404"),
+    "https://cloudease.us/404",
+  );
+  assert.equal(
+    canonicalRedirect("https://cloudease-4gs.pages.dev/og.png"),
+    "https://cloudease.us/og.png",
+  );
+  assert.equal(
+    canonicalRedirect("https://cloudease-4gs.pages.dev/sitemap.xml"),
+    "https://cloudease.us/sitemap.xml",
   );
 });
 
