@@ -83,6 +83,14 @@ main {
   text-underline-offset: 0.25rem;
 }
 
+.site-footer .operator {
+  flex-basis: 100%;
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+}
+
+.site-footer .operator a { color: var(--muted); }
+
 h1 {
   margin: 0 0 0.75rem;
   font-size: 2rem;

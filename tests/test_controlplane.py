@@ -1905,7 +1905,14 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in login
     assert all(link in login for link in links)
     assert all(link in login for link in footer)
+    assert "Operated by Richard Casey." in login
+    assert 'href="mailto:richardcaseyhpc@protonmail.com"' in login
+    assert 'class="auth"' in login
+    assert "<h1>Log in</h1>" in login
+    assert 'href="https://cloudease.us/faq"' in login
+    assert "Questions? See the" in login
     assert "cloudease.us" not in accounts.login_page()
+    assert "Questions? See the" not in accounts.login_page()
 
     status, register, _headers = controlplane.control_request(
         "GET", "/register", b"", {}, store=store
@@ -1914,6 +1921,9 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in register
     assert all(link in register for link in links)
     assert all(link in register for link in footer)
+    assert "Operated by Richard Casey." in register
+    assert 'class="auth"' in register
+    assert 'href="https://cloudease.us/faq"' in register
 
     status, landing, _headers = controlplane.control_request(
         "GET", "/", b"", {}, store=store
@@ -1922,6 +1932,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in landing
     assert all(link in landing for link in links)
     assert 'class="site-footer"' not in landing
+    assert "Operated by Richard Casey." not in landing
 
     token = _login(store)
     status, dashboard, _headers = controlplane.control_request(
@@ -1931,6 +1942,8 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in dashboard
     assert all(link in dashboard for link in links)
     assert all(link in dashboard for link in footer)
+    assert "Operated by Richard Casey." in dashboard
+    assert 'href="mailto:richardcaseyhpc@protonmail.com"' in dashboard
     assert (
         dashboard.index('class="brand"')
         < dashboard.index('class="site-nav"')
