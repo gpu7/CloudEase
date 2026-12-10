@@ -210,4 +210,9 @@ def watch(interval: float = 60) -> None:
         try:
             backup()
         except (BotoCoreError, ClientError, OSError, sqlite3.Error) as exc:
-            print(f"CloudEase state backup failed: {exc}", file=sys.stderr, flush=True)
+            print(
+                "CloudEase backup failed event=backup_failed "
+                f"error={type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )

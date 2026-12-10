@@ -1,12 +1,15 @@
 """Hosted control plane. No network, AWS, Stripe, or git."""
 
 import base64
+import hashlib
+import hmac
 import html
 import http.client
 import json
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -1237,7 +1240,12 @@ def test_deploy_form_sends_the_relative_folder_path(tmp_path: Path) -> None:
     note = page.split('id="upload-note">', 1)[1].split("</p>", 1)[0]
     assert "index.html" in note
     assert "the folder is deployed" in note
-    assert "webkitRelativePath" in page
+    assert 'src="/upload.js"' in page
+    status, script, _headers = controlplane.control_request(
+        "GET", "/upload.js", b"", {}, store=store
+    )
+    assert status == 200
+    assert "webkitRelativePath" in script
 
 
 def test_redeploy_and_destroy_use_the_saved_role(
@@ -2754,8 +2762,32 @@ def test_hosted_responses_send_security_headers(
     _security(headers)
     policy = dict(headers)["Content-Security-Policy"]
     assert "form-action 'self' https://checkout.stripe.com;" in policy
+    assert "script-src 'self';" in policy
+    assert "script-src 'self' 'unsafe-inline'" not in policy
+    assert "style-src 'self' 'unsafe-inline'" in policy
     assert "*.stripe.com" not in policy
     assert dict(headers)["Strict-Transport-Security"] == controlplane._HSTS
+
+    token = store.register("ada", "password1", "password1")
+    status, page, headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'src="/upload.js"' in page
+    assert "<script>" not in page
+    _security(headers)
+    status, script, headers = controlplane.control_request(
+        "GET", "/upload.js", b"", {}, store=store
+    )
+    assert status == 200
+    assert "webkitRelativePath" in script
+    assert "<script" not in script
+    assert dict(headers)["Content-Type"].startswith("application/javascript")
+    _security(headers)
+    status, _body, _headers = controlplane.control_request(
+        "POST", "/upload.js", b"", {}, store=store
+    )
+    assert status == 404
 
     status, body, headers = controlplane.control_request(
         "POST", "/connect/callback", b"not-json", {}, store=store
@@ -2779,7 +2811,9 @@ def test_hosted_responses_send_security_headers(
     assert "Content-Security-Policy" not in local
 
 
-def test_login_and_forgot_are_rate_limited(tmp_path: Path) -> None:
+def test_login_and_forgot_are_rate_limited(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     store = _store(tmp_path)
     store.register("ada", "password1", "password1", email="ada@example.com")
     store.register("bea", "password1", "password1", email="bea@example.com")
@@ -2799,9 +2833,14 @@ def test_login_and_forgot_are_rate_limited(tmp_path: Path) -> None:
         status, page = post("ada", "wrong-password")
         assert status == 400
         assert "Unknown username or password." in page
+    assert "event=login_locked" not in capsys.readouterr().err
     status, page = post("ada", "wrong-password")
     assert status == 429
     assert controlplane.WAIT_MESSAGE in page
+    logged = capsys.readouterr().err
+    assert "CloudEase event=login_locked scope=username" in logged
+    assert "ada" not in logged
+    assert "wrong-password" not in logged
     status, page = post("bea", "wrong-password")
     assert status == 400
     assert "Unknown username or password." in page
@@ -2856,9 +2895,22 @@ def test_login_and_forgot_are_rate_limited(tmp_path: Path) -> None:
     for _attempt in range(accounts.ATTEMPT_LIMIT):
         status, page = shared_post("ada", "203.0.113.5")
         assert status == 400
+    assert "event=login_locked" not in capsys.readouterr().err
+    status, page = shared_post("ada", "203.0.113.5")
+    logged = capsys.readouterr().err
+    assert status == 429
+    assert "CloudEase event=login_locked scope=ip" in logged
+    assert "scope=username" not in logged
+    assert "ada" not in logged
+    assert "203.0.113.5" not in logged
+    assert "wrong-password" not in logged
     status, page = shared_post("bea", "203.0.113.5")
+    logged = capsys.readouterr().err
     assert status == 429
     assert controlplane.WAIT_MESSAGE in page
+    assert "CloudEase event=login_locked scope=ip" in logged
+    assert "bea" not in logged
+    assert "203.0.113.5" not in logged
     status, page = shared_post("bea", "203.0.113.9")
     assert status == 400
     assert "Unknown username or password." in page
@@ -3274,10 +3326,144 @@ def test_backup_failure_does_not_fail_the_job(
     assert saved is not None
     assert saved.status == "done"
     logged = capsys.readouterr().err
-    assert "CloudEase backup failed: OSError" in logged
+    assert "CloudEase backup failed event=backup_failed error=OSError" in logged
     assert "secret-site-path" not in logged
     assert str(folder) not in logged
     _clear_jobs()
+
+
+def test_webhook_signature_failure_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    monkeypatch.setenv(billing.WEBHOOK_ENV, "whsec_test")
+    signature = "t=1,v1=" + ("ab" * 32)
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        b"{}",
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 400
+    assert body == "Stripe webhook timestamp is too old."
+    logged = capsys.readouterr().err
+    assert "CloudEase event=webhook_signature" in logged
+    assert signature not in logged
+    assert "whsec_test" not in logged
+    assert "{}" not in logged
+
+    monkeypatch.delenv(billing.WEBHOOK_ENV, raising=False)
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        b"{}",
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 400
+    assert "CLOUDEASE_STRIPE_WEBHOOK_SECRET" in body
+    assert "event=webhook_signature" not in capsys.readouterr().err
+
+    monkeypatch.setenv(billing.WEBHOOK_ENV, "whsec_test")
+    payload = b"not-json"
+    stamp = int(time.time())
+    digest = hmac.new(
+        b"whsec_test", f"{stamp}.".encode() + payload, hashlib.sha256
+    ).hexdigest()
+    signed = f"t={stamp},v1={digest}"
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signed},
+        store=store,
+    )
+    assert status == 400
+    assert body == "Stripe webhook body is not JSON."
+    logged = capsys.readouterr().err
+    assert "event=webhook_signature" not in logged
+    assert signed not in logged
+
+
+def test_live_mode_refuses_to_start_without_a_data_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STRIPE_LIVE", "1")
+
+    def started() -> tuple[str, int]:
+        raise AssertionError("started")
+
+    monkeypatch.setattr(controlplane, "listen_address", started)
+    for raw in (None, "abcd"):
+        if raw is None:
+            monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
+        else:
+            monkeypatch.setenv("CLOUDEASE_DATA_KEY", raw)
+        with pytest.raises(SystemExit):
+            controlplane.main()
+        logged = capsys.readouterr().err
+        assert "event=data_key_missing" in logged
+        assert "CLOUDEASE_DATA_KEY" in logged
+        assert "abcd" not in logged
+
+
+def test_startup_logs_how_many_connections_were_sealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = base64.b64encode(b"k" * 32).decode()
+    database = tmp_path / "control.sqlite"
+    monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(database))
+    monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
+    monkeypatch.delenv("CLOUDEASE_STRIPE_LIVE", raising=False)
+    store = accounts.AccountStore(database)
+    session = store.register("ada", "password1", "password1")
+    found = store.user_for_token(session)
+    assert found is not None
+    user_id, _username = found
+    assert (
+        store.finish_connection(store.start_connection(user_id), ROLE, EXTERNAL)
+        == "saved"
+    )
+    monkeypatch.setenv("CLOUDEASE_DATA_KEY", key)
+    monkeypatch.setenv("CLOUDEASE_STRIPE_LIVE", "true")
+    monkeypatch.setattr(controlplane, "resume_hosted_jobs", lambda _store: None)
+
+    class _Idle:
+        def serve_forever(self) -> None:
+            return
+
+    monkeypatch.setattr(controlplane, "make_server", lambda *_args, **_kwargs: _Idle())
+    controlplane.main()
+    logged = capsys.readouterr().err
+    assert "event=connections_sealed count=1" in logged
+    assert "event=data_key_missing" not in logged
+    assert key not in logged
+    assert ROLE not in logged
+    assert EXTERNAL not in logged
+    controlplane.main()
+    logged = capsys.readouterr().err
+    assert "event=connections_sealed count=0" in logged
+    assert key not in logged
+
+
+def test_missing_data_key_still_starts_outside_live_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("CLOUDEASE_STRIPE_LIVE", raising=False)
+    monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
+    monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(tmp_path / "control.sqlite"))
+    monkeypatch.setattr(controlplane, "resume_hosted_jobs", lambda _store: None)
+
+    class _Idle:
+        def serve_forever(self) -> None:
+            return
+
+    monkeypatch.setattr(controlplane, "make_server", lambda *_args, **_kwargs: _Idle())
+    controlplane.main()
+    logged = capsys.readouterr().err
+    assert "event=data_key_missing" not in logged
+    assert "event=connections_sealed" not in logged
 
 
 def test_hosted_grace_keeps_manage_billing(

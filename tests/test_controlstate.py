@@ -99,3 +99,26 @@ def test_backup_and_restore_round_trip(
     assert all(
         extra == {"ServerSideEncryption": "AES256"} for _key, extra in store.uploads
     )
+
+
+def test_watch_logs_the_error_type_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", "cloudease-control-example")
+    calls = {"n": 0}
+
+    def sleep(_interval: float) -> None:
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise SystemExit
+
+    def boom() -> bool:
+        raise OSError("/secret/site/path")
+
+    monkeypatch.setattr(controlstate.time, "sleep", sleep)
+    monkeypatch.setattr(controlstate, "backup", boom)
+    with pytest.raises(SystemExit):
+        controlstate.watch(0)
+    logged = capsys.readouterr().err
+    assert "CloudEase backup failed event=backup_failed error=OSError" in logged
+    assert "/secret/site/path" not in logged

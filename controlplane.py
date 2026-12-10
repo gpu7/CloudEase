@@ -39,6 +39,7 @@ from accounts import (
     AccountStore,
     HostedJob,
     HostedSite,
+    _data_key,
     clear_cookie_header,
     cookie_token,
     csrf_input,
@@ -351,7 +352,7 @@ _HSTS = "max-age=31536000; includeSubDomains"
 # name the form URL in the console. Subscribe redirects to Checkout.
 _CSP = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "form-action 'self' https://checkout.stripe.com; "
     "base-uri 'self'; frame-ancestors 'none'"
 )
@@ -409,6 +410,8 @@ def _control_request(
     route = target or "/"
     if route == "/health":
         return _health(method)
+    if route == "/upload.js":
+        return _upload_js(method)
     if route == "/connect/callback":
         return _callback(method, body, store)
     if route == "/stripe/webhook":
@@ -540,8 +543,22 @@ def make_server(
 
 
 def main() -> None:
+    if billing.live_mode() and _data_key() is None:
+        print(
+            "CloudEase refusing to start without CLOUDEASE_DATA_KEY. "
+            "event=data_key_missing",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(1)
     host, port = listen_address()
     store = AccountStore(db_path())
+    if _data_key() is not None:
+        print(
+            f"CloudEase event=connections_sealed count={store.connections_sealed}",
+            file=sys.stderr,
+            flush=True,
+        )
     resume_hosted_jobs(store)
     server = make_server(store, host, port)
     print(f"CloudEase control plane at http://{host}:{port}", flush=True)
@@ -603,6 +620,16 @@ def _health(method: str) -> tuple[int, str, list[tuple[str, str]]]:
     return _missing()
 
 
+def _upload_js(method: str) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    return (
+        200,
+        _UPLOAD_JS,
+        [("Content-Type", "application/javascript; charset=utf-8")],
+    )
+
+
 def _hosted_login(message: str = "", username: str = "") -> str:
     page = login_page(message, username)
     extra = (
@@ -624,10 +651,11 @@ def _client_ip(headers: dict[str, str]) -> str:
 
 
 def _login_buckets(username: str, headers: dict[str, str]) -> list[tuple[str, str]]:
-    buckets = [("login-user", _limit_key(username))]
+    buckets: list[tuple[str, str]] = []
     ip = _client_ip(headers)
     if ip:
         buckets.append(("login-ip", ip))
+    buckets.append(("login-user", _limit_key(username)))
     return buckets
 
 
@@ -649,6 +677,16 @@ def _verify_buckets(user_id: int, headers: dict[str, str]) -> list[tuple[str, st
 
 def _over_limit(store: AccountStore, buckets: list[tuple[str, str]]) -> bool:
     return any(store.attempts_limited(bucket, key) for bucket, key in buckets)
+
+
+def _login_lock_scope(
+    store: AccountStore, buckets: list[tuple[str, str]]
+) -> str | None:
+    """Name the first full bucket. IP is listed before the username."""
+    for bucket, key in buckets:
+        if store.attempts_limited(bucket, key):
+            return "ip" if bucket == "login-ip" else "username"
+    return None
 
 
 def _note_limits(store: AccountStore, buckets: list[tuple[str, str]]) -> None:
@@ -676,7 +714,13 @@ def _login(
     if not csrf_valid("", fields.get("csrf", "")):
         return _html(403, _hosted_login(CSRF_EXPIRED))
     buckets = _login_buckets(username, headers)
-    if _over_limit(store, buckets):
+    scope = _login_lock_scope(store, buckets)
+    if scope is not None:
+        print(
+            f"CloudEase event=login_locked scope={scope}",
+            file=sys.stderr,
+            flush=True,
+        )
         return _html(429, _hosted_login(WAIT_MESSAGE, username))
     try:
         token = store.login(username, fields.get("password", ""))
@@ -1134,6 +1178,16 @@ def _portal(
     return _redirect(url)
 
 
+_WEBHOOK_SIGNATURE_ERRORS = frozenset(
+    {
+        "Missing Stripe-Signature header.",
+        "Stripe-Signature header is not valid.",
+        "Stripe webhook timestamp is too old.",
+        "Stripe webhook signature does not match.",
+    }
+)
+
+
 def _webhook(
     method: str,
     body: bytes,
@@ -1145,6 +1199,8 @@ def _webhook(
     try:
         event = billing.verify_webhook(body, _header(headers, "Stripe-Signature"))
     except billing.BillingError as exc:
+        if str(exc) in _WEBHOOK_SIGNATURE_ERRORS:
+            print("CloudEase event=webhook_signature", file=sys.stderr, flush=True)
         return 400, str(exc), [("Content-Type", "text/plain; charset=utf-8")]
     _apply_stripe_event(store, event)
     return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
@@ -1620,7 +1676,7 @@ def _backup_quietly() -> None:
         controlstate.backup()
     except (OSError, sqlite3.Error, BotoCoreError, ClientError) as exc:
         print(
-            f"CloudEase backup failed: {type(exc).__name__}",
+            f"CloudEase backup failed event=backup_failed error={type(exc).__name__}",
             file=sys.stderr,
             flush=True,
         )
@@ -2606,8 +2662,7 @@ Connect AWS again to launch a new stack.</p>
     )
 
 
-_UPLOAD_SCRIPT = """
-<script>
+_UPLOAD_JS = """\
 var uploadForms = document.querySelectorAll("form");
 for (var f = 0; f < uploadForms.length; f++) {
   if (!uploadForms[f].querySelector('input[type="file"]')) continue;
@@ -2660,7 +2715,6 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 });
-</script>
 """
 
 
@@ -2713,7 +2767,7 @@ If you also paste a Git URL, the folder is deployed.</p>
 {_waf_field(False)}
 <p><button class="primary" type="submit">Deploy</button></p>
 </form>
-{_UPLOAD_SCRIPT}
+<script src="/upload.js"></script>
 """
 
 
