@@ -1407,6 +1407,26 @@ def test_attempt_limit_expires(tmp_path: Path) -> None:
 def test_password_reset_is_single_use(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = store.register("ada", PASSWORD, PASSWORD, email="Ada@Example.com")
+    user_id, _username = store.user_for_token(token)
+    assert store.email_is_verified(user_id) is False
+    assert store.start_email_reset("ada@example.com") is None
+    raw = "reset-token"
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            INSERT INTO password_resets (user_id, token_hash, expires_at, used)
+            VALUES (?, ?, '2999-01-01 00:00:00 UTC', 0)
+            """,
+            (user_id, accounts._token_hash(raw)),
+        )
+    with pytest.raises(accounts.AccountError, match="invalid or expired"):
+        store.reset_password(raw, "new-password", "new-password")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("DELETE FROM password_resets WHERE user_id = ?", (user_id,))
+    verify = store.start_email_verification(user_id)
+    assert verify is not None
+    store.confirm_email(verify)
+    assert store.email_is_verified(user_id) is True
     assert store.start_email_reset("nobody@example.com") is None
     reset = store.start_email_reset("ada@example.com")
     assert reset is not None
@@ -1429,6 +1449,43 @@ def test_password_reset_is_single_use(tmp_path: Path) -> None:
     assert store.user_for_token(fresh) is not None
     with pytest.raises(accounts.AccountError):
         store.login("ada", PASSWORD)
+
+
+def test_existing_accounts_stay_verified(tmp_path: Path) -> None:
+    path = tmp_path / "accounts.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                plan TEXT NOT NULL DEFAULT 'trial',
+                trial_ends TEXT NOT NULL DEFAULT '',
+                stripe_customer_id TEXT NOT NULL DEFAULT '',
+                stripe_subscription_id TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                billing_grace_until TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO users (username, salt, password_hash, email)
+            VALUES ('ada', 'aa', 'bb', 'ada@example.com')
+            """
+        )
+    store = accounts.AccountStore(path)
+    ada = store.find_user_id("ada")
+    assert ada is not None
+    assert store.email_is_verified(ada) is True
+    assert store.start_email_reset("ada@example.com") is not None
+    session = store.register("bea", PASSWORD, PASSWORD, email="bea@example.com")
+    bea, _username = store.user_for_token(session)
+    assert store.email_is_verified(bea) is False
+    assert store.start_email_reset("bea@example.com") is None
+    assert store.email_is_verified(store.ensure_user("bot")) is True
 
 
 def test_connection_secrets_stay_encrypted_at_rest(

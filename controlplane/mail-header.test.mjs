@@ -20,6 +20,20 @@ test("a bad header is removed and marked failed", () => {
   assert.equal(headers.get(MAIL_HEADER), null);
 });
 
+test("takeMail reads a verify payload and removes the header", () => {
+  const payload = { kind: "verify", to: "ada@example.com", text: "link" };
+  const headers = new Headers({ [MAIL_HEADER]: encoded(payload) });
+  assert.deepEqual(takeMail(headers), payload);
+  assert.equal(headers.get(MAIL_HEADER), null);
+});
+
+test("an unknown mail kind is removed and marked failed", () => {
+  const payload = { kind: "other", to: "ada@example.com", text: "link" };
+  const headers = new Headers({ [MAIL_HEADER]: encoded(payload) });
+  assert.deepEqual(takeMail(headers), { failed: true });
+  assert.equal(headers.get(MAIL_HEADER), null);
+});
+
 test("a response without the header is left alone", () => {
   const headers = new Headers({ "content-type": "text/html" });
   assert.equal(takeMail(headers), null);

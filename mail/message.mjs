@@ -14,18 +14,22 @@ export function outbound(payload) {
   if (!payload || typeof payload !== "object") {
     return null;
   }
-  if (payload.kind === "reset") {
+  if (payload.kind === "reset" || payload.kind === "verify") {
     const to = clean(payload.to);
     const text = String(payload.text || "").replace(/\r\n/g, "\n").trim();
     if (!emailOk(to) || !text || text.length > MAX_MESSAGE) {
       return null;
     }
+    const subject =
+      payload.kind === "verify"
+        ? "Verify your CloudEase email"
+        : "Reset your CloudEase password";
     return {
       binding: "RESET",
       message: {
         to,
         from: FROM,
-        subject: "Reset your CloudEase password",
+        subject,
         text,
       },
     };
