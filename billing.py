@@ -24,6 +24,11 @@ PRICE_ENV = "CLOUDEASE_STRIPE_PRICE_ID"
 WEBHOOK_ENV = "CLOUDEASE_STRIPE_WEBHOOK_SECRET"
 LIVE_ENV = "CLOUDEASE_STRIPE_LIVE"
 PRICE_CENTS = 700
+CHECKOUT_SUBMIT_MESSAGE = (
+    "CloudEase is $7/month and renews monthly until you cancel. "
+    "Cancel anytime from Manage billing on your dashboard. "
+    "By subscribing you agree to the Terms of Service."
+)
 SIGNATURE_TOLERANCE = 300
 _ACTIVE = frozenset({"active", "trialing"})
 _GRACE = frozenset({"past_due", "unpaid", "incomplete"})
@@ -109,6 +114,7 @@ def create_checkout(
         "success_url": success_url,
         "cancel_url": cancel_url,
         "line_items[0][quantity]": "1",
+        "custom_text[submit][message]": CHECKOUT_SUBMIT_MESSAGE,
     }
     # An existing customer gets the receipt on that record. A new one gets
     # the address so Stripe can email it. Empty values send neither.
