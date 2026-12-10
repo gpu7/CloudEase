@@ -343,9 +343,12 @@ def refresh_source(folder: Path, url: str) -> None:
 
 
 _HSTS = "max-age=31536000; includeSubDomains"
+# Chrome and Safari also apply form-action to the 303 after a POST, then
+# name the form URL in the console. Subscribe redirects to Checkout.
 _CSP = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "script-src 'self' 'unsafe-inline'; form-action 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "form-action 'self' https://checkout.stripe.com; "
     "base-uri 'self'; frame-ancestors 'none'"
 )
 
