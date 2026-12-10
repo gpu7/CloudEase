@@ -519,6 +519,8 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     assert 'id="connect" href="' in page
     assert "Connect AWS" in page
     assert "What this creates" in page
+    assert "tagged cloudease" in page
+    assert "Delete the stack to revoke access." in page
     assert ">CloudFormation template</a>" in page
     assert html.escape(TEMPLATE_URL, quote=True) in page
     assert 'id="connect-note"' not in page
@@ -1646,7 +1648,9 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
 
     trial = page_for()
     assert controlplane._RENEWAL in trial
-    assert trial.index(">Subscribe</button>") < trial.index('id="renewal"')
+    assert controlplane._SALES_TAX in trial
+    assert trial.index(">Subscribe</button>") < trial.index('id="sales-tax"')
+    assert trial.index('id="sales-tax"') < trial.index('id="renewal"')
     assert controlplane._AFTER_CANCEL not in trial
 
     store.set_stripe_billing(
@@ -1655,6 +1659,8 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     active = page_for()
     assert controlplane._RENEWAL in active
     assert "Manage billing" in active
+    assert controlplane._SALES_TAX not in active
+    assert 'id="sales-tax"' not in active
     assert controlplane._AFTER_CANCEL not in active
 
     store.set_stripe_billing(
@@ -1662,6 +1668,8 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     )
     canceled = page_for()
     assert controlplane._RENEWAL in canceled
+    assert controlplane._SALES_TAX in canceled
+    assert canceled.index(">Subscribe</button>") < canceled.index('id="sales-tax"')
     assert canceled.index("Manage billing") < canceled.index('id="renewal"')
     assert canceled.index('id="renewal"') < canceled.index('id="after-cancel"')
     assert controlplane._AFTER_CANCEL in canceled
@@ -3384,6 +3392,116 @@ def test_webhook_signature_failure_is_logged(
     logged = capsys.readouterr().err
     assert "event=webhook_signature" not in logged
     assert signed not in logged
+
+
+def _signed_event(event: dict) -> tuple[bytes, str]:
+    payload = json.dumps(event).encode()
+    stamp = int(time.time())
+    digest = hmac.new(
+        b"whsec_test", f"{stamp}.".encode() + payload, hashlib.sha256
+    ).hexdigest()
+    return payload, f"t={stamp},v1={digest}"
+
+
+def test_hosted_webhook_logs_a_refund_and_retries_a_failed_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    user_id = _user_id(store, _login(store))
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_123",
+        subscription_id="sub_123",
+        plan="active",
+    )
+    monkeypatch.setenv(billing.WEBHOOK_ENV, "whsec_test")
+    charge = "ch_hosted_secret"
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_refund",
+            "type": "charge.refunded",
+            "data": {"object": {"id": charge, "customer": "cus_123", "amount": 4242}},
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    logged = capsys.readouterr().err
+    assert "CloudEase event=stripe_refund type=charge.refunded" in logged
+    assert charge not in logged
+    assert "4242" not in logged
+    assert "cus_123" not in logged
+    assert store.plan_for(user_id).status == "active"
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_refund",
+            "type": "charge.refunded",
+            "data": {"object": {"id": charge}},
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert capsys.readouterr().err == ""
+
+    calls = {"n": 0}
+    real = store.set_stripe_billing
+
+    def fail_once(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.Error("disk")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_stripe_billing", fail_once)
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_fail",
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_123",
+                    "customer": "cus_123",
+                    "status": "canceled",
+                }
+            },
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 500
+    assert body == "unavailable"
+    assert "disk" not in body
+    assert "disk" not in capsys.readouterr().err
+    assert store.stripe_event_seen("evt_hosted_fail") is False
+    assert store.plan_for(user_id).status == "active"
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    assert store.plan_for(user_id).status == "inactive"
+    assert store.stripe_event_seen("evt_hosted_fail") is True
 
 
 def test_live_mode_refuses_to_start_without_a_data_key(

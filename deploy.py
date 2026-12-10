@@ -13,6 +13,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -2430,23 +2431,30 @@ def _user_for_billing_change(
 
 
 def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
-    """Store the event id before the plan change. False when it is a duplicate."""
+    """Apply one event, then store its id. False when that id was already stored."""
     event_id = event.get("id")
-    if not store.claim_stripe_event("" if event_id is None else str(event_id)):
+    text = "" if event_id is None else str(event_id)
+    if store.stripe_event_seen(text):
         return False
+    notice = billing.event_notice(event)
+    if notice is not None:
+        token, kind = notice
+        print(
+            f"CloudEase event={token} type={kind}",
+            file=sys.stderr,
+            flush=True,
+        )
     change = billing.change_from_event(event)
-    if change is None:
-        return True
-    user_id = _user_for_billing_change(store, change)
-    if user_id is None:
-        return True
-    store.set_stripe_billing(
-        user_id,
-        customer_id=change.customer_id,
-        subscription_id=change.subscription_id,
-        plan=change.plan,
-    )
-    return True
+    if change is not None:
+        user_id = _user_for_billing_change(store, change)
+        if user_id is not None:
+            store.set_stripe_billing(
+                user_id,
+                customer_id=change.customer_id,
+                subscription_id=change.subscription_id,
+                plan=change.plan,
+            )
+    return store.claim_stripe_event(text)
 
 
 def _stripe_webhook(
@@ -2461,7 +2469,10 @@ def _stripe_webhook(
         event = billing.verify_webhook(body.encode(), signature)
     except billing.BillingError as exc:
         return 400, str(exc), []
-    _apply_stripe_event(store, event)
+    try:
+        _apply_stripe_event(store, event)
+    except sqlite3.Error:
+        return 500, "unavailable", []
     return 200, "ok", []
 
 

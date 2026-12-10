@@ -74,6 +74,7 @@ VERIFY_BAD = "That verification link is invalid or expired."
 VERIFY_MESSAGE = "Verify your email before you deploy."
 VERIFY_RESENT = "We sent another verification email."
 LOGIN_MAIL_NOTE = "Didn't get the email? Check spam or request again."
+_SALES_TAX = "Sales tax may be added where required."
 _MAIL_HEADER = "X-CloudEase-Mail"
 _GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
 _BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -1202,7 +1203,10 @@ def _webhook(
         if str(exc) in _WEBHOOK_SIGNATURE_ERRORS:
             print("CloudEase event=webhook_signature", file=sys.stderr, flush=True)
         return 400, str(exc), [("Content-Type", "text/plain; charset=utf-8")]
-    _apply_stripe_event(store, event)
+    try:
+        _apply_stripe_event(store, event)
+    except sqlite3.Error:
+        return 500, "unavailable", [("Content-Type", "text/plain; charset=utf-8")]
     return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
 
 
@@ -2109,23 +2113,30 @@ def _user_for_billing_change(store: AccountStore, change: billing.SubscriptionCh
 
 
 def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
-    """Store the event id before the plan change. False when it is a duplicate."""
+    """Apply one event, then store its id. False when that id was already stored."""
     event_id = event.get("id")
-    if not store.claim_stripe_event("" if event_id is None else str(event_id)):
+    text = "" if event_id is None else str(event_id)
+    if store.stripe_event_seen(text):
         return False
+    notice = billing.event_notice(event)
+    if notice is not None:
+        token, kind = notice
+        print(
+            f"CloudEase event={token} type={kind}",
+            file=sys.stderr,
+            flush=True,
+        )
     change = billing.change_from_event(event)
-    if change is None:
-        return True
-    user_id = _user_for_billing_change(store, change)
-    if user_id is None:
-        return True
-    store.set_stripe_billing(
-        user_id,
-        customer_id=change.customer_id,
-        subscription_id=change.subscription_id,
-        plan=change.plan,
-    )
-    return True
+    if change is not None:
+        user_id = _user_for_billing_change(store, change)
+        if user_id is not None:
+            store.set_stripe_billing(
+                user_id,
+                customer_id=change.customer_id,
+                subscription_id=change.subscription_id,
+                plan=change.plan,
+            )
+    return store.claim_stripe_event(text)
 
 
 def _session(
@@ -2585,6 +2596,7 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
             f"""<form method="post" action="/billing/checkout">
 {csrf_input(token)}
 <p>{badge}<button class="primary" type="submit">Subscribe</button></p>
+<p id="sales-tax">{html.escape(_SALES_TAX)}</p>
 </form>"""
         )
         if plan.stripe_customer_id:
@@ -2647,7 +2659,9 @@ Connect AWS again to launch a new stack.</p>
         return (
             '<p class="status">Not connected</p>'
             f'<p><a class="primary" id="connect" href="{href}">Connect AWS</a></p>'
-            '<p id="connect-creates">What this creates: a deploy role, '
+            '<p id="connect-creates">What this creates: a deploy role '
+            "that can update or delete only CloudFront distributions "
+            "and certificates tagged cloudease, "
             "plus a one-time Lambda and its role. "
             "Delete the stack to revoke access. "
             f"See the {link}.</p>"

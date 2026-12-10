@@ -117,7 +117,6 @@
                   "Action": [
                     "cloudfront:GetDistribution",
                     "cloudfront:GetDistributionConfig",
-                    "cloudfront:UpdateDistribution",
                     "cloudfront:CreateInvalidation",
                     "cloudfront:GetInvalidation",
                     "cloudfront:TagResource"
@@ -128,6 +127,20 @@
                   "Condition": {
                     "StringEquals": {
                       "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CloudFrontDistributionUpdate",
+                  "Effect": "Allow",
+                  "Action": "cloudfront:UpdateDistribution",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:distribution/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1",
+                      "aws:ResourceTag/cloudease": "true"
                     }
                   }
                 },
@@ -243,11 +256,25 @@
                   ]
                 },
                 {
-                  "Sid": "CloudFrontDistributionTeardown",
+                  "Sid": "CloudFrontDistributionRead",
                   "Effect": "Allow",
                   "Action": [
                     "cloudfront:GetDistribution",
-                    "cloudfront:GetDistributionConfig",
+                    "cloudfront:GetDistributionConfig"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudfront::${AWS::AccountId}:distribution/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": "us-east-1"
+                    }
+                  }
+                },
+                {
+                  "Sid": "CloudFrontDistributionTeardown",
+                  "Effect": "Allow",
+                  "Action": [
                     "cloudfront:UpdateDistribution",
                     "cloudfront:DeleteDistribution"
                   ],
@@ -256,7 +283,8 @@
                   },
                   "Condition": {
                     "StringEquals": {
-                      "aws:RequestedRegion": "us-east-1"
+                      "aws:RequestedRegion": "us-east-1",
+                      "aws:ResourceTag/cloudease": "true"
                     }
                   }
                 },
@@ -301,7 +329,8 @@
                   },
                   "Condition": {
                     "StringEquals": {
-                      "aws:RequestedRegion": "us-east-1"
+                      "aws:RequestedRegion": "us-east-1",
+                      "aws:ResourceTag/cloudease": "true"
                     }
                   }
                 }

@@ -1112,6 +1112,127 @@ def test_duplicate_webhook_does_not_overwrite_a_later_plan(
     assert store.plan_for(user_id).grace_until == ""
 
 
+def test_event_notice_names_refunds_and_disputes() -> None:
+    refunds = (
+        "charge.refunded",
+        "refund.created",
+        "refund.updated",
+        "refund.failed",
+    )
+    disputes = (
+        "charge.dispute.created",
+        "charge.dispute.updated",
+        "charge.dispute.closed",
+        "charge.dispute.funds_withdrawn",
+        "charge.dispute.funds_reinstated",
+    )
+    for kind in refunds:
+        assert billing.event_notice({"type": kind}) == ("stripe_refund", kind)
+    for kind in disputes:
+        assert billing.event_notice({"type": kind}) == ("stripe_dispute", kind)
+    assert billing.event_notice({"type": "customer.subscription.updated"}) is None
+
+
+def test_refund_and_dispute_events_stay_on_the_current_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, _token, user_id = _registered(tmp_path)
+    monkeypatch.setenv(billing.WEBHOOK_ENV, WEBHOOK)
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="active",
+    )
+    charge = "ch_secret_refund_91"
+    refund = {
+        "id": "evt_refund",
+        "type": "charge.refunded",
+        "data": {
+            "object": {
+                "id": charge,
+                "customer": CUSTOMER,
+                "amount": 4242,
+            }
+        },
+    }
+    status, page = _post_webhook(store, refund)
+    assert status == 200
+    assert page == "ok"
+    logged = capsys.readouterr().err
+    assert "CloudEase event=stripe_refund type=charge.refunded" in logged
+    assert charge not in logged
+    assert CUSTOMER not in logged
+    assert "4242" not in logged
+    assert store.plan_for(user_id).status == "active"
+    status, page = _post_webhook(store, refund)
+    assert status == 200
+    assert page == "ok"
+    assert capsys.readouterr().err == ""
+
+    dispute = {
+        "id": "evt_dispute",
+        "type": "charge.dispute.created",
+        "data": {
+            "object": {"id": "dp_secret_dispute", "charge": charge, "amount": 4242}
+        },
+    }
+    status, page = _post_webhook(store, dispute)
+    assert status == 200
+    logged = capsys.readouterr().err
+    assert "CloudEase event=stripe_dispute type=charge.dispute.created" in logged
+    assert "dp_secret_dispute" not in logged
+    assert charge not in logged
+    assert store.plan_for(user_id).status == "active"
+    assert store.stripe_event_seen("evt_refund") is True
+    assert store.stripe_event_seen("evt_dispute") is True
+
+
+def test_failed_webhook_apply_is_not_claimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _token, user_id = _registered(tmp_path)
+    monkeypatch.setenv(billing.WEBHOOK_ENV, WEBHOOK)
+    store.set_stripe_billing(
+        user_id,
+        customer_id=CUSTOMER,
+        subscription_id=SUBSCRIPTION,
+        plan="active",
+    )
+    calls = {"n": 0}
+    real = store.set_stripe_billing
+
+    def fail_once(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.Error("disk")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_stripe_billing", fail_once)
+    event = {
+        "id": "evt_fail",
+        "type": "customer.subscription.updated",
+        "data": {
+            "object": {
+                "id": SUBSCRIPTION,
+                "customer": CUSTOMER,
+                "status": "canceled",
+            }
+        },
+    }
+    status, page = _post_webhook(store, event)
+    assert status == 500
+    assert page == "unavailable"
+    assert "disk" not in page
+    assert store.stripe_event_seen("evt_fail") is False
+    assert store.plan_for(user_id).status == "active"
+    status, page = _post_webhook(store, event)
+    assert status == 200
+    assert page == "ok"
+    assert store.plan_for(user_id).status == "inactive"
+    assert store.stripe_event_seen("evt_fail") is True
+
+
 def test_grace_allows_deploys_until_it_ends(tmp_path: Path) -> None:
     store, _token, user_id = _registered(tmp_path)
     store.set_stripe_billing(

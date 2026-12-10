@@ -44,7 +44,6 @@
       "Action": [
         "cloudfront:GetDistribution",
         "cloudfront:GetDistributionConfig",
-        "cloudfront:UpdateDistribution",
         "cloudfront:CreateInvalidation",
         "cloudfront:GetInvalidation",
         "cloudfront:TagResource"
@@ -53,6 +52,18 @@
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "CloudFrontDistributionUpdate",
+      "Effect": "Allow",
+      "Action": "cloudfront:UpdateDistribution",
+      "Resource": "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1",
+          "aws:ResourceTag/cloudease": "true"
         }
       }
     },
