@@ -2313,6 +2313,14 @@ def _test_mode_badge() -> str:
     return '<span class="status" id="stripe-mode">Test mode</span> '
 
 
+_RENEWAL = (
+    "$7/month, renews monthly until you cancel. Cancel anytime in Manage billing."
+)
+_AFTER_CANCEL = (
+    "Your sites still run and AWS still bills you. Destroy sites to stop AWS charges."
+)
+
+
 def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
     plan = store.plan_for(user_id)
     parts = [f'<p id="plan">{html.escape(plan_label(plan))}</p>']
@@ -2347,6 +2355,9 @@ def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
         )
         if plan.stripe_customer_id:
             parts.append('<p><a href="/billing/portal">Manage billing</a></p>')
+    parts.append(f'<p id="renewal">{html.escape(_RENEWAL)}</p>')
+    if plan.status == "inactive" and plan.stripe_customer_id:
+        parts.append(f'<p id="after-cancel">{html.escape(_AFTER_CANCEL)}</p>')
     return "".join(parts)
 
 

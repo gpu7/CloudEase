@@ -128,6 +128,41 @@ def test_home_states_the_trust_lines() -> None:
     assert 'href="/faq"' in main
 
 
+def test_legal_pages_state_renewal_retention_and_rights() -> None:
+    renewal = (
+        "$7/month, renews monthly until you cancel. Cancel anytime in Manage billing."
+    )
+    pricing = _page("pricing/index.html")
+    faq = _page("faq/index.html")
+    terms = _page("terms/index.html")
+    privacy = _page("privacy/index.html")
+    assert renewal in pricing
+    assert "does not refund the current period" in pricing
+    assert "AWS keeps billing you" in pricing
+    assert "renews each month until you cancel" in faq
+    assert "does not refund the current period" in faq
+    assert "AWS keeps billing you" in faq
+    assert "Effective 10 December 2026." in terms
+    assert "Effective 10 December 2026." in privacy
+    assert "<h2>Auto-renewal</h2>" in terms
+    assert "does not refund the current period" in terms
+    assert "You can still deploy for 7 days." in terms
+    assert "<h2>Copyright notices</h2>" in terms
+    assert f'href="mailto:{EMAIL}"' in terms
+    assert "<h2>Changes to these terms</h2>" in terms
+    assert "Stripe processes the subscription payment." in privacy
+    assert "Cloudflare hosts this website" in privacy
+    assert "contact@cloudease.us" in privacy
+    assert "Amazon S3 stores a backup" in privacy
+    assert "30 days after it is deleted" in privacy
+    assert "logs for 90 days" in privacy
+    assert "session cookie named cloudease" in privacy
+    assert "cloudease_nav" in privacy
+    assert "not intended for anyone under 13" in privacy
+    assert "California or Colorado" in privacy
+    assert "does not sell personal information" in privacy
+
+
 def test_contact_page_mentions_the_wait() -> None:
     page = _page("contacts/index.html")
     assert "Please wait a few minutes before sending another." in page

@@ -32,7 +32,7 @@
 </header>
 <main>
 <h1>Privacy</h1>
-<p class="lead">Effective 8 December 2026. CloudEase deploys a static website into your own AWS (Amazon Web Services) account. This page says what the service stores and what stays in that account.</p>
+<p class="lead">Effective 10 December 2026. CloudEase deploys a static website into your own AWS (Amazon Web Services) account. This page says what the service stores and what stays in that account.</p>
 <h2>Your AWS account</h2>
 <p>The files you publish stay in a private S3 bucket in the AWS account you connect, with the CloudFront distribution for that site. CloudEase does not move those resources into an account of ours. You are responsible for the AWS account you connect and for the files you deploy. AWS bills that account separately. AWS has its own privacy notice.</p>
 <h2>What CloudEase stores</h2>
@@ -50,8 +50,16 @@
 <p>CloudEase does not sell personal information. These pages do not use advertising or analytics trackers.</p>
 <h2>Payments</h2>
 <p>A subscription is $7 a month through Stripe after a 7-day trial. Stripe processes that payment. Stripe's privacy policy covers card details. CloudEase stores the customer and subscription ids Stripe returns. AWS bills the connected account separately.</p>
+<h2>Who else handles this data</h2>
+<p>Stripe processes the subscription payment. Cloudflare hosts this website and the control plane, and sends mail from contact@cloudease.us. Amazon S3 stores a backup of the control-plane account database and the saved upload copies. That backup is not the site bucket in the AWS account you connect.</p>
 <h2>How long we keep it</h2>
-<p>We keep the account, the AWS connection, and the saved upload copy while you use the account. Destroy removes the bucket, the distribution, and the other resources in your AWS account. It also removes that site's saved upload copy from CloudEase. AWS may keep its own logs and bills.</p>
+<p>We keep the account, the AWS connection, and the saved upload copy while the account is active and for 30 days after it is deleted. We keep logs for 90 days. Destroy removes the bucket, the distribution, and the other resources in your AWS account. It also removes that site's saved upload copy from CloudEase. AWS may keep its own logs and bills.</p>
+<h2>Cookies</h2>
+<p>The control plane sets a session cookie named cloudease so you stay signed in. It is not used for advertising. cloudease.us sets a cookie named cloudease_nav so the header can show Dashboard. That cookie is not your session.</p>
+<h2>Children</h2>
+<p>CloudEase is not intended for anyone under 13. We do not knowingly collect personal information from children under 13.</p>
+<h2>California and Colorado</h2>
+<p>If you live in California or Colorado, you can ask what personal information we have, ask us to correct it, or ask us to delete it. CloudEase does not sell personal information. Email <a href="mailto:richardcaseyhpc@protonmail.com">richardcaseyhpc@protonmail.com</a> to make a request.</p>
 <h2>Delete your account</h2>
 <p>There is no delete button in the dashboard. Use the <a href="/contacts">contact</a> page and ask us to delete the account. Destroy your sites first, so the bucket and distribution in your AWS account are removed. We then delete the login, the AWS connection record, and any saved upload copy.</p>
 <h2>Contact</h2>
