@@ -138,13 +138,18 @@ def test_home_states_the_trust_lines() -> None:
 
 def test_legal_pages_state_renewal_retention_and_rights() -> None:
     renewal = (
-        "$7/month, renews monthly until you cancel. Cancel anytime in Manage billing."
+        "$7/month, renews monthly until you cancel. Cancel anytime from your dashboard."
     )
     pricing = _page("pricing/index.html")
     faq = _page("faq/index.html")
     terms = _page("terms/index.html")
     privacy = _page("privacy/index.html")
     assert renewal in pricing
+    assert (
+        "Start with a 7-day trial, no card needed. After that, CloudEase is "
+        "$7 a month through Stripe and renews monthly until you cancel."
+    ) in pricing
+    assert pricing.index(">Subscribe</a>") < pricing.index(renewal)
     assert "Sales tax may be added where required." in pricing
     assert "does not refund the current period" in pricing
     assert "AWS keeps billing you" in pricing
@@ -156,13 +161,23 @@ def test_legal_pages_state_renewal_retention_and_rights() -> None:
     assert "AWS keeps billing you" in faq
     assert "Effective 10 December 2026." in terms
     assert "Effective 10 December 2026." in privacy
-    assert "<h2>Auto-renewal</h2>" in terms
+    assert "<h2>Renewal and cancellation</h2>" in terms
+    assert "<h2>Auto-renewal</h2>" not in terms
+    assert "<h2>Cancellation and refunds</h2>" not in terms
     assert "does not refund the current period" in terms
+    assert "If you were charged in error, contact us and we will review it." in terms
+    assert (
+        "If a change materially affects paid subscriptions, we will email "
+        "account holders before it takes effect."
+    ) in terms
     assert "You can still deploy for 7 days." in terms
     assert "<h2>Copyright notices</h2>" in terms
     assert f'href="mailto:{EMAIL}"' in terms
     assert "<h2>Changes to these terms</h2>" in terms
     assert "Stripe processes the subscription payment." in privacy
+    assert "Proton Mail receives contact form and support messages." in privacy
+    assert "Cloudflare Turnstile" in privacy
+    assert "may set its own cookie" in privacy
     assert "Cloudflare hosts this website" in privacy
     assert "contact@cloudease.us" in privacy
     assert "Amazon S3 stores a backup" in privacy
