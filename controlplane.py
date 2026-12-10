@@ -74,6 +74,8 @@ RESET_SENT = "If that email is on an account, we sent a reset link."
 RESET_BAD = "That reset link is invalid or expired."
 VERIFY_BAD = "That verification link is invalid or expired."
 VERIFY_MESSAGE = "Verify your email before you deploy."
+CONNECT_BEFORE_DEPLOY = "Connect AWS before you deploy."
+SETUP_BEFORE_DEPLOY = "Verify your email and connect AWS before you deploy."
 VERIFY_RESENT = "We sent another verification email."
 LOGIN_MAIL_NOTE = "Didn't get the email? Check spam or request again."
 DELETE_SITES = "Destroy your sites before deleting the account."
@@ -2621,6 +2623,10 @@ p.banner {
   background: var(--ok-bg);
   border: 1px solid #c9ead7;
 }
+ol#setup { margin: 0 0 1.25rem; padding-left: 1.25rem; }
+ol#setup li { margin: 0.35rem 0; }
+ol#setup li.ok { color: var(--ok); }
+.upload-status { margin: 0.5rem 0; font-weight: 600; }
 ul#sites { margin: 0; padding: 0; list-style: none; }
 ul#sites > li {
   padding: 1rem 0;
@@ -2698,6 +2704,48 @@ _SITE_FOOTER = """<footer class="site-footer">
 _LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'
 
 
+def _deploy_ready(store: AccountStore, user_id: int) -> bool:
+    """True when this account may use the deploy form."""
+    return (
+        store.email_is_verified(user_id)
+        and store.connection_secrets(user_id) is not None
+    )
+
+
+def _deploy_block_reason(store: AccountStore, user_id: int) -> str:
+    """Why the deploy form is disabled. Empty when it is ready."""
+    email_ok = store.email_is_verified(user_id)
+    aws_ok = store.connection_secrets(user_id) is not None
+    if email_ok and aws_ok:
+        return ""
+    if not email_ok and not aws_ok:
+        return SETUP_BEFORE_DEPLOY
+    if not email_ok:
+        return VERIFY_MESSAGE
+    return CONNECT_BEFORE_DEPLOY
+
+
+def _setup_item(item_id: str, label: str, done: bool) -> str:
+    mark = ' class="ok"' if done else ""
+    return f'<li id="{item_id}"{mark}>{label}</li>'
+
+
+def _setup_checklist(store: AccountStore, user_id: int) -> str:
+    """First-run steps. Hidden once email, AWS, and a site are all done."""
+    email_ok = store.email_is_verified(user_id)
+    aws_ok = store.connection_secrets(user_id) is not None
+    deployed = bool(store.list_hosted_sites(user_id))
+    if email_ok and aws_ok and deployed:
+        return ""
+    return (
+        '<ol id="setup">'
+        + _setup_item("setup-email", "Verify email", email_ok)
+        + _setup_item("setup-aws", "Connect AWS", aws_ok)
+        + _setup_item("setup-deploy", "Deploy", deployed)
+        + "</ol>"
+    )
+
+
 def _verify_notice(store: AccountStore, user_id: int, token: str) -> str:
     if store.email_is_verified(user_id):
         return ""
@@ -2755,9 +2803,10 @@ def _dashboard_page(
 {_connect_html(store, user_id, token)}
 </section>
 {_delete_account_card(token)}
+{_setup_checklist(store, user_id)}
 <section class="card">
 <h2>New site</h2>
-{_deploy_form(token)}
+{_deploy_form(token, _deploy_ready(store, user_id), _deploy_block_reason(store, user_id))}
 </section>
 <section class="card">
 <h2>Sites</h2>
@@ -2910,14 +2959,40 @@ Connect AWS again to launch a new stack.</p>
 
 
 _UPLOAD_JS = """\
+function uploadStatus(form, text) {
+  var status = form.querySelector(".upload-status");
+  if (!status) return;
+  status.hidden = !text;
+  status.textContent = text;
+}
+function uploadBusy(form, busy) {
+  if (busy) form.setAttribute("data-busy", "1");
+  else form.removeAttribute("data-busy");
+  var buttons = form.querySelectorAll('button[type="submit"]');
+  for (var b = 0; b < buttons.length; b++) buttons[b].disabled = busy;
+}
+function uploadFailed(form) {
+  uploadBusy(form, false);
+  uploadStatus(form, "The upload did not finish. Check your connection and try again.");
+}
 var uploadForms = document.querySelectorAll("form");
 for (var f = 0; f < uploadForms.length; f++) {
   if (!uploadForms[f].querySelector('input[type="file"]')) continue;
   uploadForms[f].addEventListener("submit", function (event) {
     var form = event.currentTarget;
+    if (form.getAttribute("data-busy") === "1") {
+      event.preventDefault();
+      return;
+    }
     var input = form.querySelector('input[type="file"]');
-    if (!input || !input.files || !input.files.length) return;
+    var hasFiles = input && input.files && input.files.length;
+    uploadBusy(form, true);
+    if (!hasFiles) {
+      uploadStatus(form, "Deploying…");
+      return;
+    }
     event.preventDefault();
+    uploadStatus(form, "Uploading…");
     var data = new FormData();
     for (var i = 0; i < form.elements.length; i++) {
       var field = form.elements[i];
@@ -2943,8 +3018,8 @@ for (var f = 0; f < uploadForms.length; f++) {
         document.open();
         document.write(html);
         document.close();
-      });
-    });
+      }).catch(function () { uploadFailed(form); });
+    }).catch(function () { uploadFailed(form); });
   });
 }
 document.addEventListener("DOMContentLoaded", function () {
@@ -3002,18 +3077,22 @@ def _domain_field(value: str | None = None) -> str:
     )
 
 
-def _deploy_form(token: str) -> str:
+def _deploy_form(token: str, ready: bool, reason: str) -> str:
+    off = "" if ready else " disabled"
+    blocked = f'<p id="deploy-blocked">{html.escape(reason)}</p>' if reason else ""
     return f"""<form id="deploy" method="post" action="/deploy" enctype="multipart/form-data">
 {csrf_input(token)}
 <p><label>Site name <input name="name" autocomplete="off"></label></p>
-<p><label>Folder <input type="file" name="files" webkitdirectory multiple></label></p>
+<p><label>Folder <input type="file" name="files" webkitdirectory multiple{off}></label></p>
 <p id="upload-note">Upload a folder of static files, such as index.html,
 CSS, JavaScript, and images.
 If you also paste a Git URL, the folder is deployed.</p>
-<p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
+<p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"{off}></label></p>
 {_domain_field()}
 {_waf_field(False)}
-<p><button class="primary" type="submit">Deploy</button></p>
+{blocked}
+<p class="upload-status" hidden></p>
+<p><button class="primary" type="submit"{off}>Deploy</button></p>
 </form>
 <script src="/upload.js"></script>
 """
@@ -3127,11 +3206,13 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
         waf_on = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
         domain_field = _domain_field(site.domain)
         waf_field = _waf_field(waf_on)
+        ready = _deploy_ready(store, user_id)
+        off = "" if ready else " disabled"
         if site.source_kind == "upload":
             form_enctype = ' enctype="multipart/form-data"'
             folder_field = (
                 "<p><label>Updated folder "
-                '<input type="file" name="files" webkitdirectory multiple>'
+                f'<input type="file" name="files" webkitdirectory multiple{off}>'
                 "</label></p>"
             )
         cost = _site_cost(store, site)
@@ -3154,7 +3235,8 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
 {folder_field}
 {domain_field}
 {waf_field}
-<p><button class="primary" type="submit">Redeploy</button></p>
+<p class="upload-status" hidden></p>
+<p><button class="primary" type="submit"{off}>Redeploy</button></p>
 </form>
 <form method="post" action="/destroy">
 {csrf_input(token)}
