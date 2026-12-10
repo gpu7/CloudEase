@@ -1452,6 +1452,108 @@ def test_deploy_form_sends_the_relative_folder_path(tmp_path: Path) -> None:
     )
     assert status == 200
     assert "webkitRelativePath" in script
+    assert "data-busy" in script
+    assert "Uploading…" in script
+    assert "Deploying…" in script
+    assert "The upload did not finish. Check your connection and try again." in script
+
+
+def _mark_email_verified(store: accounts.AccountStore, user_id: int) -> None:
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE users SET email_verified = 1 WHERE id = ?",
+            (user_id,),
+        )
+
+
+def test_dashboard_checklist_gates_deploy(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", "password1", "password1", "ada@example.com")
+    user_id = _user_id(store, token)
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup"' in page
+    assert 'id="setup-email" class="ok"' not in page
+    assert 'id="setup-aws" class="ok"' not in page
+    assert 'id="setup-deploy" class="ok"' not in page
+    assert ">Verify email</li>" in page
+    assert ">Connect AWS</li>" in page
+    assert ">Deploy</li>" in page
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'name="files" webkitdirectory multiple disabled' in form
+    assert 'name="git"' in form
+    assert 'autocomplete="off" disabled' in form
+    assert 'type="submit" disabled>Deploy</button>' in form
+    assert (
+        page.split('id="deploy-blocked">', 1)[1].split("<", 1)[0]
+        == controlplane.SETUP_BEFORE_DEPLOY
+    )
+    status, blocked, _headers = controlplane.control_request(
+        "POST", "/deploy", _form({}, token), _cookie(token), store=store
+    )
+    assert status == 400
+    assert (
+        blocked.split('id="message">', 1)[1].split("<", 1)[0]
+        == controlplane.VERIFY_MESSAGE
+    )
+
+    _mark_email_verified(store, user_id)
+    root = controlplane.sites_root_for(store)
+    folder = root / "docs"
+    folder.mkdir()
+    site_id = store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup-email" class="ok"' in page
+    assert 'id="setup-aws" class="ok"' not in page
+    assert 'id="setup-deploy" class="ok"' in page
+    assert (
+        page.split('id="deploy-blocked">', 1)[1].split("<", 1)[0]
+        == controlplane.CONNECT_BEFORE_DEPLOY
+    )
+    item = page.split(f'id="site-{site_id}"', 1)[1].split("</li>", 1)[0]
+    assert 'type="submit" disabled>Redeploy</button>' in item
+    assert "webkitdirectory multiple disabled" in item
+    assert 'type="submit">Destroy</button>' in item
+
+    store.delete_hosted_site(user_id, site_id)
+    _connect(store, user_id)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup"' in page
+    assert 'id="setup-email" class="ok"' in page
+    assert 'id="setup-aws" class="ok"' in page
+    assert 'id="setup-deploy" class="ok"' not in page
+    assert 'id="deploy-blocked"' not in page
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'type="submit">Deploy</button>' in form
+    assert "disabled" not in form
+
+    store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup"' not in page
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'type="submit">Deploy</button>' in form
+    assert "disabled" not in form
+
+    store.set_plan(user_id, "inactive")
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'type="submit">Deploy</button>' in form
+    assert "disabled" not in form
 
 
 def test_redeploy_and_destroy_use_the_saved_role(
