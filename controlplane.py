@@ -2808,6 +2808,15 @@ ol.progress {
   border-radius: 10px;
 }
 ol.progress li { margin: 0.35rem 0; }
+ol.steps { margin: 0.75rem 0 1rem; padding-left: 1.25rem; }
+ol.steps li { margin: 0.35rem 0; }
+p.callout {
+  padding: 0.75rem 0.9rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-weight: 600;
+}
 ol#connect-steps { margin: 0 0 1rem; padding-left: 1.25rem; }
 ol#connect-steps li { margin: 0.35rem 0; }
 .upload-status { margin: 0.5rem 0; font-weight: 600; }
@@ -3665,8 +3674,17 @@ def _landing() -> str:
         f"""
 {_SITE_HEADER}
 <main class="wrap">
-<h1>CloudEase</h1>
-<p>Deploy a static site to your own AWS account.</p>
+<h1>Deploy your static site in one click.</h1>
+<p>CloudEase deploys your static site into your own AWS (Amazon Web Services) account. The files go in a private S3 bucket. Visitors use an HTTPS CloudFront address.</p>
+<p><a class="primary" href="/register">Start free trial</a></p>
+<p id="home-price">7-day free trial, no card needed. Then $7 a month. AWS bills your account separately.</p>
+<p class="callout" id="own-account">CloudEase creates the bucket, the CloudFront address, and the related resources in the AWS account you connect.</p>
+<h2>How it works</h2>
+<ol class="steps">
+<li><strong>Connect AWS.</strong> Link the account that will hold the site.</li>
+<li><strong>Add the files.</strong> Upload a folder, a .zip, or a public Git URL.</li>
+<li><strong>Open the site.</strong> You get a live HTTPS address.</li>
+</ol>
 <p>
 <a class="primary" href="/login">Log in</a>
 <a class="secondary" href="/register">Register</a>

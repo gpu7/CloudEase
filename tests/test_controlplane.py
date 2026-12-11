@@ -3039,6 +3039,49 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert dashboard.index("</main>") < dashboard.index('class="site-footer"')
 
 
+def test_logged_out_home_is_a_landing_page(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", {}, store=store
+    )
+    assert status == 200
+    main = page.split("<main", 1)[1].split(">", 1)[1].split("</main>", 1)[0]
+    assert "<h1>Deploy your static site in one click.</h1>" in main
+    assert (
+        "CloudEase deploys your static site into your own AWS "
+        "(Amazon Web Services) account."
+    ) in main
+    assert "The files go in a private S3 bucket." in main
+    assert "Visitors use an HTTPS CloudFront address." in main
+    callout = main.split('id="own-account">', 1)[1].split("</p>", 1)[0]
+    assert callout == (
+        "CloudEase creates the bucket, the CloudFront address, and the "
+        "related resources in the AWS account you connect."
+    )
+    price = main.split('id="home-price">', 1)[1].split("</p>", 1)[0]
+    assert price == (
+        "7-day free trial, no card needed. Then $7 a month. "
+        "AWS bills your account separately."
+    )
+    assert '<a class="primary" href="/register">Start free trial</a>' in main
+    assert '<a class="primary" href="/login">Log in</a>' in main
+    assert '<a class="secondary" href="/register">Register</a>' in main
+    steps = main.split('<ol class="steps">', 1)[1].split("</ol>", 1)[0]
+    connect = steps.index("Connect AWS.")
+    upload = steps.index("Upload a folder, a .zip, or a public Git URL.")
+    live = steps.index("You get a live HTTPS address.")
+    assert connect < upload < live
+    assert 'class="site-footer"' not in page
+
+    token = _login(store)
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert "<h1>Dashboard</h1>" in dashboard
+    assert 'id="own-account"' not in dashboard
+
+
 def _register_alert(page: str) -> str:
     return html.unescape(
         page.split('id="message"', 1)[1].split(">", 1)[1].split("</p>", 1)[0]
