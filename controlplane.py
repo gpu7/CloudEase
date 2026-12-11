@@ -637,6 +637,9 @@ def _register(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method == "GET":
+        user_id, _username, _token = _session(store, headers)
+        if user_id is not None:
+            return _redirect("/")
         return _html(200, _hosted_register(register_page()))
     if method != "POST":
         return _missing()
@@ -810,6 +813,9 @@ def _login(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method == "GET":
+        user_id, _username, _token = _session(store, headers)
+        if user_id is not None:
+            return _redirect("/")
         return _html(200, _hosted_login())
     if method != "POST":
         return _missing()
