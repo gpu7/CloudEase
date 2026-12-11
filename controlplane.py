@@ -3160,11 +3160,24 @@ def _site_error(store: AccountStore, user_id: int, site: HostedSite) -> str:
     return f'<p class="alert" id="site-error-{site.id}">{html.escape(job.message)}</p>'
 
 
-def _site_status(site: HostedSite) -> str:
-    """Visible deploy state for a site row."""
+def _site_progress(site: HostedSite, job: HostedJob) -> str:
+    """Running or queued deploy, with a link back to the job page."""
+    label = "Deploying…" if job.status == "running" else "Waiting…"
+    href = html.escape(f"/jobs/{job.id}", quote=True)
+    return (
+        f'<span id="site-status-{site.id}" class="status run">{label}</span>'
+        f'<a id="job-link-{site.id}" href="{href}">View progress</a>'
+    )
+
+
+def _site_status(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Visible deploy state for a site row. A saved job survives a new session."""
+    job = store.latest_hosted_job(user_id, site.id)
+    if job is not None and job.kind == "deploy" and job.status in {"running", "queued"}:
+        return _site_progress(site, job)
     if _site_deployed(site):
-        return '<span class="status ok">Deployed</span>'
-    return '<span class="status">Not deployed</span>'
+        return f'<span id="site-status-{site.id}" class="status ok">Deployed</span>'
+    return f'<span id="site-status-{site.id}" class="status">Not deployed</span>'
 
 
 def _site_cost(store: AccountStore, site: HostedSite) -> str:
@@ -3222,7 +3235,7 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             f"""<li id="site-{site.id}">
 <div class="site-head">
 <span class="name">{html.escape(site.name)}</span>
-{_site_status(site)}
+{_site_status(store, user_id, site)}
 {cost}
 </div>
 <p class="url">{link}</p>
