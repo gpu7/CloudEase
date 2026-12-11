@@ -374,6 +374,7 @@ _HEAD_ROUTES = frozenset(
     {
         "/",
         "/billing/cancel",
+        "/connect/status",
         "/forgot",
         "/health",
         "/login",
@@ -461,6 +462,8 @@ def _control_request(
         return _upload_js(method)
     if route == "/connect/callback":
         return _callback(method, body, store)
+    if route == "/connect/status":
+        return _connect_status(method, received, store)
     if route == "/stripe/webhook":
         return _webhook(method, body, received, store)
     if route == "/stay":
@@ -1398,6 +1401,32 @@ def _webhook(
     except sqlite3.Error:
         return 500, "unavailable", [("Content-Type", "text/plain; charset=utf-8")]
     return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
+
+
+def _connect_status(
+    method: str,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    """Whether this session has finished Connect AWS. Does not mint a token."""
+    if method != "GET":
+        return _missing()
+    user_id, _username, _token = _session(store, headers)
+    if user_id is None:
+        return _status_body(401, "waiting")
+    state = "connected" if store.connected_account_id(user_id) else "waiting"
+    return _status_body(200, state)
+
+
+def _status_body(status: int, body: str) -> tuple[int, str, list[tuple[str, str]]]:
+    return (
+        status,
+        body,
+        [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+        ],
+    )
 
 
 def _callback_reject(reason: str) -> tuple[int, str, list[tuple[str, str]]]:
@@ -2626,6 +2655,8 @@ p.banner {
 ol#setup { margin: 0 0 1.25rem; padding-left: 1.25rem; }
 ol#setup li { margin: 0.35rem 0; }
 ol#setup li.ok { color: var(--ok); }
+ol#connect-steps { margin: 0 0 1rem; padding-left: 1.25rem; }
+ol#connect-steps li { margin: 0.35rem 0; }
 .upload-status { margin: 0.5rem 0; font-weight: 600; }
 ul#sites { margin: 0; padding: 0; list-style: none; }
 ul#sites > li {
@@ -2904,6 +2935,23 @@ def _role_name(role_arn: str) -> str:
     return ""
 
 
+_CONNECT_STEP_ITEMS = (
+    "<li>Sign in to AWS (or create an account)</li>"
+    "<li>Click Connect AWS and tick the IAM acknowledgment box</li>"
+    "<li>Wait about 2 minutes, then the page will refresh automatically</li>"
+)
+_AWS_SIGNUP = (
+    '<p><a id="aws-account" href="https://aws.amazon.com/free/" '
+    'target="_blank" rel="noopener">Need an AWS account?</a></p>'
+)
+
+
+def _connect_guidance(watch: bool) -> str:
+    """Numbered connect steps. Only a live launch link is polled."""
+    mark = ' data-watch="1"' if watch else ""
+    return f'<ol id="connect-steps"{mark}>{_CONNECT_STEP_ITEMS}</ol>{_AWS_SIGNUP}'
+
+
 def _connect_html(store: AccountStore, user_id: int, token: str) -> str:
     account_id = store.connected_account_id(user_id)
     if account_id:
@@ -2940,19 +2988,21 @@ Connect AWS again to launch a new stack.</p>
         )
         return (
             '<p class="status">Not connected</p>'
-            f'<p><a class="primary" id="connect" href="{href}">Connect AWS</a></p>'
+            f"{_connect_guidance(True)}"
+            f'<p><a class="primary" id="connect" href="{href}" '
+            'target="_blank" rel="noopener">Connect AWS</a></p>'
             '<p id="connect-creates">What this creates: a deploy role '
             "that can update or delete only CloudFront distributions "
             "and certificates tagged cloudease, "
             "plus a one-time Lambda and its role. "
             "Delete the stack to revoke access. "
             f"See the {link}.</p>"
-            "<p>After the stack finishes, reload this page. "
-            "You do not copy a role ARN or an external id.</p>"
+            "<p>You do not copy a role ARN or an external id.</p>"
         )
     note = TEMPLATE_NOTE if published else OPERATOR_NOTE
     return (
         '<p class="status">Not connected</p>'
+        f"{_connect_guidance(False)}"
         '<p><button id="connect" disabled>Connect AWS</button></p>'
         f'<p id="connect-note">{html.escape(note)}</p>'
     )
@@ -3037,6 +3087,22 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 });
+function watchConnection() {
+  var steps = document.getElementById("connect-steps");
+  if (!steps || steps.getAttribute("data-watch") !== "1") return;
+  var timer = setInterval(function () {
+    fetch("/connect/status", { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) { return response.text(); })
+      .then(function (body) {
+        if (body.indexOf("connected") === 0) {
+          clearInterval(timer);
+          window.location.reload();
+        }
+      })
+      .catch(function () {});
+  }, 15000);
+}
+watchConnection();
 """
 
 

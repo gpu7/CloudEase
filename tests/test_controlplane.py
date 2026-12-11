@@ -274,6 +274,7 @@ def test_missing_bucket_disables_connect(
     assert '<button id="connect" disabled>' in page
     assert "raw.githubusercontent.com" not in page
     assert "CloudFormation template" not in page
+    _assert_connect_steps(page, watch=False)
 
 
 def test_signing_failure_disables_connect(
@@ -297,6 +298,7 @@ def test_signing_failure_disables_connect(
     assert '<button id="connect" disabled>' in page
     assert "raw.githubusercontent.com" not in page
     assert "CloudFormation template" not in page
+    _assert_connect_steps(page, watch=False)
 
 
 @pytest.mark.parametrize(
@@ -320,6 +322,39 @@ def test_bad_or_blank_deployer_arn_does_not_build_a_url(
     assert note == controlplane.OPERATOR_NOTE
     assert '<button id="connect" disabled>' in page
     assert "CloudFormation template" not in page
+    _assert_connect_steps(page, watch=False)
+
+
+_CONNECT_STEPS = (
+    "Sign in to AWS (or create an account)",
+    "Click Connect AWS and tick the IAM acknowledgment box",
+    "Wait about 2 minutes, then the page will refresh automatically",
+)
+
+
+def _connection_count(store: accounts.AccountStore) -> int:
+    with sqlite3.connect(store.path) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM connections").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def _assert_connect_steps(page: str, *, watch: bool) -> None:
+    steps = page.split('id="connect-steps"', 1)[1].split("</ol>", 1)[0]
+    if watch:
+        assert steps.startswith(' data-watch="1"')
+    else:
+        assert "data-watch" not in steps
+    cursor = 0
+    for sentence in _CONNECT_STEPS:
+        found = steps.find(sentence, cursor)
+        assert found >= cursor
+        cursor = found + len(sentence)
+    link = page.split('id="aws-account"', 1)[1].split("</a>", 1)[0]
+    assert 'href="https://aws.amazon.com/free/"' in link
+    assert 'target="_blank"' in link
+    assert 'rel="noopener"' in link
+    assert ">Need an AWS account?" in link
 
 
 def _connect_href(page: str) -> str:
@@ -519,6 +554,7 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     assert 'id="account"' not in page
     assert 'id="connect" href="' in page
     assert "Connect AWS" in page
+    assert 'target="_blank"' in page.split('id="connect" href="', 1)[1].split(">", 1)[0]
     assert "What this creates" in page
     assert "tagged cloudease" in page
     assert "Delete the stack to revoke access." in page
@@ -532,6 +568,104 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     assert EXTERNAL not in page
     assert other_role not in page
     assert other_external not in page
+    _assert_connect_steps(page, watch=True)
+    assert "reload this page" not in page
+    assert "You do not copy a role ARN or an external id." in page
+
+
+def test_connect_steps_refresh_when_the_stack_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    _forbid_aws(monkeypatch)
+    monkeypatch.setattr(controlplane, "connect_template_url", lambda: TEMPLATE_URL)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+
+    before = _connection_count(store)
+    status, body, headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == "waiting"
+    assert dict(headers)["Cache-Control"] == "no-store"
+    assert dict(headers)["Content-Type"].startswith("text/plain")
+    status, body, _headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == "waiting"
+    assert _connection_count(store) == before
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    _assert_connect_steps(page, watch=True)
+    assert "What this creates" in page
+    assert "tagged cloudease" in page
+    assert "Delete the stack to revoke access." in page
+    assert ">CloudFormation template</a>" in page
+    assert html.escape(TEMPLATE_URL, quote=True) in page
+    assert "reload this page" not in page
+    assert "You do not copy a role ARN or an external id." in page
+    anchor = page.split('id="connect" href="', 1)[1].split(">", 1)[0]
+    assert 'target="_blank"' in anchor
+    assert 'rel="noopener"' in anchor
+    assert "<script>" not in page
+    minted = _connection_count(store)
+    assert minted == before + 1
+    status, body, _headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert body == "waiting"
+    assert _connection_count(store) == minted
+
+    _connect(store, user_id)
+    status, body, headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == "connected"
+    assert ROLE not in body
+    assert EXTERNAL not in body
+    assert "123456789012" not in body
+    assert dict(headers)["Cache-Control"] == "no-store"
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert 'id="connect-steps"' not in page
+    assert 'id="aws-account"' not in page
+    assert 'class="status ok">Connected' in page
+
+    status, body, headers = controlplane.control_request(
+        "GET", "/connect/status", b"", {}, store=store
+    )
+    assert status == 401
+    assert body == "waiting"
+    assert dict(headers)["Cache-Control"] == "no-store"
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == ""
+    assert dict(headers)["Cache-Control"] == "no-store"
+    status, _body, _headers = controlplane.control_request(
+        "POST", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 404
+
+    status, script, _headers = controlplane.control_request(
+        "GET", "/upload.js", b"", {}, store=store
+    )
+    assert status == 200
+    assert "/connect/status" in script
+    assert "window.location.reload" in script
+    assert "data-watch" in script
+    assert "<script" not in script
 
 
 def _connect_as(
