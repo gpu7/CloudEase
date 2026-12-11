@@ -2998,6 +2998,25 @@ def test_register_shows_rules_and_styles_errors(tmp_path: Path) -> None:
     assert _register_alert(short) == accounts.PASSWORD_RULE
     assert 'class="alert" id="message" role="alert"' in short
 
+    status, used, _headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "bea",
+                "email": "ada@example.com",
+                "password": "password1",
+                "confirm": "password1",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert _register_alert(used) == "That email is already on an account."
+    assert 'class="alert" id="message" role="alert"' in used
+
 
 def test_signed_in_visit_to_login_or_register_goes_to_the_dashboard(
     tmp_path: Path,
@@ -4226,6 +4245,8 @@ def test_password_reset_mail_hides_the_token(tmp_path: Path) -> None:
     payload = json.loads(base64.b64decode(encoded))
     assert payload["kind"] == "reset"
     assert payload["to"] == "ada@example.com"
+    assert "one hour" in payload["text"]
+    assert "24 hours" not in payload["text"]
     token = payload["text"].split("token=", 1)[1].split()[0]
     assert token not in page
     with sqlite3.connect(store.path) as connection:
@@ -5145,6 +5166,8 @@ def test_email_verification_blocks_reset_and_deploy(
     payload = _mail_payload(headers)
     assert payload["kind"] == "verify"
     assert payload["to"] == "ada@example.com"
+    assert "24 hours" in payload["text"]
+    assert "one hour" not in payload["text"]
     first = _mail_token(payload)
     assert first not in page
     assert first not in _location(headers)
@@ -5175,8 +5198,9 @@ def test_email_verification_blocks_reset_and_deploy(
         {},
         store=store,
     )
-    assert status == 200
-    assert controlplane.RESET_SENT in forgot
+    assert status == 400
+    assert "Verify your email before you reset the password." in forgot
+    assert controlplane.RESET_SENT not in forgot
     assert controlplane._MAIL_HEADER not in dict(headers)
 
     status, dashboard, _headers = controlplane.control_request(

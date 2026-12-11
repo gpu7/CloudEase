@@ -283,13 +283,13 @@ def test_register_names_a_taken_username_and_keeps_a_shared_email(
     )
     assert "ada@example.com" not in logged
 
-    status, _page, headers = deploy.ui_request(
+    status, page, _headers = deploy.ui_request(
         "POST",
         "/register",
         _body(
             {
                 "username": "bea",
-                "email": "ada@example.com",
+                "email": "ADA@example.com",
                 "password": PASSWORD,
                 "confirm": PASSWORD,
             }
@@ -297,11 +297,16 @@ def test_register_names_a_taken_username_and_keeps_a_shared_email(
         None,
         store,
     )
-    assert status == 303
+    assert status == 400
+    assert _message(page) == "That email is already on an account."
+    logged = capsys.readouterr().err
     assert (
-        _user(store, dict(headers)["Set-Cookie"].split("=", 1)[1].split(";", 1)[0])[1]
-        == "bea"
+        logged.strip()
+        == "CloudEase event=register_failed reason=email_taken email_taken=1"
     )
+    assert "ada@example.com" not in logged
+    assert "ADA@example.com" not in logged
+    assert "bea" not in logged
 
     fresh = _store(tmp_path / "constraint")
     fresh.register("ada", PASSWORD, PASSWORD, email="ada@example.com")
@@ -1497,7 +1502,14 @@ def test_password_reset_is_single_use(tmp_path: Path) -> None:
     token = store.register("ada", PASSWORD, PASSWORD, email="Ada@Example.com")
     user_id, _username = store.user_for_token(token)
     assert store.email_is_verified(user_id) is False
-    assert store.start_email_reset("ada@example.com") is None
+    with pytest.raises(
+        accounts.AccountError, match="Verify your email before you reset"
+    ):
+        store.start_email_reset("ada@example.com")
+    with sqlite3.connect(store.path) as connection:
+        count = connection.execute("SELECT COUNT(*) FROM password_resets").fetchone()
+    assert count is not None
+    assert int(count[0]) == 0
     raw = "reset-token"
     with sqlite3.connect(store.path) as connection:
         connection.execute(
@@ -1513,6 +1525,14 @@ def test_password_reset_is_single_use(tmp_path: Path) -> None:
         connection.execute("DELETE FROM password_resets WHERE user_id = ?", (user_id,))
     verify = store.start_email_verification(user_id)
     assert verify is not None
+    with sqlite3.connect(store.path) as connection:
+        expires = connection.execute(
+            "SELECT expires_at FROM email_verifications"
+        ).fetchone()
+    assert expires is not None
+    when = datetime.strptime(expires[0], "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC)
+    window = when - datetime.now(UTC)
+    assert timedelta(hours=23) < window < timedelta(hours=24, minutes=1)
     store.confirm_email(verify)
     assert store.email_is_verified(user_id) is True
     assert store.start_email_reset("nobody@example.com") is None
@@ -1537,6 +1557,29 @@ def test_password_reset_is_single_use(tmp_path: Path) -> None:
     assert store.user_for_token(fresh) is not None
     with pytest.raises(accounts.AccountError):
         store.login("ada", PASSWORD)
+
+
+def test_shared_email_reset_uses_the_verified_account(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", PASSWORD, PASSWORD, email="ada@example.com")
+    user_id, _username = store.user_for_token(token)
+    verify = store.start_email_verification(user_id)
+    assert verify is not None
+    store.confirm_email(verify)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            INSERT INTO users (username, salt, password_hash, email, email_verified)
+            SELECT 'bea', salt, password_hash, email, 0 FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+    reset = store.start_email_reset("ada@example.com")
+    assert reset is not None
+    with sqlite3.connect(store.path) as connection:
+        owner = connection.execute("SELECT user_id FROM password_resets").fetchone()
+    assert owner is not None
+    assert int(owner[0]) == user_id
 
 
 def test_existing_accounts_stay_verified(tmp_path: Path) -> None:
@@ -1572,7 +1615,10 @@ def test_existing_accounts_stay_verified(tmp_path: Path) -> None:
     session = store.register("bea", PASSWORD, PASSWORD, email="bea@example.com")
     bea, _username = store.user_for_token(session)
     assert store.email_is_verified(bea) is False
-    assert store.start_email_reset("bea@example.com") is None
+    with pytest.raises(
+        accounts.AccountError, match="Verify your email before you reset"
+    ):
+        store.start_email_reset("bea@example.com")
     assert store.email_is_verified(store.ensure_user("bot")) is True
 
 

@@ -930,7 +930,7 @@ def _verify_mail(address: str, token: str) -> list[tuple[str, str]]:
     text = (
         "Verify your CloudEase email.\n\n"
         f"{link}\n\n"
-        "This link works for one hour and can be used once.\n"
+        "This link works for 24 hours and can be used once.\n"
         "If you did not create a CloudEase account, you can ignore this email.\n"
     )
     payload = json.dumps(
@@ -963,7 +963,10 @@ def _forgot(
     if _over_limit(store, buckets):
         return _html(429, _forgot_form(WAIT_MESSAGE, address))
     _note_limits(store, buckets)
-    reset_token = store.start_email_reset(address)
+    try:
+        reset_token = store.start_email_reset(address)
+    except AccountError as exc:
+        return _html(400, _forgot_form(str(exc), address))
     mail: list[tuple[str, str]] = []
     if reset_token:
         mail = _reset_mail(address, reset_token)
