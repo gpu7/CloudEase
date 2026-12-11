@@ -2540,6 +2540,58 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert dashboard.index("</main>") < dashboard.index('class="site-footer"')
 
 
+def test_signed_in_visit_to_login_or_register_goes_to_the_dashboard(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    status, login, _headers = controlplane.control_request(
+        "GET", "/login", b"", {}, store=store
+    )
+    assert status == 200
+    assert "<h1>Sign in to CloudEase</h1>" in login
+    status, register, _headers = controlplane.control_request(
+        "GET", "/register", b"", {}, store=store
+    )
+    assert status == 200
+    assert "<h1>Create your CloudEase account</h1>" in register
+
+    token = _login(store)
+    for path in ("/login", "/register"):
+        status, page, headers = controlplane.control_request(
+            "GET", path, b"", _cookie(token), store=store
+        )
+        assert status == 303
+        assert _location(headers) == "/"
+        assert "Set-Cookie" not in dict(headers)
+        assert "<h1>Sign in to CloudEase</h1>" not in page
+        assert "<h1>Create your CloudEase account</h1>" not in page
+
+    status, login, headers = controlplane.control_request(
+        "GET", "/login", b"", _cookie("not-a-session"), store=store
+    )
+    assert status == 200
+    assert "<h1>Sign in to CloudEase</h1>" in login
+    assert "Location" not in dict(headers)
+
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "wrong-password"}, ""),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert "Unknown username or password." in page
+    assert "Location" not in dict(headers)
+
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/login", b"", _cookie(token), store=store
+    )
+    assert status == 303
+    assert body == ""
+    assert _location(headers) == "/"
+
+
 def test_hosted_login_and_logout_set_the_marketing_nav_flag(tmp_path: Path) -> None:
     store = _store(tmp_path)
     hosted = "https://cloudease-control-plane.cloudease.workers.dev"
