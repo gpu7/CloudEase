@@ -1947,7 +1947,7 @@ def test_deploy_form_sends_the_relative_folder_path(tmp_path: Path) -> None:
     note = page.split('id="upload-note">', 1)[1].split("</p>", 1)[0]
     assert "index.html" in note
     assert "or a .zip of that folder" in note
-    assert "the folder or zip is deployed" in note
+    assert "Use a folder or a Git URL, not both." in note
     assert 'id="zip-note"' in page
     assert controlplane._ZIP_NOTE in page
     assert 'accept=".zip,application/zip"' in page

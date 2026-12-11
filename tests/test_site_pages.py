@@ -44,6 +44,7 @@ def test_footers_name_the_operator() -> None:
 QUESTIONS = (
     "What does CloudEase do?",
     "How do I deploy a site?",
+    "What are the deploy limits?",
     "Does it support HTTPS?",
     "Is there a firewall / WAF?",
     "How do updates and redeploys work?",
@@ -76,6 +77,12 @@ def test_faq_page_lists_the_customer_questions() -> None:
     assert 'href="/faq/"' in home_nav
     assert "https://cloudease.us/faq/" in (ROOT / "site" / "sitemap.xml").read_text()
     assert "Is there a bot or API?" not in page
+    assert "The Git repository must be public." in page
+    assert (
+        "CloudEase does not run a build step, so the files must already be the finished site."
+        in page
+    )
+    assert "The site must be 20 MB or smaller." in page
     assert "Basic firewall (WAF)" in page
     assert "It stays off until you do." in page
     assert "$6.62" in page
