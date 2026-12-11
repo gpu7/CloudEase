@@ -12,7 +12,7 @@ test("support mail still goes to the proton address", () => {
   });
   assert.equal(mail.binding, "EMAIL");
   assert.equal(mail.message.to, SUPPORT_TO);
-  assert.equal(mail.message.to, "richardcaseyhpc@protonmail.com");
+  assert.equal(mail.message.to, "cloudease@protonmail.com");
   assert.equal(mail.message.from, FROM);
   assert.equal(mail.message.replyTo, "ada@example.com");
   assert.equal(mail.message.subject, "CloudEase support");

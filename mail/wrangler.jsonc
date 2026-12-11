@@ -6,7 +6,7 @@
   "send_email": [
     {
       "name": "EMAIL",
-      "destination_address": "richardcaseyhpc@protonmail.com",
+      "destination_address": "cloudease@protonmail.com",
       "allowed_sender_addresses": ["contact@cloudease.us"]
     },
     {
