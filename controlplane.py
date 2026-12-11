@@ -1673,7 +1673,16 @@ def _destroy(
     typed = fields.get("confirm", "").strip()
     if typed != site.name:
         note = "Type the site name to destroy this site." if typed else ""
-        return _html(200, _confirm_page(token, site.id, site.name, note))
+        return _html(
+            200,
+            _confirm_page(
+                token,
+                site.id,
+                site.name,
+                _site_state(store, site),
+                note,
+            ),
+        )
     if store.connection_secrets(user_id) is None:
         return _dashboard(
             400,
@@ -3483,7 +3492,24 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
     return note + '<ul id="sites">' + "".join(items) + "</ul>"
 
 
-def _confirm_page(token: str, site_id: int, name: str, message: str = "") -> str:
+def _removal_items(state: dict[str, str]) -> str:
+    """Lines for resources this destroy will delete."""
+    items = ["The CloudFront distribution", "The S3 bucket"]
+    if state.get("web_acl_name") and state.get("web_acl_id"):
+        items.append("The WAF")
+    if state.get("certificate_arn") and state.get("certificate_requested") == "true":
+        items.append("The certificate")
+    items.append("The saved upload copy")
+    return "\n".join(f"<li>{item}</li>" for item in items)
+
+
+def _confirm_page(
+    token: str,
+    site_id: int,
+    name: str,
+    state: dict[str, str],
+    message: str = "",
+) -> str:
     safe = html.escape(name)
     note = f'<p class="alert">{html.escape(message)}</p>' if message else ""
     return _page(
@@ -3493,11 +3519,7 @@ def _confirm_page(token: str, site_id: int, name: str, message: str = "") -> str
 <h1>Destroy {safe}?</h1>
 <p>This removes:</p>
 <ul>
-<li>The CloudFront distribution</li>
-<li>The S3 bucket</li>
-<li>The WAF</li>
-<li>The certificate</li>
-<li>The saved upload copy</li>
+{_removal_items(state)}
 </ul>
 <p>This cannot be undone.</p>
 {note}

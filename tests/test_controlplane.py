@@ -2127,8 +2127,8 @@ def test_redeploy_and_destroy_use_the_saved_role(
     assert "Destroy this site" in page
     assert "CloudFront distribution" in page
     assert "S3 bucket" in page
-    assert "The WAF" in page
-    assert "The certificate" in page
+    assert "The WAF" not in page
+    assert "The certificate" not in page
     assert "saved upload copy" in page
     assert "cannot be undone" in page
     assert "Type docs to confirm" in page
@@ -2160,6 +2160,108 @@ def test_redeploy_and_destroy_use_the_saved_role(
     assert destroys[0]["external_id"] == EXTERNAL
     assert callable(destroys[0]["progress"])
     assert store.list_hosted_sites(user_id) == []
+
+
+def test_destroy_confirm_lists_only_attached_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    destroyed: list[Path] = []
+
+    def fake_destroy(folder: Path, **_kwargs: object) -> None:
+        destroyed.append(folder)
+
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    root = controlplane.sites_root_for(store)
+    certificate = "arn:aws:acm:us-east-1:123456789012:certificate/abc"
+
+    def add(name: str, state: dict[str, str]) -> int:
+        folder = root / name
+        folder.mkdir()
+        if state:
+            deploy.save_state(folder, state)
+        return store.add_hosted_site(user_id, name, "upload", name, str(folder))
+
+    def open_confirm(site_id: int, typed: str = "") -> tuple[int, str]:
+        fields = {"site_id": str(site_id)}
+        if typed:
+            fields["confirm"] = typed
+        status, page, _headers = controlplane.control_request(
+            "POST",
+            "/destroy",
+            _form(fields, token),
+            _cookie(token),
+            store=store,
+        )
+        return status, page
+
+    plain = add("plain", {})
+    status, page = open_confirm(plain)
+    assert status == 200
+    assert "The CloudFront distribution" in page
+    assert "The S3 bucket" in page
+    assert "saved upload copy" in page
+    assert "The WAF" not in page
+    assert "The certificate" not in page
+    assert "Type plain to confirm" in page
+
+    guarded = add("guarded", {"web_acl_name": "cloudease-1", "web_acl_id": "acl-1"})
+    status, page = open_confirm(guarded)
+    assert status == 200
+    assert "The WAF" in page
+    assert "The certificate" not in page
+
+    borrowed = add("borrowed", {"certificate_arn": certificate})
+    store.set_hosted_site_certificate(
+        user_id, borrowed, "docs.example.com", certificate
+    )
+    status, page = open_confirm(borrowed)
+    assert status == 200
+    assert "The WAF" not in page
+    assert "The certificate" not in page
+
+    named = add(
+        "named",
+        {"certificate_arn": certificate, "certificate_requested": "true"},
+    )
+    status, page = open_confirm(named)
+    assert status == 200
+    assert "The certificate" in page
+    assert "The WAF" not in page
+
+    full = add(
+        "full",
+        {
+            "web_acl_name": "cloudease-1",
+            "web_acl_id": "acl-1",
+            "certificate_arn": certificate,
+            "certificate_requested": "true",
+        },
+    )
+    status, page = open_confirm(full, "nope")
+    assert status == 200
+    assert "The WAF" in page
+    assert "The certificate" in page
+    assert "Type the site name to destroy this site." in page
+    assert "Type full to confirm" in page
+    assert destroyed == []
+
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/destroy",
+        _form({"site_id": str(full), "confirm": "full"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert len(destroyed) == 1
+    assert store.get_hosted_site(user_id, full) is None
 
 
 def test_redeploy_folder_replaces_the_saved_copy(
