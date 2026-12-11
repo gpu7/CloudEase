@@ -111,7 +111,10 @@ def test_register_stores_an_email_and_still_allows_a_blank_one(
     assert status == 400
     assert _message(page) == "Enter an email address."
     assert "<h1>Create your CloudEase account</h1>" in page
-    assert "7-day free trial" in page
+    assert (
+        "A new account starts a 7-day trial. "
+        "Subscribe before it ends to keep deploying."
+    ) in page
     assert 'autocomplete="email"' in page
     assert 'autocomplete="new-password"' in page
     assert 'href="https://cloudease.us/terms/"' in page

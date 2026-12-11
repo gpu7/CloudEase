@@ -1766,7 +1766,7 @@ def register_page(message: str = "", username: str = "", email: str = "") -> str
 <main class="auth">
 <section class="card">
 <h1>Create your CloudEase account</h1>
-<p>A new account includes a {TRIAL_DAYS}-day free trial.</p>
+<p>A new account starts a {TRIAL_DAYS}-day trial. Subscribe before it ends to keep deploying.</p>
 <form method="post" action="/register">
 {csrf_input()}
 <p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
@@ -1891,18 +1891,18 @@ def plan_label(plan: Plan) -> str:
     if plan.status == "active":
         return f"Active. {PLAN_PRICE}."
     if plan.expired:
-        return f"Free trial ended. Then {PLAN_PRICE}."
+        return "Your trial ended. Subscribe to keep deploying."
     if plan.status == "trial":
         days = _trial_days_left(plan.trial_ends)
         if days is None:
-            return f"Free trial. Then {PLAN_PRICE}."
+            return "Your trial is on. Subscribe to keep deploying."
         if days < 0:
-            return f"Free trial ended. Then {PLAN_PRICE}."
+            return "Your trial ended. Subscribe to keep deploying."
         if days == 0:
-            return f"Free trial: less than 1 day left. Then {PLAN_PRICE}."
+            return "Your trial: less than 1 day left. Subscribe to keep deploying."
         if days == 1:
-            return f"Free trial: 1 day left. Then {PLAN_PRICE}."
-        return f"Free trial: {days} days left. Then {PLAN_PRICE}."
+            return "Your trial: 1 day left. Subscribe to keep deploying."
+        return f"Your trial: {days} days left. Subscribe to keep deploying."
     return "Inactive."
 
 
