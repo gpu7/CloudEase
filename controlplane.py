@@ -3295,7 +3295,7 @@ def _deploy_form(token: str, ready: bool, reason: str) -> str:
 <p class="hint" id="zip-note">{_ZIP_NOTE}</p>
 <p id="upload-note">Upload a folder of static files, such as index.html,
 CSS, JavaScript, and images, or a .zip of that folder.
-If you also paste a Git URL, the folder or zip is deployed.</p>
+Use a folder or a Git URL, not both.</p>
 <p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"{off}></label></p>
 {_domain_field()}
 {_waf_field(False)}
