@@ -36,9 +36,16 @@ def test_home_footer_links_to_terms_and_privacy() -> None:
 def test_footers_name_the_operator() -> None:
     for name in PAGES:
         footer = _page(name).split('<footer class="site-footer">', 1)[1]
-        assert "Operated by Richard Casey." in footer
+        assert "richard casey" not in footer.lower()
         assert f'href="mailto:{EMAIL}"' in footer
         assert EMAIL in footer
+
+
+def test_pages_do_not_name_a_person() -> None:
+    pages = list((ROOT / "site").rglob("*.html"))
+    assert pages
+    for path in pages:
+        assert "richard casey" not in path.read_text().lower()
 
 
 QUESTIONS = (

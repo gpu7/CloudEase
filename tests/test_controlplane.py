@@ -2990,7 +2990,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in login
     assert all(link in login for link in links)
     assert all(link in login for link in footer)
-    assert "Operated by Richard Casey." in login
+    assert "richard casey" not in login.lower()
     assert 'href="mailto:cloudease@protonmail.com"' in login
     assert 'class="auth"' in login
     assert "<h1>Sign in to CloudEase</h1>" in login
@@ -3007,7 +3007,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in register
     assert all(link in register for link in links)
     assert all(link in register for link in footer)
-    assert "Operated by Richard Casey." in register
+    assert "richard casey" not in register.lower()
     assert 'class="auth"' in register
     assert "<h1>Create your CloudEase account</h1>" in register
     assert 'href="https://cloudease.us/faq/"' in register
@@ -3019,7 +3019,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in landing
     assert all(link in landing for link in links)
     assert 'class="site-footer"' not in landing
-    assert "Operated by Richard Casey." not in landing
+    assert "richard casey" not in landing.lower()
 
     token = _login(store)
     status, dashboard, _headers = controlplane.control_request(
@@ -3029,7 +3029,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in dashboard
     assert all(link in dashboard for link in links)
     assert all(link in dashboard for link in footer)
-    assert "Operated by Richard Casey." in dashboard
+    assert "richard casey" not in dashboard.lower()
     assert 'href="mailto:cloudease@protonmail.com"' in dashboard
     assert (
         dashboard.index('class="brand"')
@@ -4429,6 +4429,7 @@ def test_password_reset_mail_hides_the_token(tmp_path: Path) -> None:
     assert "one hour" in payload["text"]
     assert "24 hours" not in payload["text"]
     assert "protonmail.com" not in payload["text"]
+    assert "richard casey" not in payload["text"].lower()
     token = payload["text"].split("token=", 1)[1].split()[0]
     assert token not in page
     with sqlite3.connect(store.path) as connection:
@@ -5351,6 +5352,7 @@ def test_email_verification_blocks_reset_and_deploy(
     assert "24 hours" in payload["text"]
     assert "one hour" not in payload["text"]
     assert "protonmail.com" not in payload["text"]
+    assert "richard casey" not in payload["text"].lower()
     first = _mail_token(payload)
     assert first not in page
     assert first not in _location(headers)
