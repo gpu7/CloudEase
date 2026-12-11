@@ -2881,6 +2881,38 @@ def test_checked_firewall_is_sent_to_deploy(
     assert calls[-1]["drop_web_acl"] is True
 
 
+def test_dashboard_names_an_open_and_ended_trial(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    plan = store.plan_for(user_id)
+    assert plan.status == "trial"
+    shown = page.split('id="plan">', 1)[1].split("</p>", 1)[0]
+    assert shown == accounts.plan_label(plan)
+    assert shown.endswith("Subscribe to keep deploying.")
+    assert "days left" in shown
+    assert ">Subscribe</button>" in page
+
+    connection = sqlite3.connect(store.path)
+    connection.execute(
+        "UPDATE users SET trial_ends = ? WHERE id = ?",
+        ("2000-01-01 00:00:00 UTC", user_id),
+    )
+    connection.commit()
+    connection.close()
+    status, ended, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    line = ended.split('id="plan">', 1)[1].split("</p>", 1)[0]
+    assert line == "Your trial ended. Subscribe to keep deploying."
+    assert ">Subscribe</button>" in ended
+
+
 def test_dashboard_shows_a_test_mode_badge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

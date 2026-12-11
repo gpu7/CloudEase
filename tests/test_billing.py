@@ -305,14 +305,17 @@ def test_plan_label_names_the_trial_and_the_price() -> None:
     soon = datetime.now(UTC) + timedelta(days=6, hours=2)
     ends = soon.strftime("%Y-%m-%d %H:%M:%S UTC")
     trial = accounts.Plan(status="trial", trial_ends=ends, expired=False)
-    assert accounts.plan_label(trial) == "Free trial: 6 days left. Then $7/month."
+    assert (
+        accounts.plan_label(trial)
+        == "Your trial: 6 days left. Subscribe to keep deploying."
+    )
     one = datetime.now(UTC) + timedelta(days=1, hours=2)
     one_ends = one.strftime("%Y-%m-%d %H:%M:%S UTC")
     assert (
         accounts.plan_label(
             accounts.Plan(status="trial", trial_ends=one_ends, expired=False)
         )
-        == "Free trial: 1 day left. Then $7/month."
+        == "Your trial: 1 day left. Subscribe to keep deploying."
     )
     short = datetime.now(UTC) + timedelta(hours=3)
     short_ends = short.strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -320,10 +323,20 @@ def test_plan_label_names_the_trial_and_the_price() -> None:
         accounts.plan_label(
             accounts.Plan(status="trial", trial_ends=short_ends, expired=False)
         )
-        == "Free trial: less than 1 day left. Then $7/month."
+        == "Your trial: less than 1 day left. Subscribe to keep deploying."
     )
+    unread = accounts.Plan(status="trial", trial_ends="not-a-date", expired=False)
+    assert (
+        accounts.plan_label(unread) == "Your trial is on. Subscribe to keep deploying."
+    )
+    past = accounts.Plan(
+        status="trial", trial_ends="2000-01-01 00:00:00 UTC", expired=False
+    )
+    assert accounts.plan_label(past) == "Your trial ended. Subscribe to keep deploying."
     ended = accounts.Plan(status="inactive", trial_ends=ends, expired=True)
-    assert accounts.plan_label(ended) == "Free trial ended. Then $7/month."
+    assert (
+        accounts.plan_label(ended) == "Your trial ended. Subscribe to keep deploying."
+    )
     active = accounts.Plan(status="active", trial_ends="", expired=False)
     assert accounts.plan_label(active) == "Active. $7/month."
     inactive = accounts.Plan(status="inactive", trial_ends="", expired=False)
