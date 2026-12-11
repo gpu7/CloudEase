@@ -2540,6 +2540,71 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert dashboard.index("</main>") < dashboard.index('class="site-footer"')
 
 
+def _register_alert(page: str) -> str:
+    return html.unescape(
+        page.split('id="message"', 1)[1].split(">", 1)[1].split("</p>", 1)[0]
+    )
+
+
+def test_register_shows_rules_and_styles_errors(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/register", b"", {}, store=store
+    )
+    assert status == 200
+    assert 'id="username-rule"' in page
+    assert accounts.USERNAME_RULE in page
+    assert 'id="password-rule"' in page
+    assert accounts.PASSWORD_RULE in page
+    assert 'id="message"' not in page
+
+    store.register("ada", "password1", "password1", email="ada@example.com")
+    status, taken, _headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "ada",
+                "email": "new@example.com",
+                "password": "password1",
+                "confirm": "password1",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert _register_alert(taken) == "That username is already registered."
+    assert "That username is already registered." not in taken.split("<main", 1)[0]
+    card = taken.split('<section class="card">', 1)[1]
+    assert 'class="alert" id="message" role="alert"' in card
+    assert 'id="username-rule"' in card
+    assert accounts.USERNAME_RULE in card
+    assert 'id="password-rule"' in card
+    assert accounts.PASSWORD_RULE in card
+    assert "p.alert" in taken
+
+    status, short, _headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "bea",
+                "email": "bea@example.com",
+                "password": "short",
+                "confirm": "short",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert _register_alert(short) == accounts.PASSWORD_RULE
+    assert 'class="alert" id="message" role="alert"' in short
+
+
 def test_signed_in_visit_to_login_or_register_goes_to_the_dashboard(
     tmp_path: Path,
 ) -> None:

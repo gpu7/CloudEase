@@ -25,6 +25,7 @@ from pathlib import Path
 
 COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
+PASSWORD_RULE = f"Password must be at least {MIN_PASSWORD} characters."
 TRIAL_DAYS = 7
 GRACE_DAYS = 7
 PLAN_PRICE = "$7/month"
@@ -40,6 +41,7 @@ INACTIVE_MESSAGE = (
 )
 _PLANS = frozenset({"trial", "active", "inactive"})
 _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
+USERNAME_RULE = "Username must be 1 to 64 letters, numbers, or . _ @ + -."
 _LOGIN_FAILED = "Unknown username or password."
 _USERNAME_TAKEN = "That username is already registered."
 _USERNAME_AND_EMAIL_TAKEN = (
@@ -351,7 +353,7 @@ def csrf_input(session_token: str = "") -> str:
 def _normalize_username(value: str) -> str:
     name = value.strip().lower()
     if _USERNAME.fullmatch(name) is None:
-        raise AccountError("Username must be 1 to 64 letters, numbers, or . _ @ + -.")
+        raise AccountError(USERNAME_RULE)
     return name
 
 
@@ -557,7 +559,7 @@ class AccountStore:
         if password != confirm:
             raise AccountError("Those passwords do not match.")
         if len(password) < MIN_PASSWORD:
-            raise AccountError("Password must be at least 8 characters.")
+            raise AccountError(PASSWORD_RULE)
         salt = secrets.token_bytes(16)
         digest = _hash_password(password, salt)
         try:
@@ -1132,7 +1134,7 @@ class AccountStore:
         if password != confirm:
             raise AccountError("Those passwords do not match.")
         if len(password) < MIN_PASSWORD:
-            raise AccountError("Password must be at least 8 characters.")
+            raise AccountError(PASSWORD_RULE)
         digest = _token_hash(token) if token else ""
         with self._connect() as conn:
             row = None
@@ -1757,20 +1759,27 @@ def login_page(message: str = "", username: str = "") -> str:
 
 
 def register_page(message: str = "", username: str = "", email: str = "") -> str:
-    note = f"<p>{html.escape(message)}</p>" if message else ""
+    note = (
+        f'<p class="alert" id="message" role="alert">{html.escape(message)}</p>'
+        if message
+        else ""
+    )
     value = html.escape(username, quote=True)
     address = html.escape(email, quote=True)
+    username_rule = html.escape(USERNAME_RULE)
+    password_rule = html.escape(PASSWORD_RULE)
     return _page(
         "Create your CloudEase account",
-        f"""{note}
-<main class="auth">
+        f"""<main class="auth">
 <section class="card">
-<h1>Create your CloudEase account</h1>
+{note}<h1>Create your CloudEase account</h1>
 <p>A new account starts a {TRIAL_DAYS}-day trial. Subscribe before it ends to keep deploying.</p>
 <form method="post" action="/register">
 {csrf_input()}
+<p class="hint" id="username-rule">{username_rule}</p>
 <p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
 <p><label>Email <input type="email" name="email" value="{address}" autocomplete="email"></label></p>
+<p class="hint" id="password-rule">{password_rule}</p>
 <p><label>Password <input type="password" name="password" autocomplete="new-password"></label></p>
 <p><label>Repeat password <input type="password" name="confirm" autocomplete="new-password"></label></p>
 <p>By registering you agree to the <a href="https://cloudease.us/terms/">Terms</a> and <a href="https://cloudease.us/privacy/">Privacy</a>.</p>
