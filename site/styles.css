@@ -107,6 +107,15 @@ h2 {
   font-size: 1.125rem;
 }
 
+.callout {
+  margin: 1.25rem 0 0;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--card);
+  font-weight: 600;
+}
+
 .muted { color: var(--muted); }
 
 ul { padding-left: 1.2rem; }
@@ -283,6 +292,10 @@ a:focus-visible {
 textarea {
   min-height: 8rem;
   resize: vertical;
+}
+
+@media (min-width: 701px) {
+  .steps { grid-template-columns: repeat(3, 1fr); }
 }
 
 @media (max-width: 700px) {
