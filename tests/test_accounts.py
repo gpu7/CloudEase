@@ -1,4 +1,5 @@
 import base64
+import html
 import http.client
 import os
 import secrets
@@ -46,6 +47,10 @@ def _csrf_from(page: str) -> str:
 
 
 def _message(page: str) -> str:
+    if 'id="message"' in page:
+        return html.unescape(
+            page.split('id="message"', 1)[1].split(">", 1)[1].split("</p>", 1)[0]
+        )
     return page.split("<p>", 2)[2].split("</p>", 1)[0]
 
 
