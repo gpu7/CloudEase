@@ -1714,7 +1714,7 @@ def _job(
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method != "GET":
         return _missing()
-    user_id, _username, _token = _session(store, headers)
+    user_id, username, token = _session(store, headers)
     if user_id is None:
         return _html(200, _hosted_login("Log in to see your account."))
     job = _job_for(user_id, job_id, store)
@@ -1722,7 +1722,7 @@ def _job(
         return _missing()
     if job.store is None:
         job.store = store
-    return _html(200, _job_page(job), _progress_header(job))
+    return _html(200, _job_page(job, username, token), _progress_header(job))
 
 
 def _prepare_site(
@@ -2800,6 +2800,14 @@ p.banner {
 ol#setup { margin: 0 0 1.25rem; padding-left: 1.25rem; }
 ol#setup li { margin: 0.35rem 0; }
 ol#setup li.ok { color: var(--ok); }
+ol.progress {
+  margin: 0.75rem 0 1rem;
+  padding: 0.85rem 1rem 0.85rem 2rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+ol.progress li { margin: 0.35rem 0; }
 ol#connect-steps { margin: 0 0 1rem; padding-left: 1.25rem; }
 ol#connect-steps li { margin: 0.35rem 0; }
 .upload-status { margin: 0.5rem 0; font-weight: 600; }
@@ -2934,6 +2942,19 @@ def _verify_notice(store: AccountStore, user_id: int, token: str) -> str:
 """
 
 
+def _account_header(username: str, token: str) -> str:
+    """Dashboard bar with the signed-in name and Log out."""
+    return f"""<header class="bar">
+<a class="brand" href="https://cloudease.us/">CloudEase</a>
+{_SITE_NAV}
+<p class="who">Logged in as {html.escape(username)}.</p>
+<form method="post" action="/logout">
+{csrf_input(token)}
+<button class="secondary" type="submit">Log out</button>
+</form>
+</header>"""
+
+
 def _dashboard(
     status: int,
     store: AccountStore,
@@ -2961,15 +2982,7 @@ def _dashboard_page(
     return _page(
         "CloudEase",
         f"""
-<header class="bar">
-<a class="brand" href="https://cloudease.us/">CloudEase</a>
-{_SITE_NAV}
-<p class="who">Logged in as {html.escape(username)}.</p>
-<form method="post" action="/logout">
-{csrf_input(token)}
-<button class="secondary" type="submit">Log out</button>
-</form>
-</header>
+{_account_header(username, token)}
 <main class="wrap">
 <h1>Dashboard</h1>
 {note}
@@ -3588,7 +3601,21 @@ def _job_validation_records(job: Job) -> list[tuple[str, str, str]]:
     return deploy.validation_records_for(lines, state, domain_job=bool(job.domain))
 
 
-def _job_page(job: Job) -> str:
+_PROGRESS_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ")
+
+
+def _readable_progress(lines: list[str]) -> str:
+    """Status lines with the leading UTC stamp removed."""
+    if not lines:
+        return ""
+    items = "\n".join(
+        f"<li>{html.escape(_PROGRESS_STAMP.sub('', line, count=1))}</li>"
+        for line in lines
+    )
+    return f'<h2>Progress</h2>\n<ol class="progress" id="progress">\n{items}\n</ol>'
+
+
+def _job_page(job: Job, username: str = "", token: str = "") -> str:
     label, kind = _job_status_view(job)
     refresh = ""
     waiting = ""
@@ -3611,12 +3638,11 @@ def _job_page(job: Job) -> str:
         pending = _dns_now_box(_job_validation_records(job))
     with _jobs_lock:
         lines = list(job.lines)
-    log = ""
-    if lines:
-        log = f'<h2>Log</h2><pre id="log">{html.escape(chr(10).join(lines))}</pre>'
+    header = _account_header(username, token) if username and token else _SITE_HEADER
     return _page(
         label,
         f"""
+{header}
 <main class="wrap">
 <p class="status {kind}">{spinner}{html.escape(label)}</p>
 <p class="sr" id="job">{html.escape(job.status)}</p>
@@ -3624,9 +3650,10 @@ def _job_page(job: Job) -> str:
 {message}
 {waiting}
 {pending}
-{log}
+{_readable_progress(lines)}
 <p><a href="/">Sites</a></p>
 </main>
+{_SITE_FOOTER}
 """,
         refresh,
     )

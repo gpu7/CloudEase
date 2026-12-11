@@ -177,6 +177,11 @@ def _job_page(
     return page
 
 
+def _shown_url(page: str) -> str:
+    block = page.split('id="url"', 1)[1].split("</p>", 1)[0]
+    return html.unescape(block.split('href="', 1)[1].split('"', 1)[0])
+
+
 def _forbid_aws(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("aws")
@@ -791,8 +796,7 @@ def test_upload_deploy_stores_the_cloudfront_url(
     assert status == 303
     page = _job_page(store, token, response_headers)
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
-    href = html.unescape(page.split('href="', 1)[1].split('"', 1)[0])
-    assert href == SITE_URL
+    assert _shown_url(page) == SITE_URL
     assert calls[0]["waf"] is False
     assert calls[0]["role_arn"] == ROLE
     assert calls[0]["external_id"] == EXTERNAL
@@ -837,8 +841,7 @@ def test_hosted_deploy_logs_progress_without_secrets(
     )
     assert status == 200
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
-    href = html.unescape(page.split('href="', 1)[1].split('"', 1)[0])
-    assert href == SITE_URL
+    assert _shown_url(page) == SITE_URL
     logged = capsys.readouterr().err
     progress = _progress_text(job_headers)
     for text in (logged, progress):
@@ -3324,6 +3327,39 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     destroying_page = controlplane._job_page(destroying)
     assert "Destroying…" in destroying_page
     assert _refresh_content(destroying_page) == "3"
+
+
+def test_job_page_shows_readable_progress(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    job_id = "job-progress-1"
+    store.save_hosted_job(job_id, user_id, 0, "deploy", "running")
+    store.append_hosted_job_log(job_id, "2026-12-09T00:00:00Z starting deploy")
+    store.append_hosted_job_log(job_id, "2026-12-09T00:00:01Z using role ExampleRole")
+    status, page, headers = controlplane.control_request(
+        "GET", f"/jobs/{job_id}", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'class="bar"' in page
+    assert "Logged in as ada." in page
+    assert 'action="/logout"' in page
+    assert page.index('class="brand"') < page.index('class="who"')
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+    assert 'class="spinner"' in page
+    assert _refresh_content(page) == "3"
+    progress = page.split('id="progress"', 1)[1].split("</ol>", 1)[0]
+    assert "<li>starting deploy</li>" in progress
+    assert "<li>using role ExampleRole</li>" in progress
+    assert "2026-12-09T00:00:00Z" not in page
+    assert "2026-12-09T00:00:01Z" not in page
+    assert '<pre id="log">' not in page
+    assert "<h2>Log</h2>" not in page
+    assert 'class="site-footer"' in page
+    assert page.index("</main>") < page.index('class="site-footer"')
+    raw = _progress_text(headers)
+    assert "2026-12-09T00:00:00Z starting deploy" in raw
+    assert "2026-12-09T00:00:01Z using role ExampleRole" in raw
 
 
 def _site_row(page: str, site_id: int) -> str:

@@ -170,6 +170,11 @@ def test_pricing_lists_features_once() -> None:
 
 def test_home_states_the_trust_lines() -> None:
     main = _page("index.html").split("<main>", 1)[1].split("</main>", 1)[0]
+    lead = main.split('<p class="lead">', 1)[1].split("</p>", 1)[0]
+    assert lead.startswith(
+        "CloudEase deploys your site into your own AWS (Amazon Web Services) account."
+    )
+    assert "You get HTTPS, caching, and an optional basic firewall." in lead
     assert "We never see your AWS keys." in main
     assert 'href="/faq/"' in main
 
