@@ -169,12 +169,38 @@ def test_pricing_lists_features_once() -> None:
 
 
 def test_home_states_the_trust_lines() -> None:
-    main = _page("index.html").split("<main>", 1)[1].split("</main>", 1)[0]
+    page = _page("index.html")
+    main = page.split("<main>", 1)[1].split("</main>", 1)[0]
+    assert "<h1>Deploy your static site in one click.</h1>" in main
+    assert ">Dashboard</a>" not in page
     lead = main.split('<p class="lead">', 1)[1].split("</p>", 1)[0]
     assert lead.startswith(
-        "CloudEase deploys your site into your own AWS (Amazon Web Services) account."
+        "CloudEase deploys your static site into your own AWS "
+        "(Amazon Web Services) account."
     )
-    assert "You get HTTPS, caching, and an optional basic firewall." in lead
+    assert "The files go in a private S3 bucket." in lead
+    assert "Visitors use an HTTPS CloudFront address." in lead
+    callout = main.split('id="own-account">', 1)[1].split("</p>", 1)[0]
+    assert (
+        "CloudEase creates the bucket, the CloudFront address, and the "
+        "related resources in the AWS account you connect."
+    ) == callout
+    price = main.split('id="home-price">', 1)[1].split("</p>", 1)[0]
+    assert price == (
+        "7-day free trial, no card needed. Then $7 a month. "
+        "AWS bills your account separately."
+    )
+    assert (
+        '<a class="button" '
+        'href="https://cloudease-control-plane.cloudease.workers.dev/register">'
+        "Start free trial</a>"
+    ) in main
+    assert 'href="/pricing/">See pricing</a>' in main
+    steps = main.split('<ol class="steps">', 1)[1].split("</ol>", 1)[0]
+    connect = steps.index("Connect AWS.")
+    upload = steps.index("Upload a folder, a .zip, or a public Git URL.")
+    live = steps.index("You get a live HTTPS address.")
+    assert connect < upload < live
     assert "We never see your AWS keys." in main
     assert 'href="/faq/"' in main
 

@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Put your website on AWS in one click | CloudEase</title>
-<meta name="description" content="CloudEase deploys a static website to your own AWS account. You get a private bucket, HTTPS, caching, an optional basic firewall, and a custom domain with a free certificate.">
-<meta property="og:title" content="Put your website on AWS in one click | CloudEase">
-<meta property="og:description" content="Secure hosting in your own AWS account. HTTPS, caching, and an optional basic firewall, with no console work for the usual deploy.">
+<title>Deploy your static site in one click | CloudEase</title>
+<meta name="description" content="CloudEase deploys a static site into your own AWS account. The files go in a private S3 bucket. Visitors use an HTTPS CloudFront address.">
+<meta property="og:title" content="Deploy your static site in one click | CloudEase">
+<meta property="og:description" content="One-click static site deploy into your own AWS account: a private S3 bucket and an HTTPS CloudFront address.">
 <meta property="og:url" content="https://cloudease.us/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="CloudEase">
@@ -31,12 +31,14 @@
 </nav>
 </header>
 <main>
-<h1>Put your website on AWS in one click.</h1>
-<p class="lead">CloudEase deploys your site into your own AWS (Amazon Web Services) account. You get HTTPS, caching, and an optional basic firewall. You do not have to work in the AWS console for the usual deploy.</p>
+<h1>Deploy your static site in one click.</h1>
+<p class="lead">CloudEase deploys your static site into your own AWS (Amazon Web Services) account. The files go in a private S3 bucket. Visitors use an HTTPS CloudFront address.</p>
 <p class="actions">
-<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev/register">Start free</a>
+<a class="button" href="https://cloudease-control-plane.cloudease.workers.dev/register">Start free trial</a>
 <a class="button secondary" href="/pricing/">See pricing</a>
 </p>
+<p class="muted" id="home-price">7-day free trial, no card needed. Then $7 a month. AWS bills your account separately.</p>
+<p class="callout" id="own-account">CloudEase creates the bucket, the CloudFront address, and the related resources in the AWS account you connect.</p>
 <h2>What you get</h2>
 <div class="plans">
 <section class="card">
@@ -63,8 +65,8 @@
 <h2>How it works</h2>
 <ol class="steps">
 <li><span><strong>Connect AWS.</strong> Link the account that will hold the site.</span></li>
-<li><span><strong>Choose the files.</strong> Pick a folder or a Git repository.</span></li>
-<li><span><strong>Open the site.</strong> CloudEase gives you the CloudFront address.</span></li>
+<li><span><strong>Add the files.</strong> Upload a folder, a .zip, or a public Git URL.</span></li>
+<li><span><strong>Open the site.</strong> You get a live HTTPS address.</span></li>
 </ol>
 <h2>Your account</h2>
 <p>We never see your AWS keys.</p>
