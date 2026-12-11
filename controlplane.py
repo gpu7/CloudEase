@@ -2832,6 +2832,7 @@ def _dashboard_page(
 </form>
 </header>
 <main class="wrap">
+<h1>Dashboard</h1>
 {note}
 {_verify_notice(store, user_id, token)}
 <section class="card">
@@ -2839,7 +2840,6 @@ def _dashboard_page(
 {_billing_html(store, user_id, token)}
 {_connect_html(store, user_id, token)}
 </section>
-{_delete_account_card(token)}
 {_setup_checklist(store, user_id)}
 <section class="card">
 <h2>New site</h2>
@@ -2849,6 +2849,7 @@ def _dashboard_page(
 <h2>Sites</h2>
 {_sites_html(store, user_id, token)}
 </section>
+{_delete_account_card(token)}
 </main>
 {_SITE_FOOTER}
 """,

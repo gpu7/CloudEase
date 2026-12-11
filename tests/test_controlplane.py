@@ -2115,6 +2115,26 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     assert controlplane._AFTER_CANCEL in canceled
 
 
+def test_delete_account_is_last_on_the_dashboard(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    main = page.split("<main", 1)[1].split(">", 1)[1].split("</main>", 1)[0]
+    assert main.lstrip().startswith("<h1>Dashboard</h1>")
+    assert main.index("<h1>Dashboard</h1>") < main.index("<h2>Account</h2>")
+    assert main.index("<h2>Sites</h2>") < main.index('id="sites"')
+    assert main.index('id="sites"') < main.index('id="delete-account"')
+    assert main.index('id="delete-account"') == main.rfind('id="delete-account"')
+    assert main.strip().endswith("</section>")
+    assert page.index("</main>") < page.index('class="site-footer"')
+    card = main.split('id="delete-account"', 1)[1]
+    assert "Type delete to confirm" in card
+    assert 'action="/account/delete"' in card
+
+
 def test_delete_account_requires_confirmation_and_a_clear_account(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
