@@ -9,16 +9,20 @@ from __future__ import annotations
 
 import base64
 import html
+import io
 import json
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -90,6 +94,20 @@ _DISPOSITION_NAME = re.compile(r"""name="([^"]*)\"""")
 _DISPOSITION_FILE = re.compile(r"""filename="([^"]*)\"""")
 _FILENAME_STAR = re.compile(r"""filename\*\s*=\s*([^;]+)""", re.IGNORECASE)
 _SKIP_UPLOAD = frozenset({".cloudease.json", ".cloudease.lock"})
+_EMPTY_UPLOAD = "Upload a folder, a .zip file, or paste a Git URL."
+_ZIP_NOTE = (
+    "On a phone or iPad, upload a .zip. "
+    "The folder picker does not work on iOS or iPadOS."
+)
+_ZIP_READ_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    RuntimeError,
+    ValueError,
+    EOFError,
+    OSError,
+    zlib.error,
+)
 
 
 class ControlError(Exception):
@@ -1514,7 +1532,7 @@ def _deploy(
             user_id,
             username,
             token,
-            "Upload a folder or paste a Git URL.",
+            _EMPTY_UPLOAD,
         )
     try:
         domain = _optional_domain(fields.get("domain", ""))
@@ -1597,9 +1615,10 @@ def _redeploy(
     if _account_busy(user_id):
         return _dashboard(409, store, user_id, username, token, BUSY)
     refresh = site.source_kind == "git"
-    uploaded = files if site.source_kind == "upload" else []
-    if uploaded:
+    uploaded: list[tuple[str, bytes]] = []
+    if site.source_kind == "upload" and files:
         try:
+            uploaded = expand_upload(files)
             replace_saved_upload(_site_folder(store, site), uploaded)
         except ControlError as exc:
             return _dashboard(400, store, user_id, username, token, str(exc))
@@ -1711,7 +1730,7 @@ def _prepare_site(
             label = name.strip() or parsed_git.rstrip("/").rsplit("/", 1)[-1]
         else:
             folder = root
-            label = write_upload(files, folder)
+            label = write_upload(expand_upload(files), folder)
             if name.strip():
                 label = name.strip()
             source_kind = "upload"
@@ -2169,6 +2188,114 @@ def _require_job(user_id: int, job_id: str) -> Job:
     return job
 
 
+def _loose_upload_name(name: str) -> bool:
+    """A file picker sends a bare name. A folder member always has a slash."""
+    cleaned = name.replace("\\", "/").strip()
+    return bool(cleaned) and "/" not in cleaned
+
+
+def _zip_upload_name(name: str) -> bool:
+    leaf = name.replace("\\", "/").strip()
+    return _loose_upload_name(name) and leaf.lower().endswith(".zip")
+
+
+def expand_upload(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    """Extract one loose .zip. Leave a folder upload unchanged.
+
+    A .zip stored inside a folder path stays a file. The caller writes the
+    result with ``write_upload``, which strips one shared prefix.
+    """
+    if not files:
+        return files
+    loose = [item for item in files if _loose_upload_name(item[0])]
+    if loose and len(loose) != len(files):
+        raise ControlError("Choose a folder or a .zip file, not both.")
+    if not loose:
+        return files
+    zips = [item for item in loose if _zip_upload_name(item[0])]
+    if len(zips) > 1:
+        raise ControlError("Upload one .zip file.")
+    if len(loose) != 1:
+        raise ControlError("Choose a folder or a .zip file, not both.")
+    if not zips:
+        raise ControlError("Upload a folder or a .zip file.")
+    return _read_zip(*zips[0])
+
+
+def _zip_stem(name: str) -> str:
+    stem = Path(Path(name.replace("\\", "/").strip()).name).stem
+    if not stem or stem in {".", ".."}:
+        return "site"
+    return stem
+
+
+def _zip_symlink(info: zipfile.ZipInfo) -> bool:
+    return stat.S_ISLNK(info.external_attr >> 16)
+
+
+def _zip_member_parts(name: str) -> tuple[str, ...] | None:
+    if "\x00" in name:
+        return None
+    parts = tuple(
+        part for part in name.replace("\\", "/").split("/") if part not in {"", "."}
+    )
+    if not parts:
+        return None
+    return parts
+
+
+def _read_zip(name: str, payload: bytes) -> list[tuple[str, bytes]]:
+    """Unpack a zip into paths under the archive stem."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = _zip_members(archive)
+    except _ZIP_READ_ERRORS as exc:
+        raise ControlError("That zip could not be read.") from exc
+    if not members:
+        raise ControlError("That zip is empty.")
+    return _named_zip_members(_zip_stem(name), members)
+
+
+def _zip_members(archive: zipfile.ZipFile) -> list[tuple[tuple[str, ...], bytes]]:
+    members: list[tuple[tuple[str, ...], bytes]] = []
+    total = 0
+    for info in archive.infolist():
+        if info.is_dir() or _zip_symlink(info):
+            continue
+        remaining = UPLOAD_LIMIT - total
+        if info.file_size > remaining:
+            raise ControlError("Upload is larger than 20 MB.")
+        try:
+            with archive.open(info, "r") as handle:
+                data = handle.read(remaining + 1)
+        except _ZIP_READ_ERRORS as exc:
+            raise ControlError("That zip could not be read.") from exc
+        if len(data) > remaining:
+            raise ControlError("Upload is larger than 20 MB.")
+        parts = _zip_member_parts(info.filename)
+        if parts is None:
+            raise ControlError("Upload path is not allowed.")
+        total += len(data)
+        members.append((parts, data))
+    return members
+
+
+def _named_zip_members(
+    stem: str, members: list[tuple[tuple[str, ...], bytes]]
+) -> list[tuple[str, bytes]]:
+    """Drop one shared top directory, then prefix the zip name.
+
+    ``write_upload`` removes that prefix, so root files and a single top
+    folder both land at the site root. The zip name becomes the site label.
+    """
+    rows = members
+    tops = {parts[0] for parts, _data in rows}
+    one_folder = all(len(parts) >= 2 and ".." not in parts for parts, _data in rows)
+    if one_folder and len(tops) == 1:
+        rows = [(parts[1:], data) for parts, data in rows]
+    return [(f"{stem}/{'/'.join(parts)}", data) for parts, data in rows]
+
+
 def replace_saved_upload(folder: Path, files: list[tuple[str, bytes]]) -> None:
     """Replace an uploaded site and keep the CloudEase state files."""
     preserved: dict[str, bytes] = {}
@@ -2209,7 +2336,7 @@ def write_upload(files: list[tuple[str, bytes]], root: Path) -> str:
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         Path(dest).write_bytes(data)
     if total == 0:
-        raise ControlError("Upload a folder or paste a Git URL.")
+        raise ControlError(_EMPTY_UPLOAD)
     return label
 
 
@@ -2258,7 +2385,7 @@ def _relative_uploads(
             continue
         parsed.append((absolute, parts, data))
     if not parsed:
-        raise ControlError("Upload a folder or paste a Git URL.")
+        raise ControlError(_EMPTY_UPLOAD)
     label, relative = _strip_upload_prefix(parsed)
     payloads = [data for _absolute, _parts, data in parsed]
     return label, list(zip(relative, payloads, strict=True))
@@ -3041,8 +3168,11 @@ for (var f = 0; f < uploadForms.length; f++) {
       event.preventDefault();
       return;
     }
-    var input = form.querySelector('input[type="file"]');
-    var hasFiles = input && input.files && input.files.length;
+    var inputs = form.querySelectorAll('input[type="file"]');
+    var hasFiles = false;
+    for (var n = 0; n < inputs.length; n++) {
+      if (inputs[n].files && inputs[n].files.length) hasFiles = true;
+    }
     uploadBusy(form, true);
     if (!hasFiles) {
       uploadStatus(form, "Deploying…");
@@ -3057,9 +3187,13 @@ for (var f = 0; f < uploadForms.length; f++) {
       if (field.type === "checkbox" && !field.checked) continue;
       data.append(field.name, field.value);
     }
-    for (var j = 0; j < input.files.length; j++) {
-      var file = input.files[j];
-      data.append(input.name, file, file.webkitRelativePath || file.name);
+    for (var k = 0; k < inputs.length; k++) {
+      var input = inputs[k];
+      if (!input.files) continue;
+      for (var j = 0; j < input.files.length; j++) {
+        var file = input.files[j];
+        data.append(input.name, file, file.webkitRelativePath || file.name);
+      }
     }
     fetch(form.action, {
       method: "POST",
@@ -3157,9 +3291,11 @@ def _deploy_form(token: str, ready: bool, reason: str) -> str:
 {csrf_input(token)}
 <p><label>Site name <input name="name" autocomplete="off"></label></p>
 <p><label>Folder <input type="file" name="files" webkitdirectory multiple{off}></label></p>
+<p><label>Zip <input type="file" name="files" accept=".zip,application/zip"{off}></label></p>
+<p class="hint" id="zip-note">{_ZIP_NOTE}</p>
 <p id="upload-note">Upload a folder of static files, such as index.html,
-CSS, JavaScript, and images.
-If you also paste a Git URL, the folder is deployed.</p>
+CSS, JavaScript, and images, or a .zip of that folder.
+If you also paste a Git URL, the folder or zip is deployed.</p>
 <p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"{off}></label></p>
 {_domain_field()}
 {_waf_field(False)}
@@ -3300,6 +3436,10 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
                 "<p><label>Updated folder "
                 f'<input type="file" name="files" webkitdirectory multiple{off}>'
                 "</label></p>"
+                "<p><label>Zip "
+                f'<input type="file" name="files" accept=".zip,application/zip"{off}>'
+                "</label></p>"
+                f'<p class="hint" id="zip-note-{site.id}">{_ZIP_NOTE}</p>'
             )
         cost = _site_cost(store, site)
         if cost:

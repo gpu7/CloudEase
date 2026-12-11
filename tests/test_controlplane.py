@@ -5,11 +5,14 @@ import hashlib
 import hmac
 import html
 import http.client
+import io
 import json
 import re
 import sqlite3
+import stat
 import threading
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -97,6 +100,40 @@ def _upload_files(
     return b"".join(chunks), {
         "Content-Type": f"multipart/form-data; boundary={boundary}"
     }
+
+
+def _zip_bytes(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _encrypted_zip() -> bytes:
+    """A zip whose encryption flag is set. The stdlib cannot write one."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("index.html", b"secret")
+    data = bytearray(buffer.getvalue())
+    for signature, flag_at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        start = 0
+        while True:
+            found = data.find(signature, start)
+            if found < 0:
+                break
+            flags = int.from_bytes(
+                data[found + flag_at : found + flag_at + 2], "little"
+            )
+            data[found + flag_at : found + flag_at + 2] = (flags | 0x1).to_bytes(
+                2, "little"
+            )
+            start = found + 4
+    return bytes(data)
+
+
+def _message(page: str) -> str:
+    return page.split('id="message">', 1)[1].split("</p>", 1)[0]
 
 
 def _callback(store: accounts.AccountStore, token: str, role: str, external: str):
@@ -1465,6 +1502,336 @@ def test_folder_upload_deploys_static_files_at_the_site_root(
     assert store.list_hosted_sites(user_id)[0].name == "Site"
 
 
+def test_zip_upload_deploys_like_a_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    calls: list[Path] = []
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"<h1>Hi</h1>"
+        assert (folder / "css" / "site.css").read_bytes() == b"body{}"
+        assert not (folder / "Vacation.ZIP").exists()
+        assert not (folder / "Vacation").exists()
+        calls.append(folder)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(
+        token,
+        "Vacation.ZIP",
+        _zip_bytes({"index.html": b"<h1>Hi</h1>", "css/site.css": b"body{}"}),
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    saved = store.list_hosted_sites(user_id)[0]
+    assert saved.source_kind == "upload"
+    assert saved.name == "Vacation"
+    assert (calls[0] / "index.html").read_bytes() == b"<h1>Hi</h1>"
+
+
+def test_zip_with_one_top_folder_lands_at_the_site_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"home"
+        assert not (folder / "docs").exists()
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(
+        token, "bundle.zip", _zip_bytes({"docs/index.html": b"home"})
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_zip_inside_a_folder_is_not_extracted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    packed = _zip_bytes({"secret.html": b"hidden"})
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"home"
+        assert (folder / "assets" / "pack.zip").read_bytes() == packed
+        assert not (folder / "secret.html").exists()
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload_files(
+        token,
+        [("Site/index.html", b"home"), ("Site/assets/pack.zip", packed)],
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_zip_symlink_is_not_extracted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        info = zipfile.ZipInfo("secret-link")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(info, b"/tmp/secret")
+        archive.writestr("index.html", b"home")
+    packed = buffer.getvalue()
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"home"
+        assert not (folder / "secret-link").exists()
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(token, "site.zip", packed)
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_zip_upload_rejects_bad_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        deploy,
+        "deploy",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("deploy")),
+    )
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    whole = _zip_bytes({"index.html": b"hi"})
+    directory = io.BytesIO()
+    with zipfile.ZipFile(directory, "w") as archive:
+        archive.writestr("docs/", b"")
+    cases = [
+        ([("notes.txt", b"hello")], "Upload a folder or a .zip file."),
+        ([("bad.zip", b"not a zip")], "That zip could not be read."),
+        ([("cut.zip", whole[: len(whole) // 2])], "That zip could not be read."),
+        ([("empty.zip", _zip_bytes({}))], "That zip is empty."),
+        ([("dirs.zip", directory.getvalue())], "That zip is empty."),
+        ([("locked.zip", _encrypted_zip())], "That zip could not be read."),
+        (
+            [("slip.zip", _zip_bytes({"../secret.txt": b"nope"}))],
+            "Upload path is not allowed.",
+        ),
+        (
+            [
+                ("Site/index.html", b"hi"),
+                ("site.zip", _zip_bytes({"index.html": b"x"})),
+            ],
+            "Choose a folder or a .zip file, not both.",
+        ),
+        (
+            [("notes.txt", b"a"), ("readme.md", b"b")],
+            "Choose a folder or a .zip file, not both.",
+        ),
+        (
+            [
+                ("a.zip", _zip_bytes({"index.html": b"a"})),
+                ("b.zip", _zip_bytes({"index.html": b"b"})),
+            ],
+            "Upload one .zip file.",
+        ),
+    ]
+    for files, expected in cases:
+        body, headers = _upload_files(token, files)
+        headers.update(_cookie(token))
+        status, page, _headers = controlplane.control_request(
+            "POST", "/deploy", body, headers, store=store
+        )
+        assert status == 400, expected
+        assert _message(page) == expected
+        assert store.list_hosted_sites(user_id) == []
+
+
+def test_missing_upload_names_a_zip(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/deploy", _form({}, token), _cookie(token), store=store
+    )
+    assert status == 400
+    assert _message(page) == "Upload a folder, a .zip file, or paste a Git URL."
+
+
+def test_zip_over_the_limit_uses_the_same_size_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(controlplane, "UPLOAD_LIMIT", 8)
+    monkeypatch.setattr(
+        deploy,
+        "deploy",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("deploy")),
+    )
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "big.zip", _zip_bytes({"index.html": b"0123456789"}))
+    headers.update(_cookie(token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 400
+    assert _message(page) == "Upload is larger than 20 MB."
+    assert store.list_hosted_sites(user_id) == []
+
+
+def test_redeploy_zip_replaces_the_saved_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        seen["index"] = (folder / "index.html").read_bytes()
+        css = folder / "css" / "site.css"
+        seen["css"] = css.read_bytes() if css.is_file() else b""
+        seen["zip"] = (folder / "fresh.zip").exists()
+        state = folder / ".cloudease.json"
+        seen["state"] = state.read_text() if state.is_file() else ""
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"old", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, _response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    site = store.list_hosted_sites(user_id)[0]
+    folder = Path(site.folder)
+    (folder / ".cloudease.json").write_text('{"bucket": "cloudease-test"}\n')
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    item = page.split(f'id="site-{site.id}"', 1)[1].split("</li>", 1)[0]
+    assert f'id="zip-note-{site.id}"' in item
+    assert controlplane._ZIP_NOTE in item
+    assert 'accept=".zip,application/zip"' in item
+
+    body, headers = _upload(
+        token,
+        "fresh.zip",
+        _zip_bytes({"index.html": b"new text", "css/site.css": b"body{}"}),
+        {"site_id": str(site.id)},
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert "replaced saved site files (2)" in page
+    assert seen["index"] == b"new text"
+    assert seen["css"] == b"body{}"
+    assert seen["zip"] is False
+    assert seen["state"] == '{"bucket": "cloudease-test"}\n'
+    assert (folder / "index.html").read_bytes() == b"new text"
+
+    body, headers = _upload(token, "bad.zip", b"not a zip", {"site_id": str(site.id)})
+    headers.update(_cookie(token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 400
+    assert _message(page) == "That zip could not be read."
+    assert (folder / "index.html").read_bytes() == b"new text"
+
+
+def test_git_redeploy_ignores_a_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_refresh(folder: Path, url: str) -> None:
+        seen["refresh"] = (folder, url)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        seen["index"] = (folder / "index.html").read_bytes()
+        seen["zip"] = list(folder.glob("*.zip"))
+        return SITE_URL
+
+    monkeypatch.setattr(controlplane, "refresh_source", fake_refresh)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    root = controlplane.sites_root_for(store) / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "index.html").write_bytes(b"from-git")
+    site_id = store.add_hosted_site(
+        user_id,
+        "repo",
+        "git",
+        "https://github.com/gpu7/CloudEase.git",
+        str(root),
+    )
+    body, headers = _upload(
+        token,
+        "site.zip",
+        _zip_bytes({"index.html": b"from-zip"}),
+        {"site_id": str(site_id)},
+    )
+    headers.update(_cookie(token))
+    status, _page, _response_headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 303
+    assert seen["index"] == b"from-git"
+    assert seen["zip"] == []
+    assert (root / "index.html").read_bytes() == b"from-git"
+
+
 def test_absolute_upload_prefix_is_stripped(tmp_path: Path) -> None:
     root = tmp_path / "site"
     label = controlplane.write_upload(
@@ -1579,13 +1946,19 @@ def test_deploy_form_sends_the_relative_folder_path(tmp_path: Path) -> None:
     assert status == 200
     note = page.split('id="upload-note">', 1)[1].split("</p>", 1)[0]
     assert "index.html" in note
-    assert "the folder is deployed" in note
+    assert "or a .zip of that folder" in note
+    assert "the folder or zip is deployed" in note
+    assert 'id="zip-note"' in page
+    assert controlplane._ZIP_NOTE in page
+    assert 'accept=".zip,application/zip"' in page
+    assert "webkitdirectory" in page
     assert 'src="/upload.js"' in page
     status, script, _headers = controlplane.control_request(
         "GET", "/upload.js", b"", {}, store=store
     )
     assert status == 200
     assert "webkitRelativePath" in script
+    assert "querySelectorAll('input[type=\"file\"]')" in script
     assert "data-busy" in script
     assert "Uploading…" in script
     assert "Deploying…" in script
@@ -1618,6 +1991,7 @@ def test_dashboard_checklist_gates_deploy(tmp_path: Path) -> None:
     assert ">Deploy</li>" in page
     form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
     assert 'name="files" webkitdirectory multiple disabled' in form
+    assert 'accept=".zip,application/zip" disabled' in form
     assert 'name="git"' in form
     assert 'autocomplete="off" disabled' in form
     assert 'type="submit" disabled>Deploy</button>' in form
