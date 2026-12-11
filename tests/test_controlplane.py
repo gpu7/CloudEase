@@ -2991,7 +2991,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert all(link in login for link in links)
     assert all(link in login for link in footer)
     assert "Operated by Richard Casey." in login
-    assert 'href="mailto:richardcaseyhpc@protonmail.com"' in login
+    assert 'href="mailto:cloudease@protonmail.com"' in login
     assert 'class="auth"' in login
     assert "<h1>Sign in to CloudEase</h1>" in login
     assert controlplane.LOGIN_MAIL_NOTE not in login
@@ -3030,7 +3030,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert all(link in dashboard for link in links)
     assert all(link in dashboard for link in footer)
     assert "Operated by Richard Casey." in dashboard
-    assert 'href="mailto:richardcaseyhpc@protonmail.com"' in dashboard
+    assert 'href="mailto:cloudease@protonmail.com"' in dashboard
     assert (
         dashboard.index('class="brand"')
         < dashboard.index('class="site-nav"')
@@ -4144,7 +4144,7 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     )[0]
     reset_binding = mail_worker.split('"name": "RESET"', 1)[1]
     assert "destination_address" in email_binding
-    assert "richardcaseyhpc@protonmail.com" in email_binding
+    assert "cloudease@protonmail.com" in email_binding
     assert "destination_address" not in reset_binding
     header = (root / "controlplane" / "mail-header.mjs").read_text()
     assert "headers.delete(MAIL_HEADER)" in header
@@ -4428,6 +4428,7 @@ def test_password_reset_mail_hides_the_token(tmp_path: Path) -> None:
     assert payload["to"] == "ada@example.com"
     assert "one hour" in payload["text"]
     assert "24 hours" not in payload["text"]
+    assert "protonmail.com" not in payload["text"]
     token = payload["text"].split("token=", 1)[1].split()[0]
     assert token not in page
     with sqlite3.connect(store.path) as connection:
@@ -5349,6 +5350,7 @@ def test_email_verification_blocks_reset_and_deploy(
     assert payload["to"] == "ada@example.com"
     assert "24 hours" in payload["text"]
     assert "one hour" not in payload["text"]
+    assert "protonmail.com" not in payload["text"]
     first = _mail_token(payload)
     assert first not in page
     assert first not in _location(headers)

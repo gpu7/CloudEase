@@ -1,4 +1,4 @@
-export const SUPPORT_TO = "richardcaseyhpc@protonmail.com";
+export const SUPPORT_TO = "cloudease@protonmail.com";
 export const FROM = "contact@cloudease.us";
 const MAX_MESSAGE = 4000;
 

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EMAIL = "richardcaseyhpc@protonmail.com"
+EMAIL = "cloudease@protonmail.com"
 
 
 def _page(name: str) -> str:
@@ -269,3 +269,16 @@ def test_legal_pages_state_renewal_retention_and_rights() -> None:
 def test_contact_page_mentions_the_wait() -> None:
     page = _page("contacts/index.html")
     assert "Please wait a few minutes before sending another." in page
+    assert f'href="mailto:{EMAIL}"' in page
+    assert f"or email {EMAIL}." in page
+
+
+def test_shown_pages_use_the_support_address() -> None:
+    old = "richardcaseyhpc@protonmail.com"
+    pages = list((ROOT / "site").rglob("*.html"))
+    assert pages
+    for path in pages:
+        text = path.read_text()
+        assert old not in text
+        if 'class="site-footer"' in text:
+            assert f'href="mailto:{EMAIL}"' in text

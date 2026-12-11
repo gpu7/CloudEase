@@ -2891,7 +2891,7 @@ _SITE_FOOTER = """<footer class="site-footer">
 <a href="https://cloudease.us/terms/">Terms</a>
 <a href="https://cloudease.us/faq/">FAQ</a>
 <a href="https://cloudease.us/contacts/">Contact</a>
-<p class="operator">Operated by Richard Casey. <a href="mailto:richardcaseyhpc@protonmail.com">richardcaseyhpc@protonmail.com</a></p>
+<p class="operator">Operated by Richard Casey. <a href="mailto:cloudease@protonmail.com">cloudease@protonmail.com</a></p>
 </footer>"""
 
 _LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'
