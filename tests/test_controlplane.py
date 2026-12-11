@@ -2560,6 +2560,89 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     assert _refresh_content(destroying_page) == "3"
 
 
+def _site_row(page: str, site_id: int) -> str:
+    return page.split(f'id="site-{site_id}"', 1)[1].split("</li>", 1)[0]
+
+
+def test_site_row_shows_a_running_deploy_from_the_saved_job(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    root = controlplane.sites_root_for(store)
+    idle_folder = root / "idle"
+    idle_folder.mkdir()
+    busy_folder = root / "busy"
+    busy_folder.mkdir()
+    wait_folder = root / "wait"
+    wait_folder.mkdir()
+    idle = store.add_hosted_site(user_id, "idle", "upload", "idle", str(idle_folder))
+    busy = store.add_hosted_site(user_id, "busy", "upload", "busy", str(busy_folder))
+    waiting = store.add_hosted_site(user_id, "wait", "upload", "wait", str(wait_folder))
+    job_id = "job-running-1"
+    queued_id = "job-queued-1"
+    store.save_hosted_job(job_id, user_id, busy, "deploy", "running")
+    store.save_hosted_job(queued_id, user_id, waiting, "deploy", "queued")
+    store.save_hosted_job("job-destroy-1", user_id, idle, "destroy", "running")
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    idle_row = _site_row(page, idle)
+    busy_row = _site_row(page, busy)
+    assert idle_row.split('class="status">', 1)[1].split("<", 1)[0] == "Not deployed"
+    assert "job-link-" not in idle_row
+    wait_row = _site_row(page, waiting)
+    assert wait_row.split('class="status run">', 1)[1].split("<", 1)[0] == "Waiting…"
+    assert f'id="job-link-{waiting}" href="/jobs/{queued_id}"' in wait_row
+    assert busy_row.split('class="status run">', 1)[1].split("<", 1)[0] == "Deploying…"
+    assert f'id="job-link-{busy}" href="/jobs/{job_id}"' in busy_row
+    assert "View progress" in busy_row
+
+    other = accounts.AccountStore(store.path)
+    status, again, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=other
+    )
+    assert status == 200
+    again_row = _site_row(again, busy)
+    assert again_row.split('class="status run">', 1)[1].split("<", 1)[0] == (
+        "Deploying…"
+    )
+    assert f'href="/jobs/{job_id}"' in again_row
+    status, job_page, _headers = controlplane.control_request(
+        "GET", f"/jobs/{job_id}", b"", _cookie(token), store=other
+    )
+    assert status == 200
+    assert job_page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+
+    store.update_hosted_job(job_id, status="done", url=SITE_URL, message="")
+    store.set_hosted_site_url(user_id, busy, SITE_URL)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    done_row = _site_row(page, busy)
+    assert done_row.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+    assert f'id="job-link-{busy}"' not in done_row
+    assert "Deploying…" not in done_row
+
+    store.update_hosted_job(
+        job_id, status="error", url=SITE_URL, message="The deploy failed."
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    failed_row = _site_row(page, busy)
+    assert "Deploying…" not in failed_row
+    assert f'id="job-link-{busy}"' not in failed_row
+    assert failed_row.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+    assert (
+        failed_row.split(f'id="site-error-{busy}">', 1)[1].split("<", 1)[0]
+        == "The deploy failed."
+    )
+
+
 def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = _login(store)
