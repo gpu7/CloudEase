@@ -44,10 +44,12 @@ _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
 USERNAME_RULE = "Username must be 1 to 64 letters, numbers, or . _ @ + -."
 _LOGIN_FAILED = "Unknown username or password."
 _USERNAME_TAKEN = "That username is already registered."
+_EMAIL_TAKEN = "That email is already on an account."
 _USERNAME_AND_EMAIL_TAKEN = (
     "That username is already registered. That email is already on an account. "
     "Log in to request the verification email again."
 )
+_RESET_UNVERIFIED = "Verify your email before you reset the password."
 _REGISTER_FAILED = "Could not register that account."
 _EMAIL_FAILED = "Enter an email address."
 _CONSTRAINT_COLUMN = re.compile(r"\busers\.([a-z_]+)\b")
@@ -566,6 +568,9 @@ class AccountStore:
             with self._connect() as conn:
                 if _username_stored(conn, name):
                     raise _username_collision(conn, address)
+                if _email_stored(conn, address):
+                    _log_register_failed("email_taken", email_taken=True)
+                    raise AccountError(_EMAIL_TAKEN)
                 conn.execute(
                     """
                     INSERT INTO users (
@@ -1098,7 +1103,11 @@ class AccountStore:
             )
 
     def start_email_reset(self, email: str) -> str | None:
-        """Return a one-hour token when a verified account uses this email."""
+        """Return a one-hour token when a verified account uses this email.
+
+        An address that belongs only to an unverified account raises
+        AccountError. An unknown address returns None.
+        """
         try:
             address = _normalize_email(email)
         except AccountError:
@@ -1117,6 +1126,17 @@ class AccountStore:
                 (address,),
             ).fetchone()
             if row is None:
+                pending = conn.execute(
+                    """
+                    SELECT 1 FROM users
+                    WHERE lower(email) = lower(?) AND email != ''
+                      AND email_verified != 1
+                    LIMIT 1
+                    """,
+                    (address,),
+                ).fetchone()
+                if pending is not None:
+                    raise AccountError(_RESET_UNVERIFIED)
                 return None
             token = secrets.token_urlsafe(32)
             expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
@@ -1183,7 +1203,7 @@ class AccountStore:
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
     def start_email_verification(self, user_id: int) -> str | None:
-        """Return a one-hour token when this account still needs verification."""
+        """Return a 24-hour token when this account still needs verification."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT email, email_verified FROM users WHERE id = ?",
@@ -1203,7 +1223,7 @@ class AccountStore:
                 (user_id,),
             )
             token = secrets.token_urlsafe(32)
-            expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
+            expires = _format_time(datetime.now(UTC) + timedelta(hours=24))
             conn.execute(
                 """
                 INSERT INTO email_verifications (
