@@ -13,6 +13,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -64,6 +65,13 @@ from accounts import (
 )
 
 STATE_NAME = ".cloudease.json"
+_START_OVER = "Destroy and redeploy."
+_DIFFERENT_DOMAIN = "Destroy and redeploy to use a different domain."
+_RETRY_DNS = "Add the DNS record, then Redeploy."
+DNS_NOW = "Add this DNS record now."
+_DNS_TYPES = frozenset({"A", "AAAA", "CAA", "CNAME", "MX", "NS", "TXT"})
+_STAMPED_LINE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z (?P<text>.*)$")
+_RECORD_LINE = re.compile(r"^(?P<name>\S+) (?P<kind>[A-Z0-9]+) (?P<value>\S+)$")
 CACHE_POLICY_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
 MANAGED_RULE_GROUP = "AWSManagedRulesCommonRuleSet"
 TAG_KEY = "cloudease"
@@ -408,8 +416,7 @@ def bucket_exists(s3, bucket: str) -> bool:
             return False
         if _error_code(exc) in {"403", "AccessDenied"} or _status_code(exc) == 403:
             raise DeployError(
-                f"Cannot access S3 bucket {bucket}. "
-                "Delete .cloudease.json in the site folder to start over."
+                f"Cannot access S3 bucket {bucket}. " + _START_OVER
             ) from exc
         raise
     return True
@@ -419,10 +426,7 @@ def ensure_bucket(s3, bucket: str | None, region: str) -> str:
     if bucket:
         if bucket_exists(s3, bucket):
             return bucket
-        raise DeployError(
-            f"Saved bucket {bucket} was not found. "
-            "Delete .cloudease.json in the site folder to start over."
-        )
+        raise DeployError(f"Saved bucket {bucket} was not found. " + _START_OVER)
     for _attempt in range(5):
         name = f"cloudease-{secrets.token_hex(4)}"
         try:
@@ -560,8 +564,7 @@ def ensure_oac(
             )
         except ClientError as exc:
             raise DeployError(
-                "Saved origin access control was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved origin access control was not found. " + _START_OVER
             ) from exc
         return oac_id
     created = aws_call(
@@ -599,8 +602,7 @@ def _saved_certificate(acm, certificate_arn: str) -> dict:
     except ClientError as exc:
         if _error_code(exc) in {"ResourceNotFoundException", "404"}:
             raise DeployError(
-                "Saved certificate was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved certificate was not found. " + _START_OVER
             ) from exc
         raise
     return described["Certificate"]
@@ -642,8 +644,7 @@ def ensure_certificate(
     saved_domain = state.get("domain")
     if saved_domain and saved_domain != domain:
         raise DeployError(
-            f"This folder is already deployed for {saved_domain}. "
-            "Delete .cloudease.json in the site folder to use a different domain."
+            f"This site is already deployed for {saved_domain}. " + _DIFFERENT_DOMAIN
         )
     certificate_arn = state.get("certificate_arn")
     if certificate_arn:
@@ -651,8 +652,7 @@ def ensure_certificate(
         cert_domain = certificate.get("DomainName")
         if cert_domain != domain:
             raise DeployError(
-                f"Saved certificate is for {cert_domain}, not {domain}. "
-                "Delete .cloudease.json in the site folder to start over."
+                f"Saved certificate is for {cert_domain}, not {domain}. " + _START_OVER
             )
         report("reusing certificate", progress)
         return certificate_arn
@@ -672,29 +672,77 @@ def ensure_certificate(
     return str(created["CertificateArn"])
 
 
-def _validation_cnames(certificate: dict) -> list[tuple[str, str]]:
-    records: list[tuple[str, str]] = []
+def _validation_records(certificate: dict) -> list[tuple[str, str, str]]:
+    """Every ACM resource record. DNS validation is usually one CNAME."""
+    records: list[tuple[str, str, str]] = []
     for option in certificate.get("DomainValidationOptions", []):
         record = option.get("ResourceRecord") or {}
         name = record.get("Name")
         value = record.get("Value")
-        if record.get("Type") == "CNAME" and name and value:
-            records.append((str(name), str(value)))
+        kind = str(record.get("Type") or "")
+        if name and value and kind in _DNS_TYPES:
+            records.append((str(name), kind, str(value)))
     return records
 
 
+def _store_validation(
+    state: dict[str, str], records: list[tuple[str, str, str]]
+) -> bool:
+    """Remember the first CNAME. The checklist still prints that pair."""
+    for name, kind, value in records:
+        if kind == "CNAME":
+            state["validation_name"] = name
+            state["validation_value"] = value
+            return True
+    return False
+
+
 def _print_validation_records(
-    domain: str,
-    records: list[tuple[str, str]],
+    records: list[tuple[str, str, str]],
     progress: Callable[[str], None] | None = None,
 ) -> None:
-    report(f"You must control DNS for {domain}.", progress)
-    report(
-        "Add this CNAME and leave it in place so ACM can renew the certificate:",
-        progress,
-    )
-    for name, value in records:
-        report(f"CNAME {name} {value}", progress)
+    report(DNS_NOW, progress)
+    for name, kind, value in records:
+        report(f"{name} {kind} {value}", progress)
+
+
+def parse_validation_records(lines: list[str]) -> list[tuple[str, str, str]]:
+    """Copy-paste records already written to a progress log."""
+    found: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for line in lines:
+        text = line.strip()
+        stamped = _STAMPED_LINE.fullmatch(text)
+        if stamped:
+            text = stamped.group("text")
+        match = _RECORD_LINE.fullmatch(text)
+        if match is None or match.group("kind") not in _DNS_TYPES:
+            continue
+        item = (match.group("name"), match.group("kind"), match.group("value"))
+        if item in seen:
+            continue
+        seen.add(item)
+        found.append(item)
+    return found
+
+
+def validation_records_for(
+    lines: list[str],
+    state: dict[str, str] | None = None,
+    *,
+    domain_job: bool = False,
+) -> list[tuple[str, str, str]]:
+    """Records from this job's log, or the saved CNAME while a domain job runs."""
+    parsed = parse_validation_records(lines)
+    if parsed:
+        return parsed
+    if not domain_job or not state:
+        return []
+    name = state.get("validation_name", "")
+    value = state.get("validation_value", "")
+    if name and value:
+        return [(name, "CNAME", value)]
+    return []
 
 
 def wait_for_certificate(
@@ -704,29 +752,29 @@ def wait_for_certificate(
     sleep=time.sleep,
     now=time.monotonic,
     progress: Callable[[str], None] | None = None,
-) -> list[tuple[str, str]]:
+    on_records: Callable[[list[tuple[str, str, str]]], None] | None = None,
+) -> list[tuple[str, str, str]]:
     deadline = now() + DEPLOY_TIMEOUT_SECONDS
     printed = False
     report("waiting for certificate", progress)
     while True:
         certificate = _saved_certificate(acm, certificate_arn)
-        records = _validation_cnames(certificate)
+        records = _validation_records(certificate)
         if records and not printed:
-            _print_validation_records(domain, records, progress)
+            _print_validation_records(records, progress)
+            if on_records is not None:
+                on_records(records)
             printed = True
         status = str(certificate.get("Status", ""))
         report(f"certificate {domain} status {status}", progress)
         if status == "ISSUED":
             return records
         if status in _CERTIFICATE_FAILURES:
-            raise DeployError(
-                f"Certificate for {domain} is {status}. "
-                "Delete .cloudease.json in the site folder to start over."
-            )
+            raise DeployError(f"Certificate for {domain} is {status}. " + _START_OVER)
         if now() >= deadline:
             raise DeployError(
                 f"Timed out waiting for the certificate for {domain} to be issued. "
-                "Add the validation CNAME, then run the same command again."
+                + _RETRY_DNS
             )
         sleep(POLL_SECONDS)
 
@@ -755,10 +803,7 @@ def ensure_web_acl(
                 absent=frozenset({"WAFNonexistentItemException", "404"}),
             )
         except ClientError as exc:
-            raise DeployError(
-                "Saved web ACL was not found. "
-                "Delete .cloudease.json in the site folder to start over."
-            ) from exc
+            raise DeployError("Saved web ACL was not found. " + _START_OVER) from exc
         acl = current["WebACL"]
         return {
             "web_acl_name": acl["Name"],
@@ -884,8 +929,7 @@ def ensure_distribution(
             )
         except ClientError as exc:
             raise DeployError(
-                "Saved CloudFront distribution was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved CloudFront distribution was not found. " + _START_OVER
             ) from exc
         distribution = current["Distribution"]
         return distribution["Id"], distribution["DomainName"], True
@@ -1211,8 +1255,8 @@ def _deploy_locked(
         saved_domain = state.get("domain")
         if saved_domain and saved_domain != domain:
             raise DeployError(
-                f"This folder is already deployed for {saved_domain}. "
-                "Delete .cloudease.json in the site folder to use a different domain."
+                f"This site is already deployed for {saved_domain}. "
+                + _DIFFERENT_DOMAIN
             )
     session = session or boto3.Session()
     region = session_region(session, state)
@@ -1250,6 +1294,11 @@ def _deploy_locked(
         state["domain"] = domain
         state["certificate_arn"] = certificate_arn
         save_state(root, state)
+
+        def remember(found: list[tuple[str, str, str]]) -> None:
+            if _store_validation(state, found):
+                save_state(root, state)
+
         records = wait_for_certificate(
             acm,
             certificate_arn,
@@ -1257,9 +1306,9 @@ def _deploy_locked(
             sleep=sleep,
             now=now,
             progress=progress,
+            on_records=remember,
         )
-        if records:
-            state["validation_name"], state["validation_value"] = records[0]
+        if _store_validation(state, records):
             save_state(root, state)
 
     web_acl_arn = None
@@ -1638,8 +1687,7 @@ def show_status(
     except ClientError as exc:
         if _error_code(exc) in {"NoSuchDistribution", "404"}:
             raise DeployError(
-                "Saved CloudFront distribution was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved CloudFront distribution was not found. " + _START_OVER
             ) from exc
         raise
     distribution = current["Distribution"]
@@ -1650,8 +1698,7 @@ def show_status(
     except ClientError as exc:
         if _error_code(exc) in {"NoSuchDistribution", "404"}:
             raise DeployError(
-                "Saved CloudFront distribution was not found. "
-                "Delete .cloudease.json in the site folder to start over."
+                "Saved CloudFront distribution was not found. " + _START_OVER
             ) from exc
         raise
     lines = [
@@ -2430,23 +2477,30 @@ def _user_for_billing_change(
 
 
 def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
-    """Store the event id before the plan change. False when it is a duplicate."""
+    """Apply one event, then store its id. False when that id was already stored."""
     event_id = event.get("id")
-    if not store.claim_stripe_event("" if event_id is None else str(event_id)):
+    text = "" if event_id is None else str(event_id)
+    if store.stripe_event_seen(text):
         return False
+    notice = billing.event_notice(event)
+    if notice is not None:
+        token, kind = notice
+        print(
+            f"CloudEase event={token} type={kind}",
+            file=sys.stderr,
+            flush=True,
+        )
     change = billing.change_from_event(event)
-    if change is None:
-        return True
-    user_id = _user_for_billing_change(store, change)
-    if user_id is None:
-        return True
-    store.set_stripe_billing(
-        user_id,
-        customer_id=change.customer_id,
-        subscription_id=change.subscription_id,
-        plan=change.plan,
-    )
-    return True
+    if change is not None:
+        user_id = _user_for_billing_change(store, change)
+        if user_id is not None:
+            store.set_stripe_billing(
+                user_id,
+                customer_id=change.customer_id,
+                subscription_id=change.subscription_id,
+                plan=change.plan,
+            )
+    return store.claim_stripe_event(text)
 
 
 def _stripe_webhook(
@@ -2461,7 +2515,10 @@ def _stripe_webhook(
         event = billing.verify_webhook(body.encode(), signature)
     except billing.BillingError as exc:
         return 400, str(exc), []
-    _apply_stripe_event(store, event)
+    try:
+        _apply_stripe_event(store, event)
+    except sqlite3.Error:
+        return 500, "unavailable", []
     return 200, "ok", []
 
 

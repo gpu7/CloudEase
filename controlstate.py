@@ -122,8 +122,45 @@ def _upload_sites(client, bucket: str, root: Path) -> None:
             client.delete_object(Bucket=bucket, Key=key)
 
 
+def backup_stamp(database: Path) -> Path:
+    """Local time of the last successful upload. Not an S3 object."""
+    return database.parent / ".state-backed-up"
+
+
+def _record_backup(database: Path) -> None:
+    stamp = backup_stamp(database)
+    stamp.write_text(f"{int(time.time())}\n", encoding="utf-8")
+    os.chmod(stamp, 0o600)
+
+
+def backup_report(
+    database: Path, now: float | None = None
+) -> tuple[int | None, str | None]:
+    """Age in seconds of the last successful upload, and why it is not fresh.
+
+    An unset state bucket skips the check. This does not call S3. A reason of
+    None means the check passed. The age is None when the bucket is unset or
+    no successful upload has been recorded.
+    """
+    if not bucket_name():
+        return None, None
+    try:
+        recorded = int(backup_stamp(database).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None, "backup missing"
+    current = time.time() if now is None else now
+    age = max(0, int(current - recorded))
+    if age >= 600:
+        return age, "backup stale"
+    return age, None
+
+
 def backup(client=None, *, force: bool = False) -> bool:
-    """Upload the database and site tree. Return False when sync is off."""
+    """Upload the database and site tree. Return False when sync is off.
+
+    A successful upload records the time beside the database. A skipped or
+    failed upload leaves the previous time in place.
+    """
     bucket = bucket_name()
     if not bucket:
         return False
@@ -134,6 +171,7 @@ def backup(client=None, *, force: bool = False) -> bool:
     database.parent.mkdir(parents=True, exist_ok=True)
     _upload_database(client, bucket, database)
     _upload_sites(client, bucket, database.parent / "sites")
+    _record_backup(database)
     return True
 
 

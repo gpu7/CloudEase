@@ -9,16 +9,20 @@ from __future__ import annotations
 
 import base64
 import html
+import io
 import json
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,10 +34,12 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 import billing
+import controlstate
 import deploy
 from accounts import (
     CSRF_EXPIRED,
     INACTIVE_MESSAGE,
+    LOGIN_USER_LIMIT,
     PLAN_OVERRIDE_DENIED,
     AccountError,
     AccountStore,
@@ -72,8 +78,14 @@ RESET_SENT = "If that email is on an account, we sent a reset link."
 RESET_BAD = "That reset link is invalid or expired."
 VERIFY_BAD = "That verification link is invalid or expired."
 VERIFY_MESSAGE = "Verify your email before you deploy."
+CONNECT_BEFORE_DEPLOY = "Connect AWS before you deploy."
+SETUP_BEFORE_DEPLOY = "Verify your email and connect AWS before you deploy."
 VERIFY_RESENT = "We sent another verification email."
 LOGIN_MAIL_NOTE = "Didn't get the email? Check spam or request again."
+DELETE_SITES = "Destroy your sites before deleting the account."
+DELETE_PLAN = "Cancel the subscription in Manage billing before deleting the account."
+DELETE_BUSY = "Wait until the current deploy or destroy finishes."
+DELETE_CONFIRM = "Type delete to confirm."
 _MAIL_HEADER = "X-CloudEase-Mail"
 _GIT_HOSTS = frozenset({"github.com", "www.github.com", "gitlab.com", "www.gitlab.com"})
 _BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -82,6 +94,20 @@ _DISPOSITION_NAME = re.compile(r"""name="([^"]*)\"""")
 _DISPOSITION_FILE = re.compile(r"""filename="([^"]*)\"""")
 _FILENAME_STAR = re.compile(r"""filename\*\s*=\s*([^;]+)""", re.IGNORECASE)
 _SKIP_UPLOAD = frozenset({".cloudease.json", ".cloudease.lock"})
+_EMPTY_UPLOAD = "Upload a folder, a .zip file, or paste a Git URL."
+_ZIP_NOTE = (
+    "On a phone or iPad, upload a .zip. "
+    "The folder picker does not work on iOS or iPadOS."
+)
+_ZIP_READ_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    RuntimeError,
+    ValueError,
+    EOFError,
+    OSError,
+    zlib.error,
+)
 
 
 class ControlError(Exception):
@@ -348,26 +374,63 @@ def refresh_source(folder: Path, url: str) -> None:
 
 
 _HSTS = "max-age=31536000; includeSubDomains"
-# Chrome and Safari also apply form-action to the 303 after a POST, then
-# name the form URL in the console. Subscribe redirects to Checkout.
+_NOSNIFF = "nosniff"
+_REFERRER = "strict-origin-when-cross-origin"
+# 'self' lets login, register, and the other same-origin forms post.
+# Chrome and Safari also apply form-action to the 303 and then name the
+# form URL in the console. Login, register, and logout redirect to
+# https://cloudease.us. Subscribe redirects to Checkout.
 _CSP = (
     "default-src 'self'; style-src 'self' 'unsafe-inline'; "
     "script-src 'self'; "
-    "form-action 'self' https://checkout.stripe.com; "
+    "form-action 'self' https://cloudease.us https://checkout.stripe.com; "
     "base-uri 'self'; frame-ancestors 'none'"
 )
+# GET-shaped pages. HEAD replays these as GET and drops the body.
+# Routes that write or call Stripe stay on their real method.
+_HEAD_ROUTES = frozenset(
+    {
+        "/",
+        "/billing/cancel",
+        "/connect/status",
+        "/forgot",
+        "/health",
+        "/login",
+        "/plan",
+        "/register",
+        "/reset",
+        "/stay",
+        "/upload.js",
+        "/verify",
+    }
+)
+
+
+def _request_route(path: str) -> str:
+    target = path.split("?", 1)[0]
+    if len(target) > 1:
+        target = target.rstrip("/")
+    return target or "/"
+
+
+def _allows_head(route: str) -> bool:
+    return route in _HEAD_ROUTES or route.startswith("/jobs/")
 
 
 def _with_security(
     headers: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Add HSTS and CSP to one hosted response. Local UI does not call this."""
+    """Add browser headers to one hosted response. Local UI does not call this."""
     present = {name.lower() for name, _value in headers}
     extra: list[tuple[str, str]] = []
     if "strict-transport-security" not in present:
         extra.append(("Strict-Transport-Security", _HSTS))
     if "content-security-policy" not in present:
         extra.append(("Content-Security-Policy", _CSP))
+    if "x-content-type-options" not in present:
+        extra.append(("X-Content-Type-Options", _NOSNIFF))
+    if "referrer-policy" not in present:
+        extra.append(("Referrer-Policy", _REFERRER))
     return [*headers, *extra]
 
 
@@ -381,12 +444,18 @@ def control_request(
 ) -> tuple[int, str, list[tuple[str, str]]]:
     """Handle one hosted request. Tests call this instead of opening a socket."""
     csrf_token = use_csrf(store.csrf_secret)
+    served = method
+    route = _request_route(path)
+    if method == "HEAD" and _allows_head(route):
+        method = "GET"
     try:
         status, response, response_headers = _control_request(
             method, path, body, headers, store=store
         )
     finally:
         reset_csrf(csrf_token)
+    if served == "HEAD" and _allows_head(route):
+        response = ""
     secured = _with_security(response_headers)
     if _container_busy():
         names = {name.lower() for name, _value in secured}
@@ -404,16 +473,15 @@ def _control_request(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     received = headers or {}
-    target = path.split("?", 1)[0]
-    if len(target) > 1:
-        target = target.rstrip("/")
-    route = target or "/"
+    route = _request_route(path)
     if route == "/health":
-        return _health(method)
+        return _health(method, store)
     if route == "/upload.js":
         return _upload_js(method)
     if route == "/connect/callback":
         return _callback(method, body, store)
+    if route == "/connect/status":
+        return _connect_status(method, received, store)
     if route == "/stripe/webhook":
         return _webhook(method, body, received, store)
     if route == "/stay":
@@ -436,6 +504,8 @@ def _control_request(
         return _logout(method, body, received, store)
     if route == "/disconnect":
         return _disconnect(method, body, received, store)
+    if route == "/account/delete":
+        return _delete_account(method, body, received, store)
     if route == "/plan":
         return _plan(method, body, received, store)
     if route == "/billing/checkout":
@@ -491,13 +561,7 @@ def make_server(
             self._handle("GET", b"")
 
         def do_HEAD(self) -> None:
-            target = self.path.split("?", 1)[0]
-            if len(target) > 1:
-                target = target.rstrip("/")
-            if (target or "/") == "/health":
-                self._handle("HEAD", b"")
-                return
-            self.send_error(501)
+            self._handle("HEAD", b"")
 
         def do_POST(self) -> None:
             try:
@@ -526,13 +590,15 @@ def make_server(
             body: str,
             headers: list[tuple[str, str]],
         ) -> None:
-            data = body.encode()
+            head = self.command == "HEAD"
+            data = b"" if head else body.encode()
             self.send_response(status)
             for key, value in headers:
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if not head:
+                self.wfile.write(data)
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -560,6 +626,9 @@ def main() -> None:
             flush=True,
         )
     resume_hosted_jobs(store)
+    # The first backup lands one watch interval after start, so /health stays
+    # degraded until that upload succeeds.
+    _start_state_watch()
     server = make_server(store, host, port)
     print(f"CloudEase control plane at http://{host}:{port}", flush=True)
     server.serve_forever()
@@ -586,12 +655,15 @@ def _register(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method == "GET":
-        return _html(200, register_page())
+        user_id, _username, _token = _session(store, headers)
+        if user_id is not None:
+            return _redirect("/")
+        return _html(200, _hosted_register(register_page()))
     if method != "POST":
         return _missing()
     fields, _files = _form_values(body, _header(headers, "Content-Type"))
     if not csrf_valid("", fields.get("csrf", "")):
-        return _html(403, register_page(CSRF_EXPIRED))
+        return _html(403, _hosted_register(register_page(CSRF_EXPIRED)))
     username = fields.get("username", "")
     email = fields.get("email", "")
     try:
@@ -602,7 +674,7 @@ def _register(
             email=require_email(email),
         )
     except AccountError as exc:
-        return _html(400, register_page(str(exc), username, email))
+        return _html(400, _hosted_register(register_page(str(exc), username, email)))
     found = store.user_for_token(token)
     mail: list[tuple[str, str]] = []
     if found is not None:
@@ -612,12 +684,45 @@ def _register(
     return _redirect(_nav_handoff(True), set_cookie_header(token, secure=True), mail)
 
 
-def _health(method: str) -> tuple[int, str, list[tuple[str, str]]]:
-    if method == "GET":
-        return _json(200, {"status": "ok"})
-    if method == "HEAD":
-        return 200, "", [("Content-Type", "application/json; charset=utf-8")]
-    return _missing()
+_state_watch_started = False
+_state_watch_lock = threading.Lock()
+
+
+def _start_state_watch() -> None:
+    """Start the backup loop once, and only when a state bucket is configured."""
+    global _state_watch_started
+    if not controlstate.bucket_name():
+        return
+    with _state_watch_lock:
+        if _state_watch_started:
+            return
+        threading.Thread(
+            target=controlstate.watch,
+            name="cloudease-state",
+            daemon=True,
+        ).start()
+        _state_watch_started = True
+
+
+def _health(method: str, store: AccountStore) -> tuple[int, str, list[tuple[str, str]]]:
+    if method != "GET":
+        return _missing()
+    database_ok = store.database_ok()
+    age, backup_problem = controlstate.backup_report(store.path)
+    problems: list[str] = []
+    if not database_ok:
+        problems.append("database")
+    if backup_problem:
+        problems.append(backup_problem)
+    payload: dict[str, object] = {
+        "status": "degraded" if problems else "ok",
+        "database_ok": database_ok,
+        "backup_age_seconds": age,
+    }
+    if problems:
+        payload["reason"] = "; ".join(problems)
+        return _json(503, payload)
+    return _json(200, payload)
 
 
 def _upload_js(method: str) -> tuple[int, str, list[tuple[str, str]]]:
@@ -630,16 +735,31 @@ def _upload_js(method: str) -> tuple[int, str, list[tuple[str, str]]]:
     )
 
 
-def _hosted_login(message: str = "", username: str = "") -> str:
+_FAQ = '<p>Questions? See the <a href="https://cloudease.us/faq/">FAQ</a>.</p>'
+
+
+def _hosted_login(
+    message: str = "", username: str = "", *, mail_note: bool = False
+) -> str:
+    """Hosted login page. The spam note is only for a response that sent mail."""
     page = login_page(message, username)
-    extra = (
-        '<p><a href="/forgot">Forgot password</a></p>\n'
-        f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>"
-    )
+    parts = ['<p><a href="/forgot">Forgot password</a></p>']
+    if mail_note:
+        parts.append(f"<p>{html.escape(LOGIN_MAIL_NOTE, quote=False)}</p>")
+    parts.append(_FAQ)
+    extra = "\n".join(parts)
     needle = '<p><a href="/register">Register</a></p>'
     if needle in page:
         return page.replace(needle, needle + "\n" + extra, 1)
     return page + extra
+
+
+def _hosted_register(page: str) -> str:
+    """Add the public FAQ link. The local register page does not get it."""
+    needle = '<p><a href="/login">Log in</a></p>'
+    if needle in page:
+        return page.replace(needle, needle + "\n" + _FAQ, 1)
+    return page + _FAQ
 
 
 def _limit_key(value: str) -> str:
@@ -682,9 +802,14 @@ def _over_limit(store: AccountStore, buckets: list[tuple[str, str]]) -> bool:
 def _login_lock_scope(
     store: AccountStore, buckets: list[tuple[str, str]]
 ) -> str | None:
-    """Name the first full bucket. IP is listed before the username."""
+    """Name the first full bucket. IP is listed before the username.
+
+    The username bucket uses a higher limit so a few failures cannot lock
+    the account from every address.
+    """
     for bucket, key in buckets:
-        if store.attempts_limited(bucket, key):
+        limit = LOGIN_USER_LIMIT if bucket == "login-user" else None
+        if store.attempts_limited(bucket, key, limit=limit):
             return "ip" if bucket == "login-ip" else "username"
     return None
 
@@ -706,6 +831,9 @@ def _login(
     store: AccountStore,
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method == "GET":
+        user_id, _username, _token = _session(store, headers)
+        if user_id is not None:
+            return _redirect("/")
         return _html(200, _hosted_login())
     if method != "POST":
         return _missing()
@@ -802,7 +930,7 @@ def _verify_mail(address: str, token: str) -> list[tuple[str, str]]:
     text = (
         "Verify your CloudEase email.\n\n"
         f"{link}\n\n"
-        "This link works for one hour and can be used once.\n"
+        "This link works for 24 hours and can be used once.\n"
         "If you did not create a CloudEase account, you can ignore this email.\n"
     )
     payload = json.dumps(
@@ -835,7 +963,10 @@ def _forgot(
     if _over_limit(store, buckets):
         return _html(429, _forgot_form(WAIT_MESSAGE, address))
     _note_limits(store, buckets)
-    reset_token = store.start_email_reset(address)
+    try:
+        reset_token = store.start_email_reset(address)
+    except AccountError as exc:
+        return _html(400, _forgot_form(str(exc), address))
     mail: list[tuple[str, str]] = []
     if reset_token:
         mail = _reset_mail(address, reset_token)
@@ -1033,6 +1164,96 @@ def _disconnect(
     return _redirect("/")
 
 
+def _account_deleted_page() -> str:
+    return _page(
+        "Account deleted",
+        """
+<main class="wrap">
+<h1>Account deleted</h1>
+<p>Your login and saved connection are gone.</p>
+<p><a href="/register">Create an account</a></p>
+</main>
+""",
+    )
+
+
+def _remove_account_files(store: AccountStore, user_id: int) -> None:
+    """Remove saved site folders for this account. Skip paths outside sites/."""
+    base = os.path.realpath(sites_root_for(store))
+    for site in store.list_hosted_sites(user_id):
+        if not site.folder:
+            continue
+        target = os.path.realpath(site.folder)
+        if not target.startswith(base + os.sep):
+            continue
+        shutil.rmtree(target, ignore_errors=True)
+        parent = os.path.dirname(target)
+        if (
+            parent.startswith(base + os.sep)
+            and os.path.isdir(parent)
+            and not os.listdir(parent)
+        ):
+            os.rmdir(parent)
+
+
+def _delete_block(store: AccountStore, user_id: int) -> str:
+    """Why deletion must wait. Empty when the account can be deleted."""
+    if store.list_hosted_sites(user_id):
+        return DELETE_SITES
+    plan = store.plan_for(user_id)
+    _customer, subscription = store.stripe_ids(user_id)
+    if plan.status == "active" or (subscription and plan.status != "inactive"):
+        return DELETE_PLAN
+    with _jobs_lock:
+        busy = user_id in _running or user_id in _waiting
+    if busy or any(job.user_id == user_id for job in store.unfinished_hosted_jobs()):
+        return DELETE_BUSY
+    return ""
+
+
+def _log_email(address: str) -> str:
+    text = address.strip()
+    if not text or any(character.isspace() for character in text) or "@" not in text:
+        return ""
+    return text
+
+
+def _delete_account(
+    method: str,
+    body: bytes,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    """Delete the login after the customer types delete. No Stripe or AWS call."""
+    if method != "POST":
+        return _missing()
+    user_id, username, token = _session(store, headers)
+    fields, _files = _form_values(body, _header(headers, "Content-Type"))
+    if user_id is None:
+        if not csrf_valid("", fields.get("csrf", "")):
+            return _html(403, _hosted_login(CSRF_EXPIRED))
+        return _html(200, _hosted_login("Log in to see your account."))
+    if not csrf_valid(token, fields.get("csrf", "")):
+        return _dashboard(403, store, user_id, username, token, CSRF_EXPIRED)
+    if fields.get("confirm", "") != "delete":
+        return _dashboard(400, store, user_id, username, token, DELETE_CONFIRM)
+    reason = _delete_block(store, user_id)
+    if reason:
+        return _dashboard(400, store, user_id, username, token, reason)
+    _remove_account_files(store, user_id)
+    try:
+        removed = store.delete_account(user_id)
+    except AccountError as exc:
+        return _dashboard(400, store, user_id, username, token, str(exc))
+    store.clear_attempts("login-user", _limit_key(removed))
+    print("CloudEase event=account_deleted", file=sys.stderr, flush=True)
+    return _html(
+        200,
+        _account_deleted_page(),
+        [("Set-Cookie", clear_cookie_header(secure=True))],
+    )
+
+
 def _plan(
     method: str,
     body: bytes,
@@ -1202,8 +1423,37 @@ def _webhook(
         if str(exc) in _WEBHOOK_SIGNATURE_ERRORS:
             print("CloudEase event=webhook_signature", file=sys.stderr, flush=True)
         return 400, str(exc), [("Content-Type", "text/plain; charset=utf-8")]
-    _apply_stripe_event(store, event)
+    try:
+        _apply_stripe_event(store, event)
+    except sqlite3.Error:
+        return 500, "unavailable", [("Content-Type", "text/plain; charset=utf-8")]
     return 200, "ok", [("Content-Type", "text/plain; charset=utf-8")]
+
+
+def _connect_status(
+    method: str,
+    headers: dict[str, str],
+    store: AccountStore,
+) -> tuple[int, str, list[tuple[str, str]]]:
+    """Whether this session has finished Connect AWS. Does not mint a token."""
+    if method != "GET":
+        return _missing()
+    user_id, _username, _token = _session(store, headers)
+    if user_id is None:
+        return _status_body(401, "waiting")
+    state = "connected" if store.connected_account_id(user_id) else "waiting"
+    return _status_body(200, state)
+
+
+def _status_body(status: int, body: str) -> tuple[int, str, list[tuple[str, str]]]:
+    return (
+        status,
+        body,
+        [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+        ],
+    )
 
 
 def _callback_reject(reason: str) -> tuple[int, str, list[tuple[str, str]]]:
@@ -1285,7 +1535,7 @@ def _deploy(
             user_id,
             username,
             token,
-            "Upload a folder or paste a Git URL.",
+            _EMPTY_UPLOAD,
         )
     try:
         domain = _optional_domain(fields.get("domain", ""))
@@ -1368,9 +1618,10 @@ def _redeploy(
     if _account_busy(user_id):
         return _dashboard(409, store, user_id, username, token, BUSY)
     refresh = site.source_kind == "git"
-    uploaded = files if site.source_kind == "upload" else []
-    if uploaded:
+    uploaded: list[tuple[str, bytes]] = []
+    if site.source_kind == "upload" and files:
         try:
+            uploaded = expand_upload(files)
             replace_saved_upload(_site_folder(store, site), uploaded)
         except ControlError as exc:
             return _dashboard(400, store, user_id, username, token, str(exc))
@@ -1422,7 +1673,16 @@ def _destroy(
     typed = fields.get("confirm", "").strip()
     if typed != site.name:
         note = "Type the site name to destroy this site." if typed else ""
-        return _html(200, _confirm_page(token, site.id, site.name, note))
+        return _html(
+            200,
+            _confirm_page(
+                token,
+                site.id,
+                site.name,
+                _site_state(store, site),
+                note,
+            ),
+        )
     if store.connection_secrets(user_id) is None:
         return _dashboard(
             400,
@@ -1454,13 +1714,15 @@ def _job(
 ) -> tuple[int, str, list[tuple[str, str]]]:
     if method != "GET":
         return _missing()
-    user_id, _username, _token = _session(store, headers)
+    user_id, username, token = _session(store, headers)
     if user_id is None:
         return _html(200, _hosted_login("Log in to see your account."))
     job = _job_for(user_id, job_id, store)
     if job is None:
         return _missing()
-    return _html(200, _job_page(job), _progress_header(job))
+    if job.store is None:
+        job.store = store
+    return _html(200, _job_page(job, username, token), _progress_header(job))
 
 
 def _prepare_site(
@@ -1480,7 +1742,7 @@ def _prepare_site(
             label = name.strip() or parsed_git.rstrip("/").rsplit("/", 1)[-1]
         else:
             folder = root
-            label = write_upload(files, folder)
+            label = write_upload(expand_upload(files), folder)
             if name.strip():
                 label = name.strip()
             source_kind = "upload"
@@ -1938,6 +2200,114 @@ def _require_job(user_id: int, job_id: str) -> Job:
     return job
 
 
+def _loose_upload_name(name: str) -> bool:
+    """A file picker sends a bare name. A folder member always has a slash."""
+    cleaned = name.replace("\\", "/").strip()
+    return bool(cleaned) and "/" not in cleaned
+
+
+def _zip_upload_name(name: str) -> bool:
+    leaf = name.replace("\\", "/").strip()
+    return _loose_upload_name(name) and leaf.lower().endswith(".zip")
+
+
+def expand_upload(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    """Extract one loose .zip. Leave a folder upload unchanged.
+
+    A .zip stored inside a folder path stays a file. The caller writes the
+    result with ``write_upload``, which strips one shared prefix.
+    """
+    if not files:
+        return files
+    loose = [item for item in files if _loose_upload_name(item[0])]
+    if loose and len(loose) != len(files):
+        raise ControlError("Choose a folder or a .zip file, not both.")
+    if not loose:
+        return files
+    zips = [item for item in loose if _zip_upload_name(item[0])]
+    if len(zips) > 1:
+        raise ControlError("Upload one .zip file.")
+    if len(loose) != 1:
+        raise ControlError("Choose a folder or a .zip file, not both.")
+    if not zips:
+        raise ControlError("Upload a folder or a .zip file.")
+    return _read_zip(*zips[0])
+
+
+def _zip_stem(name: str) -> str:
+    stem = Path(Path(name.replace("\\", "/").strip()).name).stem
+    if not stem or stem in {".", ".."}:
+        return "site"
+    return stem
+
+
+def _zip_symlink(info: zipfile.ZipInfo) -> bool:
+    return stat.S_ISLNK(info.external_attr >> 16)
+
+
+def _zip_member_parts(name: str) -> tuple[str, ...] | None:
+    if "\x00" in name:
+        return None
+    parts = tuple(
+        part for part in name.replace("\\", "/").split("/") if part not in {"", "."}
+    )
+    if not parts:
+        return None
+    return parts
+
+
+def _read_zip(name: str, payload: bytes) -> list[tuple[str, bytes]]:
+    """Unpack a zip into paths under the archive stem."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = _zip_members(archive)
+    except _ZIP_READ_ERRORS as exc:
+        raise ControlError("That zip could not be read.") from exc
+    if not members:
+        raise ControlError("That zip is empty.")
+    return _named_zip_members(_zip_stem(name), members)
+
+
+def _zip_members(archive: zipfile.ZipFile) -> list[tuple[tuple[str, ...], bytes]]:
+    members: list[tuple[tuple[str, ...], bytes]] = []
+    total = 0
+    for info in archive.infolist():
+        if info.is_dir() or _zip_symlink(info):
+            continue
+        remaining = UPLOAD_LIMIT - total
+        if info.file_size > remaining:
+            raise ControlError("Upload is larger than 20 MB.")
+        try:
+            with archive.open(info, "r") as handle:
+                data = handle.read(remaining + 1)
+        except _ZIP_READ_ERRORS as exc:
+            raise ControlError("That zip could not be read.") from exc
+        if len(data) > remaining:
+            raise ControlError("Upload is larger than 20 MB.")
+        parts = _zip_member_parts(info.filename)
+        if parts is None:
+            raise ControlError("Upload path is not allowed.")
+        total += len(data)
+        members.append((parts, data))
+    return members
+
+
+def _named_zip_members(
+    stem: str, members: list[tuple[tuple[str, ...], bytes]]
+) -> list[tuple[str, bytes]]:
+    """Drop one shared top directory, then prefix the zip name.
+
+    ``write_upload`` removes that prefix, so root files and a single top
+    folder both land at the site root. The zip name becomes the site label.
+    """
+    rows = members
+    tops = {parts[0] for parts, _data in rows}
+    one_folder = all(len(parts) >= 2 and ".." not in parts for parts, _data in rows)
+    if one_folder and len(tops) == 1:
+        rows = [(parts[1:], data) for parts, data in rows]
+    return [(f"{stem}/{'/'.join(parts)}", data) for parts, data in rows]
+
+
 def replace_saved_upload(folder: Path, files: list[tuple[str, bytes]]) -> None:
     """Replace an uploaded site and keep the CloudEase state files."""
     preserved: dict[str, bytes] = {}
@@ -1978,7 +2348,7 @@ def write_upload(files: list[tuple[str, bytes]], root: Path) -> str:
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         Path(dest).write_bytes(data)
     if total == 0:
-        raise ControlError("Upload a folder or paste a Git URL.")
+        raise ControlError(_EMPTY_UPLOAD)
     return label
 
 
@@ -2027,7 +2397,7 @@ def _relative_uploads(
             continue
         parsed.append((absolute, parts, data))
     if not parsed:
-        raise ControlError("Upload a folder or paste a Git URL.")
+        raise ControlError(_EMPTY_UPLOAD)
     label, relative = _strip_upload_prefix(parsed)
     payloads = [data for _absolute, _parts, data in parsed]
     return label, list(zip(relative, payloads, strict=True))
@@ -2109,23 +2479,36 @@ def _user_for_billing_change(store: AccountStore, change: billing.SubscriptionCh
 
 
 def _apply_stripe_event(store: AccountStore, event: dict) -> bool:
-    """Store the event id before the plan change. False when it is a duplicate."""
+    """Apply one event, then store its id. False when that id was already stored."""
     event_id = event.get("id")
-    if not store.claim_stripe_event("" if event_id is None else str(event_id)):
+    text = "" if event_id is None else str(event_id)
+    if store.stripe_event_seen(text):
         return False
+    notice = billing.event_notice(event)
+    if notice is not None:
+        token, kind = notice
+        parts = [f"CloudEase event={token} type={kind}"]
+        customer = billing.event_customer_id(event)
+        owner = store.user_for_stripe_customer(customer) if customer else None
+        if owner is not None:
+            email = _log_email(store.email_for(owner))
+            if email:
+                parts.append(f"email={email}")
+        amount = billing.event_amount_cents(event)
+        if amount is not None:
+            parts.append(f"amount_cents={amount}")
+        print(" ".join(parts), file=sys.stderr, flush=True)
     change = billing.change_from_event(event)
-    if change is None:
-        return True
-    user_id = _user_for_billing_change(store, change)
-    if user_id is None:
-        return True
-    store.set_stripe_billing(
-        user_id,
-        customer_id=change.customer_id,
-        subscription_id=change.subscription_id,
-        plan=change.plan,
-    )
-    return True
+    if change is not None:
+        user_id = _user_for_billing_change(store, change)
+        if user_id is not None:
+            store.set_stripe_billing(
+                user_id,
+                customer_id=change.customer_id,
+                subscription_id=change.subscription_id,
+                plan=change.plan,
+            )
+    return store.claim_stripe_event(text)
 
 
 def _session(
@@ -2267,6 +2650,25 @@ footer.site-footer a {
   color: var(--ink);
   text-decoration: none;
 }
+footer.site-footer .operator {
+  flex-basis: 100%;
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+}
+footer.site-footer .operator a { color: var(--muted); }
+main.auth {
+  max-width: 28rem;
+  margin: 0.5rem auto 0;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+main.auth section.card {
+  padding: 1.5rem 1.25rem;
+  border-radius: 0.75rem;
+}
+main.auth h1 {
+  font-size: 2rem;
+  line-height: 1.2;
+}
 header.bar form { margin: 0; }
 h1 {
   margin: 0 0 0.75rem;
@@ -2395,6 +2797,29 @@ p.banner {
   background: var(--ok-bg);
   border: 1px solid #c9ead7;
 }
+ol#setup { margin: 0 0 1.25rem; padding-left: 1.25rem; }
+ol#setup li { margin: 0.35rem 0; }
+ol#setup li.ok { color: var(--ok); }
+ol.progress {
+  margin: 0.75rem 0 1rem;
+  padding: 0.85rem 1rem 0.85rem 2rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+ol.progress li { margin: 0.35rem 0; }
+ol.steps { margin: 0.75rem 0 1rem; padding-left: 1.25rem; }
+ol.steps li { margin: 0.35rem 0; }
+p.callout {
+  padding: 0.75rem 0.9rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-weight: 600;
+}
+ol#connect-steps { margin: 0 0 1rem; padding-left: 1.25rem; }
+ol#connect-steps li { margin: 0.35rem 0; }
+.upload-status { margin: 0.5rem 0; font-weight: 600; }
 ul#sites { margin: 0; padding: 0; list-style: none; }
 ul#sites > li {
   padding: 1rem 0;
@@ -2452,8 +2877,8 @@ body > form button[type="submit"] {
 
 _SITE_NAV = """<nav class="site-nav" aria-label="CloudEase">
 <a href="https://cloudease.us/">Home</a>
-<a href="https://cloudease.us/pricing">Pricing</a>
-<a href="https://cloudease.us/contacts">Contact</a>
+<a href="https://cloudease.us/pricing/">Pricing</a>
+<a href="https://cloudease.us/contacts/">Contact</a>
 </nav>"""
 
 _SITE_HEADER = f"""<header class="bar">
@@ -2462,12 +2887,56 @@ _SITE_HEADER = f"""<header class="bar">
 </header>"""
 
 _SITE_FOOTER = """<footer class="site-footer">
-<a href="https://cloudease.us/privacy">Privacy</a>
-<a href="https://cloudease.us/terms">Terms</a>
-<a href="https://cloudease.us/contacts">Contact</a>
+<a href="https://cloudease.us/privacy/">Privacy</a>
+<a href="https://cloudease.us/terms/">Terms</a>
+<a href="https://cloudease.us/faq/">FAQ</a>
+<a href="https://cloudease.us/contacts/">Contact</a>
+<p class="operator"><a href="mailto:cloudease@protonmail.com">cloudease@protonmail.com</a></p>
 </footer>"""
 
 _LOCAL_BRAND = '<p><a href="/">CloudEase</a></p>'
+
+
+def _deploy_ready(store: AccountStore, user_id: int) -> bool:
+    """True when this account may use the deploy form."""
+    return (
+        store.email_is_verified(user_id)
+        and store.connection_secrets(user_id) is not None
+    )
+
+
+def _deploy_block_reason(store: AccountStore, user_id: int) -> str:
+    """Why the deploy form is disabled. Empty when it is ready."""
+    email_ok = store.email_is_verified(user_id)
+    aws_ok = store.connection_secrets(user_id) is not None
+    if email_ok and aws_ok:
+        return ""
+    if not email_ok and not aws_ok:
+        return SETUP_BEFORE_DEPLOY
+    if not email_ok:
+        return VERIFY_MESSAGE
+    return CONNECT_BEFORE_DEPLOY
+
+
+def _setup_item(item_id: str, label: str, done: bool) -> str:
+    mark = ' class="ok"' if done else ""
+    return f'<li id="{item_id}"{mark}>{label}</li>'
+
+
+def _setup_checklist(store: AccountStore, user_id: int) -> str:
+    """First-run steps. Hidden once email, AWS, and a site are all done."""
+    email_ok = store.email_is_verified(user_id)
+    aws_ok = store.connection_secrets(user_id) is not None
+    deployed = bool(store.list_hosted_sites(user_id))
+    if email_ok and aws_ok and deployed:
+        return ""
+    return (
+        '<ol id="setup">'
+        + _setup_item("setup-email", "Verify email", email_ok)
+        + _setup_item("setup-aws", "Connect AWS", aws_ok)
+        + _setup_item("setup-deploy", "Deploy", deployed)
+        + "</ol>"
+    )
 
 
 def _verify_notice(store: AccountStore, user_id: int, token: str) -> str:
@@ -2480,6 +2949,19 @@ def _verify_notice(store: AccountStore, user_id: int, token: str) -> str:
 <p><button type="submit">Send the verification email again</button></p>
 </form>
 """
+
+
+def _account_header(username: str, token: str) -> str:
+    """Dashboard bar with the signed-in name and Log out."""
+    return f"""<header class="bar">
+<a class="brand" href="https://cloudease.us/">CloudEase</a>
+{_SITE_NAV}
+<p class="who">Logged in as {html.escape(username)}.</p>
+<form method="post" action="/logout">
+{csrf_input(token)}
+<button class="secondary" type="submit">Log out</button>
+</form>
+</header>"""
 
 
 def _dashboard(
@@ -2509,16 +2991,9 @@ def _dashboard_page(
     return _page(
         "CloudEase",
         f"""
-<header class="bar">
-<a class="brand" href="https://cloudease.us/">CloudEase</a>
-{_SITE_NAV}
-<p class="who">Logged in as {html.escape(username)}.</p>
-<form method="post" action="/logout">
-{csrf_input(token)}
-<button class="secondary" type="submit">Log out</button>
-</form>
-</header>
+{_account_header(username, token)}
 <main class="wrap">
+<h1>Dashboard</h1>
 {note}
 {_verify_notice(store, user_id, token)}
 <section class="card">
@@ -2526,14 +3001,16 @@ def _dashboard_page(
 {_billing_html(store, user_id, token)}
 {_connect_html(store, user_id, token)}
 </section>
+{_setup_checklist(store, user_id)}
 <section class="card">
 <h2>New site</h2>
-{_deploy_form(token)}
+{_deploy_form(token, _deploy_ready(store, user_id), _deploy_block_reason(store, user_id))}
 </section>
 <section class="card">
 <h2>Sites</h2>
 {_sites_html(store, user_id, token)}
 </section>
+{_delete_account_card(token)}
 </main>
 {_SITE_FOOTER}
 """,
@@ -2553,6 +3030,22 @@ _RENEWAL = (
 _AFTER_CANCEL = (
     "Your sites still run and AWS still bills you. Destroy sites to stop AWS charges."
 )
+
+
+def _delete_account_card(token: str) -> str:
+    return f"""<section class="card" id="delete-account">
+<h2>Delete account</h2>
+<p>This removes your login, the saved AWS connection, and any saved upload copy.
+It does not destroy AWS resources.
+Destroy each site and cancel the subscription first.</p>
+<form method="post" action="/account/delete">
+{csrf_input(token)}
+<p><label>Type delete to confirm
+<input name="confirm" autocomplete="off"></label></p>
+<p><button type="submit">Delete account</button></p>
+</form>
+</section>
+"""
 
 
 def _billing_html(store: AccountStore, user_id: int, token: str) -> str:
@@ -2610,6 +3103,23 @@ def _role_name(role_arn: str) -> str:
     return ""
 
 
+_CONNECT_STEP_ITEMS = (
+    "<li>Sign in to AWS (or create an account)</li>"
+    "<li>Click Connect AWS and tick the IAM acknowledgment box</li>"
+    "<li>Wait about 2 minutes, then the page will refresh automatically</li>"
+)
+_AWS_SIGNUP = (
+    '<p><a id="aws-account" href="https://aws.amazon.com/free/" '
+    'target="_blank" rel="noopener">Need an AWS account?</a></p>'
+)
+
+
+def _connect_guidance(watch: bool) -> str:
+    """Numbered connect steps. Only a live launch link is polled."""
+    mark = ' data-watch="1"' if watch else ""
+    return f'<ol id="connect-steps"{mark}>{_CONNECT_STEP_ITEMS}</ol>{_AWS_SIGNUP}'
+
+
 def _connect_html(store: AccountStore, user_id: int, token: str) -> str:
     account_id = store.connected_account_id(user_id)
     if account_id:
@@ -2646,31 +3156,64 @@ Connect AWS again to launch a new stack.</p>
         )
         return (
             '<p class="status">Not connected</p>'
-            f'<p><a class="primary" id="connect" href="{href}">Connect AWS</a></p>'
-            '<p id="connect-creates">What this creates: a deploy role, '
+            f"{_connect_guidance(True)}"
+            f'<p><a class="primary" id="connect" href="{href}" '
+            'target="_blank" rel="noopener">Connect AWS</a></p>'
+            '<p id="connect-creates">What this creates: a deploy role '
+            "that can update or delete only CloudFront distributions "
+            "and certificates tagged cloudease, "
             "plus a one-time Lambda and its role. "
             "Delete the stack to revoke access. "
             f"See the {link}.</p>"
-            "<p>After the stack finishes, reload this page. "
-            "You do not copy a role ARN or an external id.</p>"
+            "<p>You do not copy a role ARN or an external id.</p>"
         )
     note = TEMPLATE_NOTE if published else OPERATOR_NOTE
     return (
         '<p class="status">Not connected</p>'
+        f"{_connect_guidance(False)}"
         '<p><button id="connect" disabled>Connect AWS</button></p>'
         f'<p id="connect-note">{html.escape(note)}</p>'
     )
 
 
 _UPLOAD_JS = """\
+function uploadStatus(form, text) {
+  var status = form.querySelector(".upload-status");
+  if (!status) return;
+  status.hidden = !text;
+  status.textContent = text;
+}
+function uploadBusy(form, busy) {
+  if (busy) form.setAttribute("data-busy", "1");
+  else form.removeAttribute("data-busy");
+  var buttons = form.querySelectorAll('button[type="submit"]');
+  for (var b = 0; b < buttons.length; b++) buttons[b].disabled = busy;
+}
+function uploadFailed(form) {
+  uploadBusy(form, false);
+  uploadStatus(form, "The upload did not finish. Check your connection and try again.");
+}
 var uploadForms = document.querySelectorAll("form");
 for (var f = 0; f < uploadForms.length; f++) {
   if (!uploadForms[f].querySelector('input[type="file"]')) continue;
   uploadForms[f].addEventListener("submit", function (event) {
     var form = event.currentTarget;
-    var input = form.querySelector('input[type="file"]');
-    if (!input || !input.files || !input.files.length) return;
+    if (form.getAttribute("data-busy") === "1") {
+      event.preventDefault();
+      return;
+    }
+    var inputs = form.querySelectorAll('input[type="file"]');
+    var hasFiles = false;
+    for (var n = 0; n < inputs.length; n++) {
+      if (inputs[n].files && inputs[n].files.length) hasFiles = true;
+    }
+    uploadBusy(form, true);
+    if (!hasFiles) {
+      uploadStatus(form, "Deploying…");
+      return;
+    }
     event.preventDefault();
+    uploadStatus(form, "Uploading…");
     var data = new FormData();
     for (var i = 0; i < form.elements.length; i++) {
       var field = form.elements[i];
@@ -2678,9 +3221,13 @@ for (var f = 0; f < uploadForms.length; f++) {
       if (field.type === "checkbox" && !field.checked) continue;
       data.append(field.name, field.value);
     }
-    for (var j = 0; j < input.files.length; j++) {
-      var file = input.files[j];
-      data.append(input.name, file, file.webkitRelativePath || file.name);
+    for (var k = 0; k < inputs.length; k++) {
+      var input = inputs[k];
+      if (!input.files) continue;
+      for (var j = 0; j < input.files.length; j++) {
+        var file = input.files[j];
+        data.append(input.name, file, file.webkitRelativePath || file.name);
+      }
     }
     fetch(form.action, {
       method: "POST",
@@ -2696,8 +3243,8 @@ for (var f = 0; f < uploadForms.length; f++) {
         document.open();
         document.write(html);
         document.close();
-      });
-    });
+      }).catch(function () { uploadFailed(form); });
+    }).catch(function () { uploadFailed(form); });
   });
 }
 document.addEventListener("DOMContentLoaded", function () {
@@ -2715,6 +3262,22 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 });
+function watchConnection() {
+  var steps = document.getElementById("connect-steps");
+  if (!steps || steps.getAttribute("data-watch") !== "1") return;
+  var timer = setInterval(function () {
+    fetch("/connect/status", { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) { return response.text(); })
+      .then(function (body) {
+        if (body.indexOf("connected") === 0) {
+          clearInterval(timer);
+          window.location.reload();
+        }
+      })
+      .catch(function () {});
+  }, 15000);
+}
+watchConnection();
 """
 
 
@@ -2750,22 +3313,29 @@ def _domain_field(value: str | None = None) -> str:
     return (
         f'<p><label>Domain <input name="domain"{extra} autocomplete="off"></label></p>'
         '<p class="hint">Optional, e.g. www.example.com. '
-        "After deploy we show the DNS records to add.</p>"
+        "The DNS record appears on the deploy page as soon as it is ready. "
+        "Add it while the deploy runs.</p>"
     )
 
 
-def _deploy_form(token: str) -> str:
+def _deploy_form(token: str, ready: bool, reason: str) -> str:
+    off = "" if ready else " disabled"
+    blocked = f'<p id="deploy-blocked">{html.escape(reason)}</p>' if reason else ""
     return f"""<form id="deploy" method="post" action="/deploy" enctype="multipart/form-data">
 {csrf_input(token)}
 <p><label>Site name <input name="name" autocomplete="off"></label></p>
-<p><label>Folder <input type="file" name="files" webkitdirectory multiple></label></p>
+<p><label>Folder <input type="file" name="files" webkitdirectory multiple{off}></label></p>
+<p><label>Zip <input type="file" name="files" accept=".zip,application/zip"{off}></label></p>
+<p class="hint" id="zip-note">{_ZIP_NOTE}</p>
 <p id="upload-note">Upload a folder of static files, such as index.html,
-CSS, JavaScript, and images.
-If you also paste a Git URL, the folder is deployed.</p>
-<p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"></label></p>
+CSS, JavaScript, and images, or a .zip of that folder.
+Use a folder or a Git URL, not both.</p>
+<p><label>Git URL <input name="git" placeholder="https://github.com/org/repo" autocomplete="off"{off}></label></p>
 {_domain_field()}
 {_waf_field(False)}
-<p><button class="primary" type="submit">Deploy</button></p>
+{blocked}
+<p class="upload-status" hidden></p>
+<p><button class="primary" type="submit"{off}>Deploy</button></p>
 </form>
 <script src="/upload.js"></script>
 """
@@ -2778,6 +3348,19 @@ def _site_state(store: AccountStore, site: HostedSite) -> dict[str, str]:
     if not target.startswith(base + os.sep):
         return {}
     return deploy.load_state(Path(target))
+
+
+def _dns_now_box(records: list[tuple[str, str, str]], suffix: str = "") -> str:
+    """Copy-paste validation records. The job page has no suffix."""
+    if not records:
+        return ""
+    now_id = "dns-now" if not suffix else f"dns-now-{suffix}"
+    record_id = "dns-record" if not suffix else f"dns-record-{suffix}"
+    lines = "\n".join(f"{name} {kind} {value}" for name, kind, value in records)
+    return (
+        f'<p id="{now_id}">{html.escape(deploy.DNS_NOW)}</p>'
+        f'<pre id="{record_id}">{html.escape(lines)}</pre>'
+    )
 
 
 def _site_dns(store: AccountStore, site: HostedSite) -> str:
@@ -2794,15 +3377,50 @@ def _site_dns(store: AccountStore, site: HostedSite) -> str:
     return f'<pre id="dns-{site.id}">{html.escape(checklist)}</pre>'
 
 
+def _site_pending_dns(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Validation records while the latest domain job has not finished."""
+    job = store.latest_hosted_job(user_id, site.id)
+    if job is None or job.status == "done" or job.kind == "destroy":
+        return ""
+    lines = [line for line in job.log.split("\n") if line]
+    records = deploy.validation_records_for(
+        lines,
+        _site_state(store, site),
+        domain_job=bool(job.domain),
+    )
+    return _dns_now_box(records, str(site.id))
+
+
 def _site_deployed(site: HostedSite) -> bool:
     return site.url.startswith("https://") and " " not in site.url
 
 
-def _site_status(site: HostedSite) -> str:
-    """Visible deploy state for a site row."""
+def _site_error(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Latest failed job for this site. A newer success clears it."""
+    job = store.latest_hosted_job(user_id, site.id)
+    if job is None or job.status != "error" or not job.message.strip():
+        return ""
+    return f'<p class="alert" id="site-error-{site.id}">{html.escape(job.message)}</p>'
+
+
+def _site_progress(site: HostedSite, job: HostedJob) -> str:
+    """Running or queued deploy, with a link back to the job page."""
+    label = "Deploying…" if job.status == "running" else "Waiting…"
+    href = html.escape(f"/jobs/{job.id}", quote=True)
+    return (
+        f'<span id="site-status-{site.id}" class="status run">{label}</span>'
+        f'<a id="job-link-{site.id}" href="{href}">View progress</a>'
+    )
+
+
+def _site_status(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Visible deploy state for a site row. A saved job survives a new session."""
+    job = store.latest_hosted_job(user_id, site.id)
+    if job is not None and job.kind == "deploy" and job.status in {"running", "queued"}:
+        return _site_progress(site, job)
     if _site_deployed(site):
-        return '<span class="status ok">Deployed</span>'
-    return '<span class="status">Not deployed</span>'
+        return f'<span id="site-status-{site.id}" class="status ok">Deployed</span>'
+    return f'<span id="site-status-{site.id}" class="status">Not deployed</span>'
 
 
 def _site_cost(store: AccountStore, site: HostedSite) -> str:
@@ -2813,6 +3431,14 @@ def _site_cost(store: AccountStore, site: HostedSite) -> str:
     waf = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
     text = html.escape(deploy.monthly_cost_brief(waf))
     return f'<span class="cost" id="cost-{site.id}">{text}</span>'
+
+
+def _site_records(store: AccountStore, user_id: int, site: HostedSite) -> str:
+    """Pending validation box, or the checklist once that job has finished."""
+    pending = _site_pending_dns(store, user_id, site)
+    if pending:
+        return pending
+    return _site_dns(store, site)
 
 
 def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
@@ -2836,12 +3462,18 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
         waf_on = bool(state.get("web_acl_arn") or state.get("web_acl_id"))
         domain_field = _domain_field(site.domain)
         waf_field = _waf_field(waf_on)
+        ready = _deploy_ready(store, user_id)
+        off = "" if ready else " disabled"
         if site.source_kind == "upload":
             form_enctype = ' enctype="multipart/form-data"'
             folder_field = (
                 "<p><label>Updated folder "
-                '<input type="file" name="files" webkitdirectory multiple>'
+                f'<input type="file" name="files" webkitdirectory multiple{off}>'
                 "</label></p>"
+                "<p><label>Zip "
+                f'<input type="file" name="files" accept=".zip,application/zip"{off}>'
+                "</label></p>"
+                f'<p class="hint" id="zip-note-{site.id}">{_ZIP_NOTE}</p>'
             )
         cost = _site_cost(store, site)
         if cost:
@@ -2850,11 +3482,12 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
             f"""<li id="site-{site.id}">
 <div class="site-head">
 <span class="name">{html.escape(site.name)}</span>
-{_site_status(site)}
+{_site_status(store, user_id, site)}
 {cost}
 </div>
 <p class="url">{link}</p>
-{_site_dns(store, site)}
+{_site_error(store, user_id, site)}
+{_site_records(store, user_id, site)}
 <div class="actions">
 <form method="post" action="/redeploy"{form_enctype}>
 {csrf_input(token)}
@@ -2862,7 +3495,8 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
 {folder_field}
 {domain_field}
 {waf_field}
-<p><button class="primary" type="submit">Redeploy</button></p>
+<p class="upload-status" hidden></p>
+<p><button class="primary" type="submit"{off}>Redeploy</button></p>
 </form>
 <form method="post" action="/destroy">
 {csrf_input(token)}
@@ -2880,7 +3514,24 @@ def _sites_html(store: AccountStore, user_id: int, token: str) -> str:
     return note + '<ul id="sites">' + "".join(items) + "</ul>"
 
 
-def _confirm_page(token: str, site_id: int, name: str, message: str = "") -> str:
+def _removal_items(state: dict[str, str]) -> str:
+    """Lines for resources this destroy will delete."""
+    items = ["The CloudFront distribution", "The S3 bucket"]
+    if state.get("web_acl_name") and state.get("web_acl_id"):
+        items.append("The WAF")
+    if state.get("certificate_arn") and state.get("certificate_requested") == "true":
+        items.append("The certificate")
+    items.append("The saved upload copy")
+    return "\n".join(f"<li>{item}</li>" for item in items)
+
+
+def _confirm_page(
+    token: str,
+    site_id: int,
+    name: str,
+    state: dict[str, str],
+    message: str = "",
+) -> str:
     safe = html.escape(name)
     note = f'<p class="alert">{html.escape(message)}</p>' if message else ""
     return _page(
@@ -2890,11 +3541,7 @@ def _confirm_page(token: str, site_id: int, name: str, message: str = "") -> str
 <h1>Destroy {safe}?</h1>
 <p>This removes:</p>
 <ul>
-<li>The CloudFront distribution</li>
-<li>The S3 bucket</li>
-<li>The WAF</li>
-<li>The certificate</li>
-<li>The saved upload copy</li>
+{_removal_items(state)}
 </ul>
 <p>This cannot be undone.</p>
 {note}
@@ -2950,7 +3597,34 @@ def _job_status_view(job: Job) -> tuple[str, str]:
     return "Done", "ok"
 
 
-def _job_page(job: Job) -> str:
+def _job_validation_records(job: Job) -> list[tuple[str, str, str]]:
+    """Records saved for this site, or still only present in the job log."""
+    state: dict[str, str] = {}
+    store = job.store
+    if store is not None and job.site_id:
+        site = store.get_hosted_site(job.user_id, job.site_id)
+        if site is not None:
+            state = _site_state(store, site)
+    with _jobs_lock:
+        lines = list(job.lines)
+    return deploy.validation_records_for(lines, state, domain_job=bool(job.domain))
+
+
+_PROGRESS_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ")
+
+
+def _readable_progress(lines: list[str]) -> str:
+    """Status lines with the leading UTC stamp removed."""
+    if not lines:
+        return ""
+    items = "\n".join(
+        f"<li>{html.escape(_PROGRESS_STAMP.sub('', line, count=1))}</li>"
+        for line in lines
+    )
+    return f'<h2>Progress</h2>\n<ol class="progress" id="progress">\n{items}\n</ol>'
+
+
+def _job_page(job: Job, username: str = "", token: str = "") -> str:
     label, kind = _job_status_view(job)
     refresh = ""
     waiting = ""
@@ -2968,23 +3642,27 @@ def _job_page(job: Job) -> str:
     if job.message:
         tone = "alert" if job.status == "error" else "banner"
         message = f'<p class="{tone}" id="message">{html.escape(job.message)}</p>'
+    pending = ""
+    if job.status != "done":
+        pending = _dns_now_box(_job_validation_records(job))
     with _jobs_lock:
         lines = list(job.lines)
-    log = ""
-    if lines:
-        log = f'<h2>Log</h2><pre id="log">{html.escape(chr(10).join(lines))}</pre>'
+    header = _account_header(username, token) if username and token else _SITE_HEADER
     return _page(
         label,
         f"""
+{header}
 <main class="wrap">
 <p class="status {kind}">{spinner}{html.escape(label)}</p>
 <p class="sr" id="job">{html.escape(job.status)}</p>
 {url}
 {message}
 {waiting}
-{log}
+{pending}
+{_readable_progress(lines)}
 <p><a href="/">Sites</a></p>
 </main>
+{_SITE_FOOTER}
 """,
         refresh,
     )
@@ -2996,8 +3674,17 @@ def _landing() -> str:
         f"""
 {_SITE_HEADER}
 <main class="wrap">
-<h1>CloudEase</h1>
-<p>Deploy a static site to your own AWS account.</p>
+<h1>Deploy your static site in one click.</h1>
+<p>CloudEase deploys your static site into your own AWS (Amazon Web Services) account. The files go in a private S3 bucket. Visitors use an HTTPS CloudFront address.</p>
+<p><a class="primary" href="/register">Start free trial</a></p>
+<p id="home-price">7-day free trial, no card needed. Then $7 a month. AWS bills your account separately.</p>
+<p class="callout" id="own-account">CloudEase creates the bucket, the CloudFront address, and the related resources in the AWS account you connect.</p>
+<h2>How it works</h2>
+<ol class="steps">
+<li><strong>Connect AWS.</strong> Link the account that will hold the site.</li>
+<li><strong>Add the files.</strong> Upload a folder, a .zip, or a public Git URL.</li>
+<li><strong>Open the site.</strong> You get a live HTTPS address.</li>
+</ol>
 <p>
 <a class="primary" href="/login">Log in</a>
 <a class="secondary" href="/register">Register</a>

@@ -121,6 +121,25 @@ aws s3api put-bucket-versioning \
     --bucket "$BUCKET" \
     --versioning-configuration Status=Enabled \
     >/dev/null
+# Replaces the whole lifecycle configuration. Safe to re-run.
+# Noncurrent versions expire after 30 days. Current versions are kept.
+# This does not delete or rename the bucket.
+cat >"$tmp/lifecycle.json" <<'JSON'
+{
+  "Rules": [
+    {
+      "ID": "expire-noncurrent-versions",
+      "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "NoncurrentVersionExpiration": {"NoncurrentDays": 30}
+    }
+  ]
+}
+JSON
+aws s3api put-bucket-lifecycle-configuration \
+    --bucket "$BUCKET" \
+    --lifecycle-configuration "file://$tmp/lifecycle.json" \
+    >/dev/null
 aws s3api put-object \
     --bucket "$BUCKET" \
     --key templates/cloudease-connect.json \

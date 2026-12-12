@@ -8,7 +8,7 @@ CodeQL scans Python and GitHub Actions on `main` and on pull requests. Dependabo
 
 **Do not report security vulnerabilities through public GitHub issues.**
 
-Email **richardcaseyhpc@protonmail.com** and include:
+Email **cloudease@protonmail.com** and include:
 
 - A description of the vulnerability
 - Steps to reproduce

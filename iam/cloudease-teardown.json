@@ -18,18 +18,31 @@
       ]
     },
     {
-      "Sid": "CloudFrontDistributionTeardown",
+      "Sid": "CloudFrontDistributionRead",
       "Effect": "Allow",
       "Action": [
         "cloudfront:GetDistribution",
-        "cloudfront:GetDistributionConfig",
+        "cloudfront:GetDistributionConfig"
+      ],
+      "Resource": "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "CloudFrontDistributionTeardown",
+      "Effect": "Allow",
+      "Action": [
         "cloudfront:UpdateDistribution",
         "cloudfront:DeleteDistribution"
       ],
       "Resource": "arn:aws:cloudfront::CUSTOMER_ACCOUNT_ID:distribution/*",
       "Condition": {
         "StringEquals": {
-          "aws:RequestedRegion": "us-east-1"
+          "aws:RequestedRegion": "us-east-1",
+          "aws:ResourceTag/cloudease": "true"
         }
       }
     },
@@ -68,7 +81,8 @@
       "Resource": "arn:aws:acm:us-east-1:CUSTOMER_ACCOUNT_ID:certificate/*",
       "Condition": {
         "StringEquals": {
-          "aws:RequestedRegion": "us-east-1"
+          "aws:RequestedRegion": "us-east-1",
+          "aws:ResourceTag/cloudease": "true"
         }
       }
     }

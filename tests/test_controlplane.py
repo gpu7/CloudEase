@@ -5,11 +5,14 @@ import hashlib
 import hmac
 import html
 import http.client
+import io
 import json
 import re
 import sqlite3
+import stat
 import threading
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -19,6 +22,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 import accounts
 import billing
 import controlplane
+import controlstate
 import deploy
 
 ROLE = "arn:aws:iam::123456789012:role/CloudEaseDeploy"
@@ -98,6 +102,40 @@ def _upload_files(
     }
 
 
+def _zip_bytes(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _encrypted_zip() -> bytes:
+    """A zip whose encryption flag is set. The stdlib cannot write one."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("index.html", b"secret")
+    data = bytearray(buffer.getvalue())
+    for signature, flag_at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        start = 0
+        while True:
+            found = data.find(signature, start)
+            if found < 0:
+                break
+            flags = int.from_bytes(
+                data[found + flag_at : found + flag_at + 2], "little"
+            )
+            data[found + flag_at : found + flag_at + 2] = (flags | 0x1).to_bytes(
+                2, "little"
+            )
+            start = found + 4
+    return bytes(data)
+
+
+def _message(page: str) -> str:
+    return page.split('id="message">', 1)[1].split("</p>", 1)[0]
+
+
 def _callback(store: accounts.AccountStore, token: str, role: str, external: str):
     body = json.dumps(
         {"token": token, "roleArn": role, "externalId": external}
@@ -137,6 +175,11 @@ def _job_page(
     )
     assert status == 200
     return page
+
+
+def _shown_url(page: str) -> str:
+    block = page.split('id="url"', 1)[1].split("</p>", 1)[0]
+    return html.unescape(block.split('href="', 1)[1].split('"', 1)[0])
 
 
 def _forbid_aws(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,6 +316,7 @@ def test_missing_bucket_disables_connect(
     assert '<button id="connect" disabled>' in page
     assert "raw.githubusercontent.com" not in page
     assert "CloudFormation template" not in page
+    _assert_connect_steps(page, watch=False)
 
 
 def test_signing_failure_disables_connect(
@@ -296,6 +340,7 @@ def test_signing_failure_disables_connect(
     assert '<button id="connect" disabled>' in page
     assert "raw.githubusercontent.com" not in page
     assert "CloudFormation template" not in page
+    _assert_connect_steps(page, watch=False)
 
 
 @pytest.mark.parametrize(
@@ -319,6 +364,39 @@ def test_bad_or_blank_deployer_arn_does_not_build_a_url(
     assert note == controlplane.OPERATOR_NOTE
     assert '<button id="connect" disabled>' in page
     assert "CloudFormation template" not in page
+    _assert_connect_steps(page, watch=False)
+
+
+_CONNECT_STEPS = (
+    "Sign in to AWS (or create an account)",
+    "Click Connect AWS and tick the IAM acknowledgment box",
+    "Wait about 2 minutes, then the page will refresh automatically",
+)
+
+
+def _connection_count(store: accounts.AccountStore) -> int:
+    with sqlite3.connect(store.path) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM connections").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def _assert_connect_steps(page: str, *, watch: bool) -> None:
+    steps = page.split('id="connect-steps"', 1)[1].split("</ol>", 1)[0]
+    if watch:
+        assert steps.startswith(' data-watch="1"')
+    else:
+        assert "data-watch" not in steps
+    cursor = 0
+    for sentence in _CONNECT_STEPS:
+        found = steps.find(sentence, cursor)
+        assert found >= cursor
+        cursor = found + len(sentence)
+    link = page.split('id="aws-account"', 1)[1].split("</a>", 1)[0]
+    assert 'href="https://aws.amazon.com/free/"' in link
+    assert 'target="_blank"' in link
+    assert 'rel="noopener"' in link
+    assert ">Need an AWS account?" in link
 
 
 def _connect_href(page: str) -> str:
@@ -518,7 +596,10 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     assert 'id="account"' not in page
     assert 'id="connect" href="' in page
     assert "Connect AWS" in page
+    assert 'target="_blank"' in page.split('id="connect" href="', 1)[1].split(">", 1)[0]
     assert "What this creates" in page
+    assert "tagged cloudease" in page
+    assert "Delete the stack to revoke access." in page
     assert ">CloudFormation template</a>" in page
     assert html.escape(TEMPLATE_URL, quote=True) in page
     assert 'id="connect-note"' not in page
@@ -529,6 +610,104 @@ def test_disconnect_forgets_the_role_and_keeps_the_site(
     assert EXTERNAL not in page
     assert other_role not in page
     assert other_external not in page
+    _assert_connect_steps(page, watch=True)
+    assert "reload this page" not in page
+    assert "You do not copy a role ARN or an external id." in page
+
+
+def test_connect_steps_refresh_when_the_stack_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_DEPLOYER_ROLE_ARN", DEPLOYER)
+    monkeypatch.setenv("CLOUDEASE_CONTROL_PLANE_URL", "https://control.example")
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    _forbid_aws(monkeypatch)
+    monkeypatch.setattr(controlplane, "connect_template_url", lambda: TEMPLATE_URL)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+
+    before = _connection_count(store)
+    status, body, headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == "waiting"
+    assert dict(headers)["Cache-Control"] == "no-store"
+    assert dict(headers)["Content-Type"].startswith("text/plain")
+    status, body, _headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == "waiting"
+    assert _connection_count(store) == before
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    _assert_connect_steps(page, watch=True)
+    assert "What this creates" in page
+    assert "tagged cloudease" in page
+    assert "Delete the stack to revoke access." in page
+    assert ">CloudFormation template</a>" in page
+    assert html.escape(TEMPLATE_URL, quote=True) in page
+    assert "reload this page" not in page
+    assert "You do not copy a role ARN or an external id." in page
+    anchor = page.split('id="connect" href="', 1)[1].split(">", 1)[0]
+    assert 'target="_blank"' in anchor
+    assert 'rel="noopener"' in anchor
+    assert "<script>" not in page
+    minted = _connection_count(store)
+    assert minted == before + 1
+    status, body, _headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert body == "waiting"
+    assert _connection_count(store) == minted
+
+    _connect(store, user_id)
+    status, body, headers = controlplane.control_request(
+        "GET", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == "connected"
+    assert ROLE not in body
+    assert EXTERNAL not in body
+    assert "123456789012" not in body
+    assert dict(headers)["Cache-Control"] == "no-store"
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert 'id="connect-steps"' not in page
+    assert 'id="aws-account"' not in page
+    assert 'class="status ok">Connected' in page
+
+    status, body, headers = controlplane.control_request(
+        "GET", "/connect/status", b"", {}, store=store
+    )
+    assert status == 401
+    assert body == "waiting"
+    assert dict(headers)["Cache-Control"] == "no-store"
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert body == ""
+    assert dict(headers)["Cache-Control"] == "no-store"
+    status, _body, _headers = controlplane.control_request(
+        "POST", "/connect/status", b"", _cookie(token), store=store
+    )
+    assert status == 404
+
+    status, script, _headers = controlplane.control_request(
+        "GET", "/upload.js", b"", {}, store=store
+    )
+    assert status == 200
+    assert "/connect/status" in script
+    assert "window.location.reload" in script
+    assert "data-watch" in script
+    assert "<script" not in script
 
 
 def _connect_as(
@@ -617,8 +796,7 @@ def test_upload_deploy_stores_the_cloudfront_url(
     assert status == 303
     page = _job_page(store, token, response_headers)
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
-    href = html.unescape(page.split('href="', 1)[1].split('"', 1)[0])
-    assert href == SITE_URL
+    assert _shown_url(page) == SITE_URL
     assert calls[0]["waf"] is False
     assert calls[0]["role_arn"] == ROLE
     assert calls[0]["external_id"] == EXTERNAL
@@ -663,8 +841,7 @@ def test_hosted_deploy_logs_progress_without_secrets(
     )
     assert status == 200
     assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
-    href = html.unescape(page.split('href="', 1)[1].split('"', 1)[0])
-    assert href == SITE_URL
+    assert _shown_url(page) == SITE_URL
     logged = capsys.readouterr().err
     progress = _progress_text(job_headers)
     for text in (logged, progress):
@@ -767,6 +944,144 @@ def test_hosted_deploy_stores_a_custom_domain(
     assert kept.certificate_arn == certificate
 
 
+def test_hosted_validation_record_shows_while_the_deploy_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = "_abc.www.example.com. CNAME _xyz.acm-validations.aws."
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def fake_deploy(folder: Path, **kwargs: object) -> str:
+        progress = kwargs["progress"]
+        assert callable(progress)
+        deploy.save_state(
+            folder,
+            {
+                "domain": "www.example.com",
+                "certificate_arn": (
+                    "arn:aws:acm:us-east-1:123456789012:certificate/cert-1"
+                ),
+                "validation_name": "_abc.www.example.com.",
+                "validation_value": "_xyz.acm-validations.aws.",
+                "region": "us-east-1",
+            },
+        )
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return SITE_URL
+        deploy.report(deploy.DNS_NOW, progress)
+        deploy.report(record, progress)
+        started.set()
+        release.wait(5)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    real_spawn = controlplane.spawn
+    monkeypatch.setattr(controlplane, "spawn", lambda fn: fn())
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(
+        token,
+        "docs/index.html",
+        b"<h1>Hi</h1>",
+        {"name": "docs", "domain": "www.example.com"},
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    site = store.list_hosted_sites(user_id)[0]
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert f'id="dns-{site.id}"' in dashboard
+
+    monkeypatch.setattr(controlplane, "spawn", real_spawn)
+    location = ""
+    try:
+        status, _page, response_headers = controlplane.control_request(
+            "POST",
+            "/redeploy",
+            _form(
+                {"site_id": str(site.id), "domain": "www.example.com"},
+                token,
+            ),
+            _cookie(token),
+            store=store,
+        )
+        assert status == 303
+        location = _location(response_headers)
+        assert started.wait(5)
+        status, page, _headers = controlplane.control_request(
+            "GET", location, b"", _cookie(token), store=store
+        )
+        assert status == 200
+        assert page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+        assert page.split('id="dns-now">', 1)[1].split("<", 1)[0] == deploy.DNS_NOW
+        shown = html.unescape(
+            page.split('id="dns-record">', 1)[1].split("</pre>", 1)[0]
+        )
+        assert shown == record
+        assert ".cloudease.json" not in page
+        assert "run the same command" not in page
+        status, dashboard, _headers = controlplane.control_request(
+            "GET", "/", b"", _cookie(token), store=store
+        )
+        assert status == 200
+        assert (
+            dashboard.split(f'id="dns-now-{site.id}">', 1)[1].split("<", 1)[0]
+            == deploy.DNS_NOW
+        )
+        row = html.unescape(
+            dashboard.split(f'id="dns-record-{site.id}">', 1)[1].split("</pre>", 1)[0]
+        )
+        assert row == record
+        assert f'id="dns-{site.id}"' not in dashboard
+    finally:
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with controlplane._jobs_lock:
+                busy = (
+                    user_id in controlplane._running or user_id in controlplane._waiting
+                )
+            if not busy:
+                break
+            time.sleep(0.02)
+
+    assert location
+    deadline = time.monotonic() + 5
+    page = ""
+    while time.monotonic() < deadline:
+        status, page, _headers = controlplane.control_request(
+            "GET", location, b"", _cookie(token), store=store
+        )
+        assert status == 200
+        if page.split('id="job">', 1)[1].split("<", 1)[0] == "done":
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("deploy did not finish")
+    assert 'id="dns-now"' not in page
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert f'id="dns-now-{site.id}"' not in dashboard
+    assert f'id="dns-{site.id}"' in dashboard
+
+
 def test_hosted_deploy_rejects_a_bad_domain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -861,6 +1176,71 @@ def test_hosted_aws_error_fails_the_job(
         assert "error:" in text
         assert ROLE not in text
         assert EXTERNAL not in text
+
+
+def test_hosted_deploy_error_shows_on_the_job_and_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    calls = {"n": 0}
+
+    def fake_deploy(_folder: Path, **_kwargs: object) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise deploy.DeployError(
+                "Timed out waiting for the certificate for example.com to be issued. "
+                + deploy._RETRY_DNS
+            )
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"<h1>Hi</h1>", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    message = html.unescape(page.split('id="message">', 1)[1].split("<", 1)[0])
+    assert message == (
+        "Timed out waiting for the certificate for example.com to be issued. "
+        "Add the DNS record, then Redeploy."
+    )
+    assert ".cloudease.json" not in message
+    assert "command" not in message
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    site_id = store.list_hosted_sites(user_id)[0].id
+    shown = html.unescape(
+        dashboard.split(f'id="site-error-{site_id}">', 1)[1].split("<", 1)[0]
+    )
+    assert shown == message
+
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/redeploy",
+        _form({"site_id": str(site_id)}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    assert (
+        _job_page(store, token, response_headers)
+        .split('id="job">', 1)[1]
+        .split("<", 1)[0]
+        == "done"
+    )
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert f'id="site-error-{site_id}"' not in dashboard
 
 
 def test_hosted_destroy_logs_progress_without_secrets(
@@ -1125,6 +1505,336 @@ def test_folder_upload_deploys_static_files_at_the_site_root(
     assert store.list_hosted_sites(user_id)[0].name == "Site"
 
 
+def test_zip_upload_deploys_like_a_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    calls: list[Path] = []
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"<h1>Hi</h1>"
+        assert (folder / "css" / "site.css").read_bytes() == b"body{}"
+        assert not (folder / "Vacation.ZIP").exists()
+        assert not (folder / "Vacation").exists()
+        calls.append(folder)
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(
+        token,
+        "Vacation.ZIP",
+        _zip_bytes({"index.html": b"<h1>Hi</h1>", "css/site.css": b"body{}"}),
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    saved = store.list_hosted_sites(user_id)[0]
+    assert saved.source_kind == "upload"
+    assert saved.name == "Vacation"
+    assert (calls[0] / "index.html").read_bytes() == b"<h1>Hi</h1>"
+
+
+def test_zip_with_one_top_folder_lands_at_the_site_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"home"
+        assert not (folder / "docs").exists()
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(
+        token, "bundle.zip", _zip_bytes({"docs/index.html": b"home"})
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_zip_inside_a_folder_is_not_extracted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    packed = _zip_bytes({"secret.html": b"hidden"})
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"home"
+        assert (folder / "assets" / "pack.zip").read_bytes() == packed
+        assert not (folder / "secret.html").exists()
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload_files(
+        token,
+        [("Site/index.html", b"home"), ("Site/assets/pack.zip", packed)],
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_zip_symlink_is_not_extracted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        info = zipfile.ZipInfo("secret-link")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(info, b"/tmp/secret")
+        archive.writestr("index.html", b"home")
+    packed = buffer.getvalue()
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        assert (folder / "index.html").read_bytes() == b"home"
+        assert not (folder / "secret-link").exists()
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    body, headers = _upload(token, "site.zip", packed)
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+
+
+def test_zip_upload_rejects_bad_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        deploy,
+        "deploy",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("deploy")),
+    )
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    whole = _zip_bytes({"index.html": b"hi"})
+    directory = io.BytesIO()
+    with zipfile.ZipFile(directory, "w") as archive:
+        archive.writestr("docs/", b"")
+    cases = [
+        ([("notes.txt", b"hello")], "Upload a folder or a .zip file."),
+        ([("bad.zip", b"not a zip")], "That zip could not be read."),
+        ([("cut.zip", whole[: len(whole) // 2])], "That zip could not be read."),
+        ([("empty.zip", _zip_bytes({}))], "That zip is empty."),
+        ([("dirs.zip", directory.getvalue())], "That zip is empty."),
+        ([("locked.zip", _encrypted_zip())], "That zip could not be read."),
+        (
+            [("slip.zip", _zip_bytes({"../secret.txt": b"nope"}))],
+            "Upload path is not allowed.",
+        ),
+        (
+            [
+                ("Site/index.html", b"hi"),
+                ("site.zip", _zip_bytes({"index.html": b"x"})),
+            ],
+            "Choose a folder or a .zip file, not both.",
+        ),
+        (
+            [("notes.txt", b"a"), ("readme.md", b"b")],
+            "Choose a folder or a .zip file, not both.",
+        ),
+        (
+            [
+                ("a.zip", _zip_bytes({"index.html": b"a"})),
+                ("b.zip", _zip_bytes({"index.html": b"b"})),
+            ],
+            "Upload one .zip file.",
+        ),
+    ]
+    for files, expected in cases:
+        body, headers = _upload_files(token, files)
+        headers.update(_cookie(token))
+        status, page, _headers = controlplane.control_request(
+            "POST", "/deploy", body, headers, store=store
+        )
+        assert status == 400, expected
+        assert _message(page) == expected
+        assert store.list_hosted_sites(user_id) == []
+
+
+def test_missing_upload_names_a_zip(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    _connect(store, _user_id(store, token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/deploy", _form({}, token), _cookie(token), store=store
+    )
+    assert status == 400
+    assert _message(page) == "Upload a folder, a .zip file, or paste a Git URL."
+
+
+def test_zip_over_the_limit_uses_the_same_size_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(controlplane, "UPLOAD_LIMIT", 8)
+    monkeypatch.setattr(
+        deploy,
+        "deploy",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("deploy")),
+    )
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "big.zip", _zip_bytes({"index.html": b"0123456789"}))
+    headers.update(_cookie(token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 400
+    assert _message(page) == "Upload is larger than 20 MB."
+    assert store.list_hosted_sites(user_id) == []
+
+
+def test_redeploy_zip_replaces_the_saved_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        seen["index"] = (folder / "index.html").read_bytes()
+        css = folder / "css" / "site.css"
+        seen["css"] = css.read_bytes() if css.is_file() else b""
+        seen["zip"] = (folder / "fresh.zip").exists()
+        state = folder / ".cloudease.json"
+        seen["state"] = state.read_text() if state.is_file() else ""
+        return SITE_URL
+
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    body, headers = _upload(token, "docs/index.html", b"old", {"name": "docs"})
+    headers.update(_cookie(token))
+    status, _page, _response_headers = controlplane.control_request(
+        "POST", "/deploy", body, headers, store=store
+    )
+    assert status == 303
+    site = store.list_hosted_sites(user_id)[0]
+    folder = Path(site.folder)
+    (folder / ".cloudease.json").write_text('{"bucket": "cloudease-test"}\n')
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    item = page.split(f'id="site-{site.id}"', 1)[1].split("</li>", 1)[0]
+    assert f'id="zip-note-{site.id}"' in item
+    assert controlplane._ZIP_NOTE in item
+    assert 'accept=".zip,application/zip"' in item
+
+    body, headers = _upload(
+        token,
+        "fresh.zip",
+        _zip_bytes({"index.html": b"new text", "css/site.css": b"body{}"}),
+        {"site_id": str(site.id)},
+    )
+    headers.update(_cookie(token))
+    status, _page, response_headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert "replaced saved site files (2)" in page
+    assert seen["index"] == b"new text"
+    assert seen["css"] == b"body{}"
+    assert seen["zip"] is False
+    assert seen["state"] == '{"bucket": "cloudease-test"}\n'
+    assert (folder / "index.html").read_bytes() == b"new text"
+
+    body, headers = _upload(token, "bad.zip", b"not a zip", {"site_id": str(site.id)})
+    headers.update(_cookie(token))
+    status, page, _headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 400
+    assert _message(page) == "That zip could not be read."
+    assert (folder / "index.html").read_bytes() == b"new text"
+
+
+def test_git_redeploy_ignores_a_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_refresh(folder: Path, url: str) -> None:
+        seen["refresh"] = (folder, url)
+
+    def fake_deploy(folder: Path, **_kwargs: object) -> str:
+        seen["index"] = (folder / "index.html").read_bytes()
+        seen["zip"] = list(folder.glob("*.zip"))
+        return SITE_URL
+
+    monkeypatch.setattr(controlplane, "refresh_source", fake_refresh)
+    monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    root = controlplane.sites_root_for(store) / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "index.html").write_bytes(b"from-git")
+    site_id = store.add_hosted_site(
+        user_id,
+        "repo",
+        "git",
+        "https://github.com/gpu7/CloudEase.git",
+        str(root),
+    )
+    body, headers = _upload(
+        token,
+        "site.zip",
+        _zip_bytes({"index.html": b"from-zip"}),
+        {"site_id": str(site_id)},
+    )
+    headers.update(_cookie(token))
+    status, _page, _response_headers = controlplane.control_request(
+        "POST", "/redeploy", body, headers, store=store
+    )
+    assert status == 303
+    assert seen["index"] == b"from-git"
+    assert seen["zip"] == []
+    assert (root / "index.html").read_bytes() == b"from-git"
+
+
 def test_absolute_upload_prefix_is_stripped(tmp_path: Path) -> None:
     root = tmp_path / "site"
     label = controlplane.write_upload(
@@ -1239,13 +1949,122 @@ def test_deploy_form_sends_the_relative_folder_path(tmp_path: Path) -> None:
     assert status == 200
     note = page.split('id="upload-note">', 1)[1].split("</p>", 1)[0]
     assert "index.html" in note
-    assert "the folder is deployed" in note
+    assert "or a .zip of that folder" in note
+    assert "Use a folder or a Git URL, not both." in note
+    assert 'id="zip-note"' in page
+    assert controlplane._ZIP_NOTE in page
+    assert 'accept=".zip,application/zip"' in page
+    assert "webkitdirectory" in page
     assert 'src="/upload.js"' in page
     status, script, _headers = controlplane.control_request(
         "GET", "/upload.js", b"", {}, store=store
     )
     assert status == 200
     assert "webkitRelativePath" in script
+    assert "querySelectorAll('input[type=\"file\"]')" in script
+    assert "data-busy" in script
+    assert "Uploading…" in script
+    assert "Deploying…" in script
+    assert "The upload did not finish. Check your connection and try again." in script
+
+
+def _mark_email_verified(store: accounts.AccountStore, user_id: int) -> None:
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE users SET email_verified = 1 WHERE id = ?",
+            (user_id,),
+        )
+
+
+def test_dashboard_checklist_gates_deploy(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", "password1", "password1", "ada@example.com")
+    user_id = _user_id(store, token)
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup"' in page
+    assert 'id="setup-email" class="ok"' not in page
+    assert 'id="setup-aws" class="ok"' not in page
+    assert 'id="setup-deploy" class="ok"' not in page
+    assert ">Verify email</li>" in page
+    assert ">Connect AWS</li>" in page
+    assert ">Deploy</li>" in page
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'name="files" webkitdirectory multiple disabled' in form
+    assert 'accept=".zip,application/zip" disabled' in form
+    assert 'name="git"' in form
+    assert 'autocomplete="off" disabled' in form
+    assert 'type="submit" disabled>Deploy</button>' in form
+    assert (
+        page.split('id="deploy-blocked">', 1)[1].split("<", 1)[0]
+        == controlplane.SETUP_BEFORE_DEPLOY
+    )
+    status, blocked, _headers = controlplane.control_request(
+        "POST", "/deploy", _form({}, token), _cookie(token), store=store
+    )
+    assert status == 400
+    assert (
+        blocked.split('id="message">', 1)[1].split("<", 1)[0]
+        == controlplane.VERIFY_MESSAGE
+    )
+
+    _mark_email_verified(store, user_id)
+    root = controlplane.sites_root_for(store)
+    folder = root / "docs"
+    folder.mkdir()
+    site_id = store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup-email" class="ok"' in page
+    assert 'id="setup-aws" class="ok"' not in page
+    assert 'id="setup-deploy" class="ok"' in page
+    assert (
+        page.split('id="deploy-blocked">', 1)[1].split("<", 1)[0]
+        == controlplane.CONNECT_BEFORE_DEPLOY
+    )
+    item = page.split(f'id="site-{site_id}"', 1)[1].split("</li>", 1)[0]
+    assert 'type="submit" disabled>Redeploy</button>' in item
+    assert "webkitdirectory multiple disabled" in item
+    assert 'type="submit">Destroy</button>' in item
+
+    store.delete_hosted_site(user_id, site_id)
+    _connect(store, user_id)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup"' in page
+    assert 'id="setup-email" class="ok"' in page
+    assert 'id="setup-aws" class="ok"' in page
+    assert 'id="setup-deploy" class="ok"' not in page
+    assert 'id="deploy-blocked"' not in page
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'type="submit">Deploy</button>' in form
+    assert "disabled" not in form
+
+    store.add_hosted_site(user_id, "docs", "upload", "docs", str(folder))
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="setup"' not in page
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'type="submit">Deploy</button>' in form
+    assert "disabled" not in form
+
+    store.set_plan(user_id, "inactive")
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    form = page.split('id="deploy"', 1)[1].split("</form>", 1)[0]
+    assert 'type="submit">Deploy</button>' in form
+    assert "disabled" not in form
 
 
 def test_redeploy_and_destroy_use_the_saved_role(
@@ -1311,8 +2130,8 @@ def test_redeploy_and_destroy_use_the_saved_role(
     assert "Destroy this site" in page
     assert "CloudFront distribution" in page
     assert "S3 bucket" in page
-    assert "The WAF" in page
-    assert "The certificate" in page
+    assert "The WAF" not in page
+    assert "The certificate" not in page
     assert "saved upload copy" in page
     assert "cannot be undone" in page
     assert "Type docs to confirm" in page
@@ -1344,6 +2163,108 @@ def test_redeploy_and_destroy_use_the_saved_role(
     assert destroys[0]["external_id"] == EXTERNAL
     assert callable(destroys[0]["progress"])
     assert store.list_hosted_sites(user_id) == []
+
+
+def test_destroy_confirm_lists_only_attached_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sync(monkeypatch)
+    destroyed: list[Path] = []
+
+    def fake_destroy(folder: Path, **_kwargs: object) -> None:
+        destroyed.append(folder)
+
+    monkeypatch.setattr(deploy, "destroy", fake_destroy)
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    _connect(store, user_id)
+    root = controlplane.sites_root_for(store)
+    certificate = "arn:aws:acm:us-east-1:123456789012:certificate/abc"
+
+    def add(name: str, state: dict[str, str]) -> int:
+        folder = root / name
+        folder.mkdir()
+        if state:
+            deploy.save_state(folder, state)
+        return store.add_hosted_site(user_id, name, "upload", name, str(folder))
+
+    def open_confirm(site_id: int, typed: str = "") -> tuple[int, str]:
+        fields = {"site_id": str(site_id)}
+        if typed:
+            fields["confirm"] = typed
+        status, page, _headers = controlplane.control_request(
+            "POST",
+            "/destroy",
+            _form(fields, token),
+            _cookie(token),
+            store=store,
+        )
+        return status, page
+
+    plain = add("plain", {})
+    status, page = open_confirm(plain)
+    assert status == 200
+    assert "The CloudFront distribution" in page
+    assert "The S3 bucket" in page
+    assert "saved upload copy" in page
+    assert "The WAF" not in page
+    assert "The certificate" not in page
+    assert "Type plain to confirm" in page
+
+    guarded = add("guarded", {"web_acl_name": "cloudease-1", "web_acl_id": "acl-1"})
+    status, page = open_confirm(guarded)
+    assert status == 200
+    assert "The WAF" in page
+    assert "The certificate" not in page
+
+    borrowed = add("borrowed", {"certificate_arn": certificate})
+    store.set_hosted_site_certificate(
+        user_id, borrowed, "docs.example.com", certificate
+    )
+    status, page = open_confirm(borrowed)
+    assert status == 200
+    assert "The WAF" not in page
+    assert "The certificate" not in page
+
+    named = add(
+        "named",
+        {"certificate_arn": certificate, "certificate_requested": "true"},
+    )
+    status, page = open_confirm(named)
+    assert status == 200
+    assert "The certificate" in page
+    assert "The WAF" not in page
+
+    full = add(
+        "full",
+        {
+            "web_acl_name": "cloudease-1",
+            "web_acl_id": "acl-1",
+            "certificate_arn": certificate,
+            "certificate_requested": "true",
+        },
+    )
+    status, page = open_confirm(full, "nope")
+    assert status == 200
+    assert "The WAF" in page
+    assert "The certificate" in page
+    assert "Type the site name to destroy this site." in page
+    assert "Type full to confirm" in page
+    assert destroyed == []
+
+    status, _page, response_headers = controlplane.control_request(
+        "POST",
+        "/destroy",
+        _form({"site_id": str(full), "confirm": "full"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 303
+    page = _job_page(store, token, response_headers)
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "done"
+    assert len(destroyed) == 1
+    assert store.get_hosted_site(user_id, full) is None
 
 
 def test_redeploy_folder_replaces_the_saved_copy(
@@ -1646,6 +2567,8 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
 
     trial = page_for()
     assert controlplane._RENEWAL in trial
+    assert "Sales tax may be added where required." not in trial
+    assert 'id="sales-tax"' not in trial
     assert trial.index(">Subscribe</button>") < trial.index('id="renewal"')
     assert controlplane._AFTER_CANCEL not in trial
 
@@ -1655,6 +2578,8 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     active = page_for()
     assert controlplane._RENEWAL in active
     assert "Manage billing" in active
+    assert "Sales tax may be added where required." not in active
+    assert 'id="sales-tax"' not in active
     assert controlplane._AFTER_CANCEL not in active
 
     store.set_stripe_billing(
@@ -1662,9 +2587,176 @@ def test_renewal_line_and_cancel_note(tmp_path: Path) -> None:
     )
     canceled = page_for()
     assert controlplane._RENEWAL in canceled
+    assert "Sales tax may be added where required." not in canceled
+    assert canceled.index(">Subscribe</button>") < canceled.index('id="renewal"')
     assert canceled.index("Manage billing") < canceled.index('id="renewal"')
     assert canceled.index('id="renewal"') < canceled.index('id="after-cancel"')
     assert controlplane._AFTER_CANCEL in canceled
+
+
+def test_delete_account_is_last_on_the_dashboard(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    main = page.split("<main", 1)[1].split(">", 1)[1].split("</main>", 1)[0]
+    assert main.lstrip().startswith("<h1>Dashboard</h1>")
+    assert main.index("<h1>Dashboard</h1>") < main.index("<h2>Account</h2>")
+    assert main.index("<h2>Sites</h2>") < main.index('id="sites"')
+    assert main.index('id="sites"') < main.index('id="delete-account"')
+    assert main.index('id="delete-account"') == main.rfind('id="delete-account"')
+    assert main.strip().endswith("</section>")
+    assert page.index("</main>") < page.index('class="site-footer"')
+    card = main.split('id="delete-account"', 1)[1]
+    assert "Type delete to confirm" in card
+    assert 'action="/account/delete"' in card
+
+
+def test_delete_account_requires_confirmation_and_a_clear_account(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", "password1", "password1", email="ada@example.com")
+    user_id = _user_id(store, token)
+    assert (
+        store.finish_connection(store.start_connection(user_id), ROLE, EXTERNAL)
+        == "saved"
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'id="delete-account"' in page
+    assert "Type delete to confirm" in page
+
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        urlencode({"confirm": "delete"}).encode(),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 403
+    assert store.user_for_token(token) is not None
+
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "nope"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.DELETE_CONFIRM in page
+    assert store.user_for_token(token) is not None
+
+    store.add_hosted_site(user_id, "Docs", "upload", "kept", str(tmp_path / "docs"))
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.DELETE_SITES in page
+    assert store.list_hosted_sites(user_id)
+    store.delete_hosted_site(user_id, store.list_hosted_sites(user_id)[0].id)
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_test",
+        subscription_id="sub_test",
+        plan="active",
+    )
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, token),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert controlplane.DELETE_PLAN in page
+    assert "Manage billing" in page
+    assert store.user_for_token(token) is not None
+
+    trial_token = store.register(
+        "cleo", "password1", "password1", email="cleo@example.com"
+    )
+    trial_id = _user_id(store, trial_token)
+    assert (
+        store.finish_connection(store.start_connection(trial_id), ROLE, EXTERNAL)
+        == "saved"
+    )
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, trial_token),
+        _cookie(trial_token),
+        store=store,
+    )
+    assert status == 200
+    assert "Account deleted" in page
+    assert "cleo@example.com" not in page
+    assert "Max-Age=0" in dict(headers)["Set-Cookie"]
+    assert store.user_for_token(trial_token) is None
+    assert store.connection_secrets(trial_id) is None
+    assert store.user_for_token(token) is not None
+
+    busy = _store(tmp_path / "busy")
+    busy_token = busy.register("bea", "password1", "password1")
+    busy_id = _user_id(busy, busy_token)
+    busy.save_hosted_job("job-running", busy_id, 1, "deploy", "running")
+    status, page, _headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        _form({"confirm": "delete"}, busy_token),
+        _cookie(busy_token),
+        store=busy,
+    )
+    assert status == 400
+    assert controlplane.DELETE_BUSY in page
+    assert busy.user_for_token(busy_token) is not None
+
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_test",
+        subscription_id="sub_test",
+        plan="inactive",
+    )
+    assert store.claim_stripe_event("evt_keep")
+    # The busy database replaced the process-wide form key. Sign with this one.
+    csrf = accounts.use_csrf(store.csrf_secret)
+    try:
+        body = _form({"confirm": "delete"}, token)
+    finally:
+        accounts.reset_csrf(csrf)
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/account/delete",
+        body,
+        _cookie(token),
+        store=store,
+    )
+    assert status == 200
+    assert "Account deleted" in page
+    assert "ada@example.com" not in page
+    assert "Max-Age=0" in dict(headers)["Set-Cookie"]
+    assert store.user_for_token(token) is None
+    assert store.connection_secrets(user_id) is None
+    assert store.stripe_event_seen("evt_keep")
+    assert store.csrf_secret
+    logged = capsys.readouterr().err
+    assert logged.count("CloudEase event=account_deleted") == 2
+    assert "ada@example.com" not in logged
+    assert "cleo@example.com" not in logged
+    assert "ada" not in logged
+    assert "cleo" not in logged
+    assert ROLE not in logged
+    assert EXTERNAL not in logged
 
 
 def test_portal_without_a_customer_explains_that(tmp_path: Path) -> None:
@@ -1880,13 +2972,14 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     store = _store(tmp_path)
     links = (
         'href="https://cloudease.us/"',
-        'href="https://cloudease.us/pricing"',
-        'href="https://cloudease.us/contacts"',
+        'href="https://cloudease.us/pricing/"',
+        'href="https://cloudease.us/contacts/"',
     )
     footer = (
         'class="site-footer"',
-        'href="https://cloudease.us/privacy"',
-        'href="https://cloudease.us/terms"',
+        'href="https://cloudease.us/privacy/"',
+        'href="https://cloudease.us/terms/"',
+        'href="https://cloudease.us/faq/"',
     )
     brand = '<a class="brand" href="https://cloudease.us/">CloudEase</a>'
     status, login, _headers = controlplane.control_request(
@@ -1897,7 +2990,15 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in login
     assert all(link in login for link in links)
     assert all(link in login for link in footer)
+    assert "richard casey" not in login.lower()
+    assert 'href="mailto:cloudease@protonmail.com"' in login
+    assert 'class="auth"' in login
+    assert "<h1>Sign in to CloudEase</h1>" in login
+    assert controlplane.LOGIN_MAIL_NOTE not in login
+    assert 'href="https://cloudease.us/faq/"' in login
+    assert "Questions? See the" in login
     assert "cloudease.us" not in accounts.login_page()
+    assert "Questions? See the" not in accounts.login_page()
 
     status, register, _headers = controlplane.control_request(
         "GET", "/register", b"", {}, store=store
@@ -1906,6 +3007,10 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in register
     assert all(link in register for link in links)
     assert all(link in register for link in footer)
+    assert "richard casey" not in register.lower()
+    assert 'class="auth"' in register
+    assert "<h1>Create your CloudEase account</h1>" in register
+    assert 'href="https://cloudease.us/faq/"' in register
 
     status, landing, _headers = controlplane.control_request(
         "GET", "/", b"", {}, store=store
@@ -1914,6 +3019,7 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in landing
     assert all(link in landing for link in links)
     assert 'class="site-footer"' not in landing
+    assert "richard casey" not in landing.lower()
 
     token = _login(store)
     status, dashboard, _headers = controlplane.control_request(
@@ -1923,12 +3029,193 @@ def test_hosted_pages_link_back_to_the_marketing_site(tmp_path: Path) -> None:
     assert brand in dashboard
     assert all(link in dashboard for link in links)
     assert all(link in dashboard for link in footer)
+    assert "richard casey" not in dashboard.lower()
+    assert 'href="mailto:cloudease@protonmail.com"' in dashboard
     assert (
         dashboard.index('class="brand"')
         < dashboard.index('class="site-nav"')
         < dashboard.index('class="who"')
     )
     assert dashboard.index("</main>") < dashboard.index('class="site-footer"')
+
+
+def test_logged_out_home_is_a_landing_page(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", {}, store=store
+    )
+    assert status == 200
+    main = page.split("<main", 1)[1].split(">", 1)[1].split("</main>", 1)[0]
+    assert "<h1>Deploy your static site in one click.</h1>" in main
+    assert (
+        "CloudEase deploys your static site into your own AWS "
+        "(Amazon Web Services) account."
+    ) in main
+    assert "The files go in a private S3 bucket." in main
+    assert "Visitors use an HTTPS CloudFront address." in main
+    callout = main.split('id="own-account">', 1)[1].split("</p>", 1)[0]
+    assert callout == (
+        "CloudEase creates the bucket, the CloudFront address, and the "
+        "related resources in the AWS account you connect."
+    )
+    price = main.split('id="home-price">', 1)[1].split("</p>", 1)[0]
+    assert price == (
+        "7-day free trial, no card needed. Then $7 a month. "
+        "AWS bills your account separately."
+    )
+    assert '<a class="primary" href="/register">Start free trial</a>' in main
+    assert '<a class="primary" href="/login">Log in</a>' in main
+    assert '<a class="secondary" href="/register">Register</a>' in main
+    steps = main.split('<ol class="steps">', 1)[1].split("</ol>", 1)[0]
+    connect = steps.index("Connect AWS.")
+    upload = steps.index("Upload a folder, a .zip, or a public Git URL.")
+    live = steps.index("You get a live HTTPS address.")
+    assert connect < upload < live
+    assert 'class="site-footer"' not in page
+
+    token = _login(store)
+    status, dashboard, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert "<h1>Dashboard</h1>" in dashboard
+    assert 'id="own-account"' not in dashboard
+
+
+def _register_alert(page: str) -> str:
+    return html.unescape(
+        page.split('id="message"', 1)[1].split(">", 1)[1].split("</p>", 1)[0]
+    )
+
+
+def test_register_shows_rules_and_styles_errors(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/register", b"", {}, store=store
+    )
+    assert status == 200
+    assert 'id="username-rule"' in page
+    assert accounts.USERNAME_RULE in page
+    assert 'id="password-rule"' in page
+    assert accounts.PASSWORD_RULE in page
+    assert 'id="message"' not in page
+
+    store.register("ada", "password1", "password1", email="ada@example.com")
+    status, taken, _headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "ada",
+                "email": "new@example.com",
+                "password": "password1",
+                "confirm": "password1",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert _register_alert(taken) == "That username is already registered."
+    assert "That username is already registered." not in taken.split("<main", 1)[0]
+    card = taken.split('<section class="card">', 1)[1]
+    assert 'class="alert" id="message" role="alert"' in card
+    assert 'id="username-rule"' in card
+    assert accounts.USERNAME_RULE in card
+    assert 'id="password-rule"' in card
+    assert accounts.PASSWORD_RULE in card
+    assert "p.alert" in taken
+
+    status, short, _headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "bea",
+                "email": "bea@example.com",
+                "password": "short",
+                "confirm": "short",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert _register_alert(short) == accounts.PASSWORD_RULE
+    assert 'class="alert" id="message" role="alert"' in short
+
+    status, used, _headers = controlplane.control_request(
+        "POST",
+        "/register",
+        _form(
+            {
+                "username": "bea",
+                "email": "ada@example.com",
+                "password": "password1",
+                "confirm": "password1",
+            },
+            "",
+        ),
+        {},
+        store=store,
+    )
+    assert status == 400
+    assert _register_alert(used) == "That email is already on an account."
+    assert 'class="alert" id="message" role="alert"' in used
+
+
+def test_signed_in_visit_to_login_or_register_goes_to_the_dashboard(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    status, login, _headers = controlplane.control_request(
+        "GET", "/login", b"", {}, store=store
+    )
+    assert status == 200
+    assert "<h1>Sign in to CloudEase</h1>" in login
+    status, register, _headers = controlplane.control_request(
+        "GET", "/register", b"", {}, store=store
+    )
+    assert status == 200
+    assert "<h1>Create your CloudEase account</h1>" in register
+
+    token = _login(store)
+    for path in ("/login", "/register"):
+        status, page, headers = controlplane.control_request(
+            "GET", path, b"", _cookie(token), store=store
+        )
+        assert status == 303
+        assert _location(headers) == "/"
+        assert "Set-Cookie" not in dict(headers)
+        assert "<h1>Sign in to CloudEase</h1>" not in page
+        assert "<h1>Create your CloudEase account</h1>" not in page
+
+    status, login, headers = controlplane.control_request(
+        "GET", "/login", b"", _cookie("not-a-session"), store=store
+    )
+    assert status == 200
+    assert "<h1>Sign in to CloudEase</h1>" in login
+    assert "Location" not in dict(headers)
+
+    status, page, headers = controlplane.control_request(
+        "POST",
+        "/login",
+        _form({"username": "ada", "password": "wrong-password"}, ""),
+        _cookie(token),
+        store=store,
+    )
+    assert status == 400
+    assert "Unknown username or password." in page
+    assert "Location" not in dict(headers)
+
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/login", b"", _cookie(token), store=store
+    )
+    assert status == 303
+    assert body == ""
+    assert _location(headers) == "/"
 
 
 def test_hosted_login_and_logout_set_the_marketing_nav_flag(tmp_path: Path) -> None:
@@ -2085,6 +3372,122 @@ def test_dashboard_shows_status_words(tmp_path: Path) -> None:
     assert _refresh_content(destroying_page) == "3"
 
 
+def test_job_page_shows_readable_progress(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    job_id = "job-progress-1"
+    store.save_hosted_job(job_id, user_id, 0, "deploy", "running")
+    store.append_hosted_job_log(job_id, "2026-12-09T00:00:00Z starting deploy")
+    store.append_hosted_job_log(job_id, "2026-12-09T00:00:01Z using role ExampleRole")
+    status, page, headers = controlplane.control_request(
+        "GET", f"/jobs/{job_id}", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    assert 'class="bar"' in page
+    assert "Logged in as ada." in page
+    assert 'action="/logout"' in page
+    assert page.index('class="brand"') < page.index('class="who"')
+    assert page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+    assert 'class="spinner"' in page
+    assert _refresh_content(page) == "3"
+    progress = page.split('id="progress"', 1)[1].split("</ol>", 1)[0]
+    assert "<li>starting deploy</li>" in progress
+    assert "<li>using role ExampleRole</li>" in progress
+    assert "2026-12-09T00:00:00Z" not in page
+    assert "2026-12-09T00:00:01Z" not in page
+    assert '<pre id="log">' not in page
+    assert "<h2>Log</h2>" not in page
+    assert 'class="site-footer"' in page
+    assert page.index("</main>") < page.index('class="site-footer"')
+    raw = _progress_text(headers)
+    assert "2026-12-09T00:00:00Z starting deploy" in raw
+    assert "2026-12-09T00:00:01Z using role ExampleRole" in raw
+
+
+def _site_row(page: str, site_id: int) -> str:
+    return page.split(f'id="site-{site_id}"', 1)[1].split("</li>", 1)[0]
+
+
+def test_site_row_shows_a_running_deploy_from_the_saved_job(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    root = controlplane.sites_root_for(store)
+    idle_folder = root / "idle"
+    idle_folder.mkdir()
+    busy_folder = root / "busy"
+    busy_folder.mkdir()
+    wait_folder = root / "wait"
+    wait_folder.mkdir()
+    idle = store.add_hosted_site(user_id, "idle", "upload", "idle", str(idle_folder))
+    busy = store.add_hosted_site(user_id, "busy", "upload", "busy", str(busy_folder))
+    waiting = store.add_hosted_site(user_id, "wait", "upload", "wait", str(wait_folder))
+    job_id = "job-running-1"
+    queued_id = "job-queued-1"
+    store.save_hosted_job(job_id, user_id, busy, "deploy", "running")
+    store.save_hosted_job(queued_id, user_id, waiting, "deploy", "queued")
+    store.save_hosted_job("job-destroy-1", user_id, idle, "destroy", "running")
+
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    idle_row = _site_row(page, idle)
+    busy_row = _site_row(page, busy)
+    assert idle_row.split('class="status">', 1)[1].split("<", 1)[0] == "Not deployed"
+    assert "job-link-" not in idle_row
+    wait_row = _site_row(page, waiting)
+    assert wait_row.split('class="status run">', 1)[1].split("<", 1)[0] == "Waiting…"
+    assert f'id="job-link-{waiting}" href="/jobs/{queued_id}"' in wait_row
+    assert busy_row.split('class="status run">', 1)[1].split("<", 1)[0] == "Deploying…"
+    assert f'id="job-link-{busy}" href="/jobs/{job_id}"' in busy_row
+    assert "View progress" in busy_row
+
+    other = accounts.AccountStore(store.path)
+    status, again, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=other
+    )
+    assert status == 200
+    again_row = _site_row(again, busy)
+    assert again_row.split('class="status run">', 1)[1].split("<", 1)[0] == (
+        "Deploying…"
+    )
+    assert f'href="/jobs/{job_id}"' in again_row
+    status, job_page, _headers = controlplane.control_request(
+        "GET", f"/jobs/{job_id}", b"", _cookie(token), store=other
+    )
+    assert status == 200
+    assert job_page.split('id="job">', 1)[1].split("<", 1)[0] == "running"
+
+    store.update_hosted_job(job_id, status="done", url=SITE_URL, message="")
+    store.set_hosted_site_url(user_id, busy, SITE_URL)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    done_row = _site_row(page, busy)
+    assert done_row.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+    assert f'id="job-link-{busy}"' not in done_row
+    assert "Deploying…" not in done_row
+
+    store.update_hosted_job(
+        job_id, status="error", url=SITE_URL, message="The deploy failed."
+    )
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    failed_row = _site_row(page, busy)
+    assert "Deploying…" not in failed_row
+    assert f'id="job-link-{busy}"' not in failed_row
+    assert failed_row.split('class="status ok">', 1)[1].split("<", 1)[0] == "Deployed"
+    assert (
+        failed_row.split(f'id="site-error-{busy}">', 1)[1].split("<", 1)[0]
+        == "The deploy failed."
+    )
+
+
 def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
     store = _store(tmp_path)
     token = _login(store)
@@ -2126,7 +3529,10 @@ def test_dashboard_shows_a_cost_estimate(tmp_path: Path) -> None:
     assert deploy.monthly_cost_brief(False) in new_form
     assert f'data-on="{deploy.monthly_cost_brief(True)}"' in new_form
     assert "Optional, e.g. www.example.com." in new_form
-    assert "After deploy we show the DNS records to add." in new_form
+    assert "The DNS record appears on the deploy page as soon as it is ready." in (
+        new_form
+    )
+    assert "Add it while the deploy runs." in new_form
     priced_item = page.split(f'id="site-{priced}"', 1)[1].split("</li>", 1)[0]
     plain_item = page.split(f'id="site-{plain}"', 1)[1].split("</li>", 1)[0]
     assert 'name="waf" value="yes" checked' in priced_item
@@ -2184,6 +3590,38 @@ def test_checked_firewall_is_sent_to_deploy(
     assert status == 303
     assert calls[-1]["waf"] is False
     assert calls[-1]["drop_web_acl"] is True
+
+
+def test_dashboard_names_an_open_and_ended_trial(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    token = _login(store)
+    user_id = _user_id(store, token)
+    status, page, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    plan = store.plan_for(user_id)
+    assert plan.status == "trial"
+    shown = page.split('id="plan">', 1)[1].split("</p>", 1)[0]
+    assert shown == accounts.plan_label(plan)
+    assert shown.endswith("Subscribe to keep deploying.")
+    assert "days left" in shown
+    assert ">Subscribe</button>" in page
+
+    connection = sqlite3.connect(store.path)
+    connection.execute(
+        "UPDATE users SET trial_ends = ? WHERE id = ?",
+        ("2000-01-01 00:00:00 UTC", user_id),
+    )
+    connection.commit()
+    connection.close()
+    status, ended, _headers = controlplane.control_request(
+        "GET", "/", b"", _cookie(token), store=store
+    )
+    assert status == 200
+    line = ended.split('id="plan">', 1)[1].split("</p>", 1)[0]
+    assert line == "Your trial ended. Subscribe to keep deploying."
+    assert ">Subscribe</button>" in ended
 
 
 def test_dashboard_shows_a_test_mode_badge(
@@ -2706,7 +4144,7 @@ def test_worker_passes_bot_settings_into_the_container() -> None:
     )[0]
     reset_binding = mail_worker.split('"name": "RESET"', 1)[1]
     assert "destination_address" in email_binding
-    assert "richardcaseyhpc@protonmail.com" in email_binding
+    assert "cloudease@protonmail.com" in email_binding
     assert "destination_address" not in reset_binding
     header = (root / "controlplane" / "mail-header.mjs").read_text()
     assert "headers.delete(MAIL_HEADER)" in header
@@ -2740,6 +4178,8 @@ def _security(headers: list[tuple[str, str]]) -> None:
     found = dict(headers)
     assert found["Strict-Transport-Security"] == controlplane._HSTS
     assert found["Content-Security-Policy"] == controlplane._CSP
+    assert found["X-Content-Type-Options"] == controlplane._NOSNIFF
+    assert found["Referrer-Policy"] == controlplane._REFERRER
 
 
 def _clear_jobs() -> None:
@@ -2761,10 +4201,14 @@ def test_hosted_responses_send_security_headers(
     assert "Forgot password" not in accounts.login_page()
     _security(headers)
     policy = dict(headers)["Content-Security-Policy"]
-    assert "form-action 'self' https://checkout.stripe.com;" in policy
+    assert (
+        "form-action 'self' https://cloudease.us https://checkout.stripe.com;" in policy
+    )
     assert "script-src 'self';" in policy
     assert "script-src 'self' 'unsafe-inline'" not in policy
     assert "style-src 'self' 'unsafe-inline'" in policy
+    assert "billing.stripe.com" not in policy
+    assert "*" not in policy.split("form-action", 1)[1].split(";", 1)[0]
     assert "*.stripe.com" not in policy
     assert dict(headers)["Strict-Transport-Security"] == controlplane._HSTS
 
@@ -2809,6 +4253,8 @@ def test_hosted_responses_send_security_headers(
     local = {name for name, _value in headers}
     assert "Strict-Transport-Security" not in local
     assert "Content-Security-Policy" not in local
+    assert "X-Content-Type-Options" not in local
+    assert "Referrer-Policy" not in local
 
 
 def test_login_and_forgot_are_rate_limited(
@@ -2834,6 +4280,9 @@ def test_login_and_forgot_are_rate_limited(
         assert status == 400
         assert "Unknown username or password." in page
     assert "event=login_locked" not in capsys.readouterr().err
+    for _attempt in range(accounts.LOGIN_USER_LIMIT - accounts.ATTEMPT_LIMIT):
+        status, page = post("ada", "wrong-password")
+        assert status == 400
     status, page = post("ada", "wrong-password")
     assert status == 429
     assert controlplane.WAIT_MESSAGE in page
@@ -2911,6 +4360,9 @@ def test_login_and_forgot_are_rate_limited(
     assert "CloudEase event=login_locked scope=ip" in logged
     assert "bea" not in logged
     assert "203.0.113.5" not in logged
+    status, page = shared_post("ada", "203.0.113.9")
+    assert status == 400
+    assert "Unknown username or password." in page
     status, page = shared_post("bea", "203.0.113.9")
     assert status == 400
     assert "Unknown username or password." in page
@@ -2935,7 +4387,7 @@ def test_login_and_forgot_are_rate_limited(
     )
     assert status == 303
     assert "Secure" in dict(headers)["Set-Cookie"]
-    for _attempt in range(accounts.ATTEMPT_LIMIT):
+    for _attempt in range(accounts.LOGIN_USER_LIMIT):
         status, page, _headers = controlplane.control_request(
             "POST",
             "/login",
@@ -2974,6 +4426,10 @@ def test_password_reset_mail_hides_the_token(tmp_path: Path) -> None:
     payload = json.loads(base64.b64decode(encoded))
     assert payload["kind"] == "reset"
     assert payload["to"] == "ada@example.com"
+    assert "one hour" in payload["text"]
+    assert "24 hours" not in payload["text"]
+    assert "protonmail.com" not in payload["text"]
+    assert "richard casey" not in payload["text"].lower()
     token = payload["text"].split("token=", 1)[1].split()[0]
     assert token not in page
     with sqlite3.connect(store.path) as connection:
@@ -3386,6 +4842,158 @@ def test_webhook_signature_failure_is_logged(
     assert signed not in logged
 
 
+def _signed_event(event: dict) -> tuple[bytes, str]:
+    payload = json.dumps(event).encode()
+    stamp = int(time.time())
+    digest = hmac.new(
+        b"whsec_test", f"{stamp}.".encode() + payload, hashlib.sha256
+    ).hexdigest()
+    return payload, f"t={stamp},v1={digest}"
+
+
+def test_hosted_webhook_logs_a_refund_and_retries_a_failed_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _store(tmp_path)
+    token = store.register("ada", "password1", "password1", email="ada@example.com")
+    user_id = _user_id(store, token)
+    store.set_stripe_billing(
+        user_id,
+        customer_id="cus_123",
+        subscription_id="sub_123",
+        plan="active",
+    )
+    monkeypatch.setenv(billing.WEBHOOK_ENV, "whsec_test")
+    charge = "ch_hosted_secret"
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_refund",
+            "type": "charge.refunded",
+            "data": {
+                "object": {
+                    "id": charge,
+                    "customer": "cus_123",
+                    "amount": 4242,
+                    "amount_refunded": 700,
+                }
+            },
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    logged = capsys.readouterr().err
+    assert "CloudEase event=stripe_refund type=charge.refunded" in logged
+    assert "email=ada@example.com" in logged
+    assert "amount_cents=700" in logged
+    assert charge not in logged
+    assert "4242" not in logged
+    assert "cus_123" not in logged
+    assert store.plan_for(user_id).status == "active"
+    dispute = "dp_hosted_secret"
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_dispute",
+            "type": "charge.dispute.created",
+            "data": {
+                "object": {
+                    "id": dispute,
+                    "charge": charge,
+                    "customer": "cus_123",
+                    "amount": 700,
+                }
+            },
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    logged = capsys.readouterr().err
+    assert "CloudEase event=stripe_dispute type=charge.dispute.created" in logged
+    assert "email=ada@example.com" in logged
+    assert "amount_cents=700" in logged
+    assert charge not in logged
+    assert dispute not in logged
+    assert "cus_123" not in logged
+    assert store.plan_for(user_id).status == "active"
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_refund",
+            "type": "charge.refunded",
+            "data": {"object": {"id": charge}},
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert capsys.readouterr().err == ""
+
+    calls = {"n": 0}
+    real = store.set_stripe_billing
+
+    def fail_once(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.Error("disk")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_stripe_billing", fail_once)
+    payload, signature = _signed_event(
+        {
+            "id": "evt_hosted_fail",
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_123",
+                    "customer": "cus_123",
+                    "status": "canceled",
+                }
+            },
+        }
+    )
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 500
+    assert body == "unavailable"
+    assert "disk" not in body
+    assert "disk" not in capsys.readouterr().err
+    assert store.stripe_event_seen("evt_hosted_fail") is False
+    assert store.plan_for(user_id).status == "active"
+    status, body, _headers = controlplane.control_request(
+        "POST",
+        "/stripe/webhook",
+        payload,
+        {"Stripe-Signature": signature},
+        store=store,
+    )
+    assert status == 200
+    assert body == "ok"
+    assert store.plan_for(user_id).status == "inactive"
+    assert store.stripe_event_seen("evt_hosted_fail") is True
+
+
 def test_live_mode_refuses_to_start_without_a_data_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3416,6 +5024,7 @@ def test_startup_logs_how_many_connections_were_sealed(
     monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(database))
     monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
     monkeypatch.delenv("CLOUDEASE_STRIPE_LIVE", raising=False)
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
     store = accounts.AccountStore(database)
     session = store.register("ada", "password1", "password1")
     found = store.user_for_token(session)
@@ -3452,6 +5061,7 @@ def test_missing_data_key_still_starts_outside_live_mode(
 ) -> None:
     monkeypatch.delenv("CLOUDEASE_STRIPE_LIVE", raising=False)
     monkeypatch.delenv("CLOUDEASE_DATA_KEY", raising=False)
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
     monkeypatch.setenv("CLOUDEASE_CONTROL_DB", str(tmp_path / "control.sqlite"))
     monkeypatch.setattr(controlplane, "resume_hosted_jobs", lambda _store: None)
 
@@ -3567,14 +5177,26 @@ def _mail_token(payload: dict[str, str]) -> str:
     return payload["text"].split("token=", 1)[1].split()[0]
 
 
-def test_health_needs_no_login(tmp_path: Path) -> None:
+def test_health_needs_no_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CLOUDEASE_STATE_BUCKET", raising=False)
     store = _store(tmp_path)
     status, body, headers = controlplane.control_request(
         "GET", "/health", b"", {}, store=store
     )
     assert status == 200
-    assert body == '{"status":"ok"}'
+    assert body == '{"status":"ok","database_ok":true,"backup_age_seconds":null}'
     assert dict(headers)["Content-Type"].startswith("application/json")
+    assert "Set-Cookie" not in dict(headers)
+    _security(headers)
+
+    home, _page, _home_headers = controlplane.control_request(
+        "GET", "/", b"", {}, store=store
+    )
+    status, body, headers = controlplane.control_request(
+        "HEAD", "/", b"", {}, store=store
+    )
+    assert status == home
+    assert body == ""
     assert "Set-Cookie" not in dict(headers)
 
     status, body, headers = controlplane.control_request(
@@ -3589,6 +5211,10 @@ def test_health_needs_no_login(tmp_path: Path) -> None:
         "POST", "/health", b"", {}, store=store
     )
     assert status == 404
+    status, _page, _headers = controlplane.control_request(
+        "HEAD", "/stripe/webhook", b"", {}, store=store
+    )
+    assert status == 404
 
     server = controlplane.make_server(store, "127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -3600,17 +5226,93 @@ def test_health_needs_no_login(tmp_path: Path) -> None:
         response = connection.getresponse()
         assert response.status == 200
         assert response.read() == b""
+        assert response.getheader("Content-Length") == "0"
         connection.close()
         other = http.client.HTTPConnection(host, port, timeout=5)
         other.request("HEAD", "/login")
-        denied = other.getresponse()
-        assert denied.status == 501
-        denied.read()
+        login = other.getresponse()
+        assert login.status == 200
+        assert login.read() == b""
+        assert login.getheader("Content-Length") == "0"
         other.close()
+        missing = http.client.HTTPConnection(host, port, timeout=5)
+        missing.request("HEAD", "/no-such")
+        gone = missing.getresponse()
+        assert gone.status == 404
+        assert gone.read() == b""
+        missing.close()
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_health_reports_a_stale_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDEASE_STATE_BUCKET", STATE_BUCKET)
+    monkeypatch.setattr(controlstate.time, "time", lambda: 1_000_000.0)
+    store = _store(tmp_path)
+    stamp = controlstate.backup_stamp(store.path)
+
+    stamp.write_text(f"{1_000_000 - 30}\n", encoding="utf-8")
+    status, body, headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 200
+    assert json.loads(body) == {
+        "status": "ok",
+        "database_ok": True,
+        "backup_age_seconds": 30,
+    }
+    assert "Set-Cookie" not in dict(headers)
+    assert STATE_BUCKET not in body
+
+    status, body, _headers = controlplane.control_request(
+        "HEAD", "/health", b"", {}, store=store
+    )
+    assert status == 200
+    assert body == ""
+
+    stamp.write_text(f"{1_000_000 - 600}\n", encoding="utf-8")
+    status, body, _headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    assert json.loads(body) == {
+        "status": "degraded",
+        "database_ok": True,
+        "backup_age_seconds": 600,
+        "reason": "backup stale",
+    }
+    status, body, _headers = controlplane.control_request(
+        "HEAD", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    assert body == ""
+
+    stamp.unlink()
+    status, body, _headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    assert json.loads(body) == {
+        "status": "degraded",
+        "database_ok": True,
+        "backup_age_seconds": None,
+        "reason": "backup missing",
+    }
+
+    monkeypatch.setattr(store, "database_ok", lambda: False)
+    stamp.write_text(f"{1_000_000 - 30}\n", encoding="utf-8")
+    status, body, _headers = controlplane.control_request(
+        "GET", "/health", b"", {}, store=store
+    )
+    assert status == 503
+    payload = json.loads(body)
+    assert payload["database_ok"] is False
+    assert payload["status"] == "degraded"
+    assert payload["reason"] == "database"
 
 
 def test_email_verification_blocks_reset_and_deploy(
@@ -3647,6 +5349,10 @@ def test_email_verification_blocks_reset_and_deploy(
     payload = _mail_payload(headers)
     assert payload["kind"] == "verify"
     assert payload["to"] == "ada@example.com"
+    assert "24 hours" in payload["text"]
+    assert "one hour" not in payload["text"]
+    assert "protonmail.com" not in payload["text"]
+    assert "richard casey" not in payload["text"].lower()
     first = _mail_token(payload)
     assert first not in page
     assert first not in _location(headers)
@@ -3666,8 +5372,9 @@ def test_email_verification_blocks_reset_and_deploy(
         "GET", "/login", b"", {}, store=store
     )
     assert status == 200
-    assert controlplane.LOGIN_MAIL_NOTE in login
+    assert controlplane.LOGIN_MAIL_NOTE not in login
     assert controlplane.LOGIN_MAIL_NOTE not in accounts.login_page()
+    assert controlplane.LOGIN_MAIL_NOTE in controlplane._hosted_login(mail_note=True)
 
     status, forgot, headers = controlplane.control_request(
         "POST",
@@ -3676,8 +5383,9 @@ def test_email_verification_blocks_reset_and_deploy(
         {},
         store=store,
     )
-    assert status == 200
-    assert controlplane.RESET_SENT in forgot
+    assert status == 400
+    assert "Verify your email before you reset the password." in forgot
+    assert controlplane.RESET_SENT not in forgot
     assert controlplane._MAIL_HEADER not in dict(headers)
 
     status, dashboard, _headers = controlplane.control_request(

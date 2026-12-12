@@ -24,9 +24,31 @@ PRICE_ENV = "CLOUDEASE_STRIPE_PRICE_ID"
 WEBHOOK_ENV = "CLOUDEASE_STRIPE_WEBHOOK_SECRET"
 LIVE_ENV = "CLOUDEASE_STRIPE_LIVE"
 PRICE_CENTS = 700
+CHECKOUT_SUBMIT_MESSAGE = (
+    "CloudEase is $7/month and renews monthly until you cancel. "
+    "Cancel anytime from Manage billing on your dashboard. "
+    "By subscribing you agree to the Terms of Service."
+)
 SIGNATURE_TOLERANCE = 300
 _ACTIVE = frozenset({"active", "trialing"})
 _GRACE = frozenset({"past_due", "unpaid", "incomplete"})
+_REFUND_TYPES = frozenset(
+    {
+        "charge.refunded",
+        "refund.created",
+        "refund.updated",
+        "refund.failed",
+    }
+)
+_DISPUTE_TYPES = frozenset(
+    {
+        "charge.dispute.created",
+        "charge.dispute.updated",
+        "charge.dispute.closed",
+        "charge.dispute.funds_withdrawn",
+        "charge.dispute.funds_reinstated",
+    }
+)
 _SESSION_ID = re.compile(r"cs_[A-Za-z0-9_]+")
 _SUBSCRIPTION_ID = re.compile(r"sub_[A-Za-z0-9_]+")
 _CUSTOMER_ID = re.compile(r"cus_[A-Za-z0-9_]+")
@@ -86,12 +108,17 @@ def create_checkout(
     customer_id: str = "",
 ) -> str:
     key = secret_key()
+    # Stripe Tax is not enabled. automatic_tax is omitted until the Stripe
+    # Dashboard has an origin address and tax registrations. Turning it on
+    # before that makes Checkout fail. The pricing page and dashboard do
+    # not say that tax may be added.
     fields = {
         "mode": "subscription",
         "client_reference_id": str(user_id),
         "success_url": success_url,
         "cancel_url": cancel_url,
         "line_items[0][quantity]": "1",
+        "custom_text[submit][message]": CHECKOUT_SUBMIT_MESSAGE,
     }
     # An existing customer gets the receipt on that record. A new one gets
     # the address so Stripe can email it. Empty values send neither.
@@ -224,6 +251,53 @@ def change_from_event(event: dict) -> SubscriptionChange | None:
             plan_from_subscription(obj),
         )
     return None
+
+
+def event_notice(event: dict) -> tuple[str, str] | None:
+    """Name a refund or dispute. The type is one of the known event names.
+
+    The stored plan is left unchanged. A refund can be partial, and a
+    dispute can be won. Subscription events already set grace or inactive.
+    """
+    kind = str(event.get("type") or "")
+    if kind in _REFUND_TYPES:
+        return "stripe_refund", kind
+    if kind in _DISPUTE_TYPES:
+        return "stripe_dispute", kind
+    return None
+
+
+def _event_object(event: dict) -> dict | None:
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    return obj
+
+
+def event_customer_id(event: dict) -> str:
+    """Stripe customer id on the event object, when the payload has one."""
+    obj = _event_object(event)
+    if obj is None:
+        return ""
+    return _stripe_id(obj.get("customer"))
+
+
+def event_amount_cents(event: dict) -> int | None:
+    """Refunded cents on a charge, otherwise the object amount. No Stripe call."""
+    obj = _event_object(event)
+    if obj is None:
+        return None
+    kind = str(event.get("type") or "")
+    if kind == "charge.refunded":
+        raw = obj.get("amount_refunded")
+        if raw is None:
+            raw = obj.get("amount")
+    else:
+        raw = obj.get("amount")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
 
 
 def _stripe_id(value: object) -> str:

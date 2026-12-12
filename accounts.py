@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -24,6 +25,7 @@ from pathlib import Path
 
 COOKIE_NAME = "cloudease"
 MIN_PASSWORD = 8
+PASSWORD_RULE = f"Password must be at least {MIN_PASSWORD} characters."
 TRIAL_DAYS = 7
 GRACE_DAYS = 7
 PLAN_PRICE = "$7/month"
@@ -39,12 +41,24 @@ INACTIVE_MESSAGE = (
 )
 _PLANS = frozenset({"trial", "active", "inactive"})
 _USERNAME = re.compile(r"[A-Za-z0-9._@+-]{1,64}")
+USERNAME_RULE = "Username must be 1 to 64 letters, numbers, or . _ @ + -."
 _LOGIN_FAILED = "Unknown username or password."
-_REGISTER_FAILED = "Could not register that username."
+_USERNAME_TAKEN = "That username is already registered."
+_EMAIL_TAKEN = "That email is already on an account."
+_USERNAME_AND_EMAIL_TAKEN = (
+    "That username is already registered. That email is already on an account. "
+    "Log in to request the verification email again."
+)
+_RESET_UNVERIFIED = "Verify your email before you reset the password."
+_REGISTER_FAILED = "Could not register that account."
 _EMAIL_FAILED = "Enter an email address."
+_CONSTRAINT_COLUMN = re.compile(r"\busers\.([a-z_]+)\b")
 _RESET_FAILED = "That reset link is invalid or expired."
 _VERIFY_FAILED = "That verification link is invalid or expired."
 ATTEMPT_LIMIT = 5
+# Login by username is a backstop. Five failures must not lock the person
+# out from every address. The IP bucket still uses ATTEMPT_LIMIT.
+LOGIN_USER_LIMIT = 50
 ATTEMPT_WINDOW = 10 * 60
 _ENC_PREFIX = "enc1:"
 _JOB_LOG_LIMIT = 200
@@ -201,6 +215,10 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _stripe_event_text(event_id: str) -> str:
+    return event_id.strip()[:255]
+
+
 _CSRF_SECRET = secrets.token_bytes(32)
 
 
@@ -337,8 +355,58 @@ def csrf_input(session_token: str = "") -> str:
 def _normalize_username(value: str) -> str:
     name = value.strip().lower()
     if _USERNAME.fullmatch(name) is None:
-        raise AccountError("Username must be 1 to 64 letters, numbers, or . _ @ + -.")
+        raise AccountError(USERNAME_RULE)
     return name
+
+
+def _username_stored(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM users WHERE username = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _email_stored(conn: sqlite3.Connection, address: str) -> bool:
+    """True when a non-blank address is already stored. Blank is not taken."""
+    if not address:
+        return False
+    row = conn.execute(
+        """
+        SELECT 1 FROM users
+        WHERE email != '' AND lower(email) = lower(?)
+        """,
+        (address,),
+    ).fetchone()
+    return row is not None
+
+
+def _constraint_column(message: str) -> str:
+    """Return the users column named by sqlite, or a blank string."""
+    match = _CONSTRAINT_COLUMN.search(message)
+    if match is None:
+        return ""
+    return match.group(1)
+
+
+def _log_register_failed(
+    reason: str, *, email_taken: bool = False, column: str = ""
+) -> None:
+    """Log a collision reason. The line has no username, email, or password."""
+    parts = [f"CloudEase event=register_failed reason={reason}"]
+    if email_taken:
+        parts.append("email_taken=1")
+    if column:
+        parts.append(f"column=users.{column}")
+    print(" ".join(parts), file=sys.stderr, flush=True)
+
+
+def _username_collision(conn: sqlite3.Connection, address: str) -> AccountError:
+    email_taken = _email_stored(conn, address)
+    _log_register_failed("username_taken", email_taken=email_taken)
+    if email_taken:
+        return AccountError(_USERNAME_AND_EMAIL_TAKEN)
+    return AccountError(_USERNAME_TAKEN)
 
 
 def _password_matches(password: str, salt_hex: str, expected: str) -> bool:
@@ -476,6 +544,15 @@ class AccountStore:
         finally:
             conn.close()
 
+    def database_ok(self) -> bool:
+        """True when a read of users succeeds. An empty table is fine."""
+        try:
+            with self._connect() as conn:
+                conn.execute("SELECT 1 FROM users LIMIT 1")
+        except sqlite3.Error:
+            return False
+        return True
+
     def register(
         self, username: str, password: str, confirm: str, email: str = ""
     ) -> str:
@@ -484,11 +561,16 @@ class AccountStore:
         if password != confirm:
             raise AccountError("Those passwords do not match.")
         if len(password) < MIN_PASSWORD:
-            raise AccountError("Password must be at least 8 characters.")
+            raise AccountError(PASSWORD_RULE)
         salt = secrets.token_bytes(16)
         digest = _hash_password(password, salt)
         try:
             with self._connect() as conn:
+                if _username_stored(conn, name):
+                    raise _username_collision(conn, address)
+                if _email_stored(conn, address):
+                    _log_register_failed("email_taken", email_taken=True)
+                    raise AccountError(_EMAIL_TAKEN)
                 conn.execute(
                     """
                     INSERT INTO users (
@@ -500,6 +582,14 @@ class AccountStore:
                     (name, salt.hex(), digest, _trial_end(), address),
                 )
         except sqlite3.IntegrityError as exc:
+            column = _constraint_column(str(exc))
+            if column == "username":
+                with self._connect() as conn:
+                    raise _username_collision(conn, address) from exc
+            if column:
+                _log_register_failed("constraint", column=column)
+            else:
+                _log_register_failed("constraint")
             raise AccountError(_REGISTER_FAILED) from exc
         return self.login(name, password)
 
@@ -768,17 +858,26 @@ class AccountStore:
             return ""
         return str(row["email"] or "")
 
-    def claim_stripe_event(self, event_id: str) -> bool:
-        """Reserve one Stripe event id. An empty id is applied and not stored.
+    def stripe_event_seen(self, event_id: str) -> bool:
+        """True when this Stripe event id is already stored."""
+        text = _stripe_event_text(event_id)
+        if not text:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM stripe_events WHERE event_id = ?",
+                (text,),
+            ).fetchone()
+        return row is not None
 
-        False means this id was already stored, so the caller must not change
-        the user again.
+    def claim_stripe_event(self, event_id: str) -> bool:
+        """Store one Stripe event id after it was applied. An empty id is not stored.
+
+        False means this id was already stored.
         """
-        text = event_id.strip()
+        text = _stripe_event_text(event_id)
         if not text:
             return True
-        if len(text) > 255:
-            text = text[:255]
         try:
             with self._connect() as conn:
                 conn.execute(
@@ -961,8 +1060,16 @@ class AccountStore:
             updated += 1
         return updated
 
-    def attempts_limited(self, bucket: str, key: str, now: float | None = None) -> bool:
+    def attempts_limited(
+        self,
+        bucket: str,
+        key: str,
+        now: float | None = None,
+        *,
+        limit: int | None = None,
+    ) -> bool:
         current = time.time() if now is None else now
+        cap = ATTEMPT_LIMIT if limit is None else limit
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -971,7 +1078,7 @@ class AccountStore:
                 """,
                 (bucket, key, current - ATTEMPT_WINDOW),
             ).fetchone()
-        return int(row["n"]) >= ATTEMPT_LIMIT
+        return int(row["n"]) >= cap
 
     def note_attempt(self, bucket: str, key: str, now: float | None = None) -> None:
         current = time.time() if now is None else now
@@ -996,7 +1103,11 @@ class AccountStore:
             )
 
     def start_email_reset(self, email: str) -> str | None:
-        """Return a one-hour token when a verified account uses this email."""
+        """Return a one-hour token when a verified account uses this email.
+
+        An address that belongs only to an unverified account raises
+        AccountError. An unknown address returns None.
+        """
         try:
             address = _normalize_email(email)
         except AccountError:
@@ -1015,6 +1126,17 @@ class AccountStore:
                 (address,),
             ).fetchone()
             if row is None:
+                pending = conn.execute(
+                    """
+                    SELECT 1 FROM users
+                    WHERE lower(email) = lower(?) AND email != ''
+                      AND email_verified != 1
+                    LIMIT 1
+                    """,
+                    (address,),
+                ).fetchone()
+                if pending is not None:
+                    raise AccountError(_RESET_UNVERIFIED)
                 return None
             token = secrets.token_urlsafe(32)
             expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
@@ -1032,7 +1154,7 @@ class AccountStore:
         if password != confirm:
             raise AccountError("Those passwords do not match.")
         if len(password) < MIN_PASSWORD:
-            raise AccountError("Password must be at least 8 characters.")
+            raise AccountError(PASSWORD_RULE)
         digest = _token_hash(token) if token else ""
         with self._connect() as conn:
             row = None
@@ -1081,7 +1203,7 @@ class AccountStore:
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
     def start_email_verification(self, user_id: int) -> str | None:
-        """Return a one-hour token when this account still needs verification."""
+        """Return a 24-hour token when this account still needs verification."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT email, email_verified FROM users WHERE id = ?",
@@ -1101,7 +1223,7 @@ class AccountStore:
                 (user_id,),
             )
             token = secrets.token_urlsafe(32)
-            expires = _format_time(datetime.now(UTC) + timedelta(hours=1))
+            expires = _format_time(datetime.now(UTC) + timedelta(hours=24))
             conn.execute(
                 """
                 INSERT INTO email_verifications (
@@ -1320,6 +1442,24 @@ class AccountStore:
             return None
         return _hosted_job(row)
 
+    def latest_hosted_job(self, user_id: int, site_id: int) -> HostedJob | None:
+        """Newest job for one site. A later success hides an older error."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, user_id, site_id, kind, status, waf, domain, refresh,
+                       url, message, log
+                FROM hosted_jobs
+                WHERE user_id = ? AND site_id = ?
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (user_id, site_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return _hosted_job(row)
+
     def unfinished_hosted_jobs(self) -> list[HostedJob]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1381,6 +1521,34 @@ class AccountStore:
                 "DELETE FROM hosted_sites WHERE user_id = ? AND id = ?",
                 (user_id, site_id),
             )
+
+    def delete_account(self, user_id: int) -> str:
+        """Remove the user and the rows that belong to that user.
+
+        Stripe event ids and the CSRF secret stay. The caller clears the
+        login-user attempt bucket.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT username FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AccountError("That account was not found.")
+            username = str(row["username"])
+            for statement in (
+                "DELETE FROM sessions WHERE user_id = ?",
+                "DELETE FROM password_resets WHERE user_id = ?",
+                "DELETE FROM email_verifications WHERE user_id = ?",
+                "DELETE FROM connections WHERE user_id = ?",
+                "DELETE FROM roles WHERE user_id = ?",
+                "DELETE FROM deploys WHERE user_id = ?",
+                "DELETE FROM hosted_sites WHERE user_id = ?",
+                "DELETE FROM hosted_jobs WHERE user_id = ?",
+            ):
+                conn.execute(statement, (user_id,))
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return username
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         conn.execute(
@@ -1592,8 +1760,11 @@ def login_page(message: str = "", username: str = "") -> str:
     note = f"<p>{html.escape(message)}</p>" if message else ""
     value = html.escape(username, quote=True)
     return _page(
-        "Log in",
+        "Sign in to CloudEase",
         f"""{note}
+<main class="auth">
+<section class="card">
+<h1>Sign in to CloudEase</h1>
 <form method="post" action="/login">
 {csrf_input()}
 <p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
@@ -1601,29 +1772,42 @@ def login_page(message: str = "", username: str = "") -> str:
 <p><button type="submit">Log in</button></p>
 </form>
 <p><a href="/register">Register</a></p>
+</section>
+</main>
 """,
     )
 
 
 def register_page(message: str = "", username: str = "", email: str = "") -> str:
-    note = f"<p>{html.escape(message)}</p>" if message else ""
+    note = (
+        f'<p class="alert" id="message" role="alert">{html.escape(message)}</p>'
+        if message
+        else ""
+    )
     value = html.escape(username, quote=True)
     address = html.escape(email, quote=True)
+    username_rule = html.escape(USERNAME_RULE)
+    password_rule = html.escape(PASSWORD_RULE)
     return _page(
-        "Register",
-        f"""{note}
-<h1>Create your account</h1>
-<p>A new account includes a {TRIAL_DAYS}-day free trial.</p>
+        "Create your CloudEase account",
+        f"""<main class="auth">
+<section class="card">
+{note}<h1>Create your CloudEase account</h1>
+<p>A new account starts a {TRIAL_DAYS}-day trial. Subscribe before it ends to keep deploying.</p>
 <form method="post" action="/register">
 {csrf_input()}
+<p class="hint" id="username-rule">{username_rule}</p>
 <p><label>Username <input name="username" value="{value}" autocomplete="username"></label></p>
 <p><label>Email <input type="email" name="email" value="{address}" autocomplete="email"></label></p>
+<p class="hint" id="password-rule">{password_rule}</p>
 <p><label>Password <input type="password" name="password" autocomplete="new-password"></label></p>
 <p><label>Repeat password <input type="password" name="confirm" autocomplete="new-password"></label></p>
-<p>By registering you agree to the <a href="https://cloudease.us/terms">Terms</a> and <a href="https://cloudease.us/privacy">Privacy</a>.</p>
+<p>By registering you agree to the <a href="https://cloudease.us/terms/">Terms</a> and <a href="https://cloudease.us/privacy/">Privacy</a>.</p>
 <p><button type="submit">Register</button></p>
 </form>
 <p><a href="/login">Log in</a></p>
+</section>
+</main>
 """,
     )
 
@@ -1736,18 +1920,18 @@ def plan_label(plan: Plan) -> str:
     if plan.status == "active":
         return f"Active. {PLAN_PRICE}."
     if plan.expired:
-        return f"Free trial ended. Then {PLAN_PRICE}."
+        return "Your trial ended. Subscribe to keep deploying."
     if plan.status == "trial":
         days = _trial_days_left(plan.trial_ends)
         if days is None:
-            return f"Free trial. Then {PLAN_PRICE}."
+            return "Your trial is on. Subscribe to keep deploying."
         if days < 0:
-            return f"Free trial ended. Then {PLAN_PRICE}."
+            return "Your trial ended. Subscribe to keep deploying."
         if days == 0:
-            return f"Free trial: less than 1 day left. Then {PLAN_PRICE}."
+            return "Your trial: less than 1 day left. Subscribe to keep deploying."
         if days == 1:
-            return f"Free trial: 1 day left. Then {PLAN_PRICE}."
-        return f"Free trial: {days} days left. Then {PLAN_PRICE}."
+            return "Your trial: 1 day left. Subscribe to keep deploying."
+        return f"Your trial: {days} days left. Subscribe to keep deploying."
     return "Inactive."
 
 

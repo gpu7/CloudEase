@@ -83,6 +83,14 @@ main {
   text-underline-offset: 0.25rem;
 }
 
+.site-footer .operator {
+  flex-basis: 100%;
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+}
+
+.site-footer .operator a { color: var(--muted); }
+
 h1 {
   margin: 0 0 0.75rem;
   font-size: 2rem;
@@ -97,6 +105,15 @@ h2 {
 .lead {
   max-width: 40rem;
   font-size: 1.125rem;
+}
+
+.callout {
+  margin: 1.25rem 0 0;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--card);
+  font-weight: 600;
 }
 
 .muted { color: var(--muted); }
@@ -206,6 +223,25 @@ li { margin: 0.35rem 0; }
 
 .faq dd { margin: 0.25rem 0 0; }
 
+.faq-table { overflow-x: auto; }
+
+.faq table {
+  width: 100%;
+  margin-top: 0.75rem;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+}
+
+.faq th,
+.faq td {
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.faq thead th { background: var(--card); }
+
 .contact-list {
   padding: 0;
   list-style: none;
@@ -275,6 +311,10 @@ a:focus-visible {
 textarea {
   min-height: 8rem;
   resize: vertical;
+}
+
+@media (min-width: 701px) {
+  .steps { grid-template-columns: repeat(3, 1fr); }
 }
 
 @media (max-width: 700px) {

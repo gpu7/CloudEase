@@ -7,7 +7,7 @@
 <meta name="description" content="Answers about deploying a site with CloudEase, HTTPS, cost, and what stays in your AWS account.">
 <meta property="og:title" content="FAQ | CloudEase">
 <meta property="og:description" content="Plain answers about CloudEase, your AWS account, and what the service costs.">
-<meta property="og:url" content="https://cloudease.us/faq">
+<meta property="og:url" content="https://cloudease.us/faq/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="CloudEase">
 <meta property="og:image" content="https://cloudease.us/og.png">
@@ -15,7 +15,7 @@
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://cloudease.us/og.png">
-<link rel="canonical" href="https://cloudease.us/faq">
+<link rel="canonical" href="https://cloudease.us/faq/">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -24,9 +24,9 @@
 <a class="brand" href="/">CloudEase</a>
 <nav>
 <a href="/">Home</a>
-<a href="/pricing">Pricing</a>
-<a href="/faq" aria-current="page">FAQ</a>
-<a href="/contacts">Contact</a>
+<a href="/pricing/">Pricing</a>
+<a href="/faq/" aria-current="page">FAQ</a>
+<a href="/contacts/">Contact</a>
 <a href="https://cloudease-control-plane.cloudease.workers.dev/login">Log in</a>
 </nav>
 </header>
@@ -39,6 +39,8 @@
 <dd>It puts a static website in your own AWS account, with a private bucket, HTTPS, and caching. You can turn on a basic firewall. The usual deploy does not need the AWS console.</dd>
 <dt>How do I deploy a site?</dt>
 <dd>Create an account, connect the AWS account that will hold the site, then choose a folder or a Git repository. CloudEase gives you the site address.</dd>
+<dt>What are the deploy limits?</dt>
+<dd>The Git repository must be public. CloudEase does not run a build step, so the files must already be the finished site. The site must be 20 MB or smaller.</dd>
 <dt>Does it support HTTPS?</dt>
 <dd>Yes. The site is served over HTTPS.</dd>
 <dt>Is there a firewall / WAF?</dt>
@@ -57,6 +59,71 @@
 <dd>Yes. Attach a hostname you control. The certificate is requested for you.</dd>
 <dt>Does it work with single-page apps?</dt>
 <dd>Yes. A client-side app can use the same hosting, including pages that fall back to the app.</dd>
+<dt>How does CloudEase compare to Cloudflare?</dt>
+<dd id="cloudflare">CloudEase deploys a static site into your AWS account. Cloudflare Pages hosts a static site on Cloudflare.
+<div class="faq-table">
+<table>
+<thead>
+<tr>
+<th scope="col">Topic</th>
+<th scope="col">CloudEase today</th>
+<th scope="col">Closest Cloudflare product</th>
+<th scope="col">Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th scope="row">Static site hosting</th>
+<td>Private S3 bucket in your AWS account. No build step. Public Git, a folder, or a .zip. 20 MB or smaller.</td>
+<td>Cloudflare Pages</td>
+<td>Pages can build the site. CloudEase publishes finished files into your AWS account.</td>
+</tr>
+<tr>
+<th scope="row">CDN / global delivery</th>
+<td>Amazon CloudFront caches the site.</td>
+<td>Cloudflare CDN, included with Pages</td>
+<td>Both serve the site from a global cache. The networks are different.</td>
+</tr>
+<tr>
+<th scope="row">HTTPS / TLS</th>
+<td>HTTPS on the CloudFront address. A custom name gets a certificate CloudEase requests.</td>
+<td>HTTPS on Cloudflare, including Pages</td>
+<td>Both serve the site over HTTPS.</td>
+</tr>
+<tr>
+<th scope="row">Basic WAF / protection</th>
+<td>Optional basic AWS WAF. Off until you check it on the deploy form.</td>
+<td>Cloudflare WAF</td>
+<td>CloudEase adds the firewall only when you turn it on. Cloudflare's WAF is on paid plans. DDoS protection is included on Cloudflare.</td>
+</tr>
+<tr>
+<th scope="row">Custom domain</th>
+<td>Attach a hostname you control. CloudEase requests the certificate and shows the DNS records to add.</td>
+<td>Custom domains on Pages</td>
+<td>Both can use your hostname. CloudEase does not host your DNS.</td>
+</tr>
+<tr>
+<th scope="row">Cache invalidation / redeploy</th>
+<td>Redeploy from the dashboard and CloudEase clears the CloudFront cache.</td>
+<td>A new Pages deployment</td>
+<td>CloudEase invalidates the whole site as part of redeploy. Pages publishes a new deployment.</td>
+</tr>
+<tr>
+<th scope="row">One-click / simple deploy</th>
+<td>Connect AWS, then upload a folder or a .zip, or paste a public Git URL.</td>
+<td>Create a Pages project from Git or an upload</td>
+<td>CloudEase is for skipping the AWS console. It does not run a build.</td>
+</tr>
+</tbody>
+</table>
+</div>
+</dd>
+<dt>Does CloudEase host the site or does it stay in my AWS account?</dt>
+<dd>CloudEase creates the resources in your AWS account: a private S3 bucket and a CloudFront distribution. CloudEase only orchestrates them. It does not host the files itself.</dd>
+<dt>How does CloudEase's CDN and WAF compare to Cloudflare's?</dt>
+<dd>CloudEase uses Amazon CloudFront, plus an optional AWS WAFv2 when you turn the basic firewall on. Cloudflare uses its own CDN and WAF.</dd>
+<dt>Can I use a custom domain with CloudEase?</dt>
+<dd>Yes. CloudEase requests an ACM certificate and adds the hostname as a CloudFront alternate domain name. You manage DNS and add the records CloudEase shows.</dd>
 </dl>
 <h2>Why use CloudEase</h2>
 <dl class="faq">
@@ -75,10 +142,11 @@
 </dl>
 </main>
 <footer class="site-footer">
-<a href="/privacy">Privacy</a>
-<a href="/terms">Terms</a>
-<a href="/faq" aria-current="page">FAQ</a>
-<a href="/contacts">Contact</a>
+<a href="/privacy/">Privacy</a>
+<a href="/terms/">Terms</a>
+<a href="/faq/" aria-current="page">FAQ</a>
+<a href="/contacts/">Contact</a>
+<p class="operator"><a href="mailto:cloudease@protonmail.com">cloudease@protonmail.com</a></p>
 </footer>
 </body>
 </html>
