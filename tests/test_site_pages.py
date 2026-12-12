@@ -61,6 +61,7 @@ QUESTIONS = (
     "How do I connect my AWS account?",
     "Can I use a custom domain?",
     "Does it work with single-page apps?",
+    "How does CloudEase compare to Cloudflare?",
     "Why would I use CloudEase instead of the AWS console?",
     "Who is this for?",
     "Do I need to be an AWS expert?",
@@ -91,6 +92,39 @@ def test_faq_page_lists_the_customer_questions() -> None:
     )
     assert "The site must be 20 MB or smaller." in page
     assert "Basic firewall (WAF)" in page
+    services = page.split("<h2>Services</h2>", 1)[1].split("<h2>", 1)[0]
+    assert "<dt>How does CloudEase compare to Cloudflare?</dt>" in services
+    answer = services.split('id="cloudflare">', 1)[1].split("</dd>", 1)[0]
+    assert (
+        "CloudEase deploys a static site into your AWS account. "
+        "Cloudflare Pages hosts a static site on Cloudflare."
+    ) in answer
+    assert "<table>" in answer
+    for heading in (
+        "CloudEase today",
+        "Closest Cloudflare product",
+        "Note",
+    ):
+        assert f'<th scope="col">{heading}</th>' in answer
+    rows = (
+        "Static site hosting",
+        "CDN / global delivery",
+        "HTTPS / TLS",
+        "Basic WAF / protection",
+        "Custom domain",
+        "Cache invalidation / redeploy",
+        "One-click / simple deploy",
+    )
+    previous = -1
+    for name in rows:
+        marker = f'<th scope="row">{name}</th>'
+        found = answer.index(marker)
+        assert found > previous
+        row = answer[found:].split("</tr>", 1)[0]
+        cells = row.split("<td>")[1:]
+        assert len(cells) == 3
+        assert all(cell.split("</td>", 1)[0].strip() for cell in cells)
+        previous = found
     assert "It stays off until you do." in page
     assert "$6.62" in page
     assert "$0.02" in page
