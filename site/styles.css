@@ -223,6 +223,25 @@ li { margin: 0.35rem 0; }
 
 .faq dd { margin: 0.25rem 0 0; }
 
+.faq-table { overflow-x: auto; }
+
+.faq table {
+  width: 100%;
+  margin-top: 0.75rem;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+}
+
+.faq th,
+.faq td {
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.faq thead th { background: var(--card); }
+
 .contact-list {
   padding: 0;
   list-style: none;
