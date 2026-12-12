@@ -118,6 +118,12 @@
 </table>
 </div>
 </dd>
+<dt>Does CloudEase host the site or does it stay in my AWS account?</dt>
+<dd>CloudEase creates the resources in your AWS account: a private S3 bucket and a CloudFront distribution. CloudEase only orchestrates them. It does not host the files itself.</dd>
+<dt>How does CloudEase's CDN and WAF compare to Cloudflare's?</dt>
+<dd>CloudEase uses Amazon CloudFront, plus an optional AWS WAFv2 when you turn the basic firewall on. Cloudflare uses its own CDN and WAF.</dd>
+<dt>Can I use a custom domain with CloudEase?</dt>
+<dd>Yes. CloudEase requests an ACM certificate and adds the hostname as a CloudFront alternate domain name. You manage DNS and add the records CloudEase shows.</dd>
 </dl>
 <h2>Why use CloudEase</h2>
 <dl class="faq">

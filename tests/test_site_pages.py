@@ -62,6 +62,9 @@ QUESTIONS = (
     "Can I use a custom domain?",
     "Does it work with single-page apps?",
     "How does CloudEase compare to Cloudflare?",
+    "Does CloudEase host the site or does it stay in my AWS account?",
+    "How does CloudEase's CDN and WAF compare to Cloudflare's?",
+    "Can I use a custom domain with CloudEase?",
     "Why would I use CloudEase instead of the AWS console?",
     "Who is this for?",
     "Do I need to be an AWS expert?",
@@ -125,6 +128,27 @@ def test_faq_page_lists_the_customer_questions() -> None:
         assert len(cells) == 3
         assert all(cell.split("</td>", 1)[0].strip() for cell in cells)
         previous = found
+    hosted = services.split(
+        "<dt>Does CloudEase host the site or does it stay in my AWS account?</dt>",
+        1,
+    )[1].split("</dd>", 1)[0]
+    assert "private S3 bucket" in hosted
+    assert "CloudFront distribution" in hosted
+    assert "only orchestrates" in hosted
+    cdn = services.split(
+        "<dt>How does CloudEase's CDN and WAF compare to Cloudflare's?</dt>",
+        1,
+    )[1].split("</dd>", 1)[0]
+    assert "Amazon CloudFront" in cdn
+    assert "AWS WAFv2" in cdn
+    assert "its own CDN and WAF" in cdn
+    domain = services.split(
+        "<dt>Can I use a custom domain with CloudEase?</dt>",
+        1,
+    )[1].split("</dd>", 1)[0]
+    assert "ACM certificate" in domain
+    assert "alternate domain name" in domain
+    assert "You manage DNS" in domain
     assert "It stays off until you do." in page
     assert "$6.62" in page
     assert "$0.02" in page
